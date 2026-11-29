@@ -145,6 +145,25 @@ class SignalTests(unittest.TestCase):
         self.assertEqual((session["compactions_auto"], session["compaction_pre_tokens"], session["pr_links"]), (1, 900, 1))
         self.assertEqual(session["model_switches"], 2)  # opus -> fable -> opus on the main chain; sidechain excluded
 
+    def test_claude_origin_uses_observed_fields_and_sdk_delivery_is_not_automation(self) -> None:
+        # The desktop app delivers typed prompts through the SDK, so promptSource
+        # "sdk" alone never makes a turn automated; origin.kind and typed/queued do decide.
+        cases = {
+            "h-kind": ({"origin": {"kind": "human"}, "promptSource": "sdk"}, "human", "origin.kind"),
+            "t-kind": ({"origin": {"kind": "task-notification"}, "promptSource": "sdk"}, "task_notification", "origin.kind"),
+            "sdk-desktop": ({"promptSource": "sdk"}, "interactive_unattributed", "entrypoint"),
+            "typed": ({"promptSource": "typed", "entrypoint": "cli"}, "human", "promptSource"),
+            "queued": ({"promptSource": "queued", "entrypoint": "cli"}, "human", "promptSource"),
+            "system": ({"promptSource": "system"}, "system", "promptSource"),
+            "auto": ({"turnOrigin": "auto_continuation", "promptSource": "sdk"}, "continuation", "turnOrigin"),
+            "headless": ({"entrypoint": "sdk-cli", "promptSource": "sdk"}, "sdk", "entrypoint"),
+        }
+        for name, (fields, origin, source) in cases.items():
+            record = claude_prompt(name, "2026-11-20T09:00:00Z", origin=None)
+            record.update(fields)
+            with self.subTest(name=name):
+                self.assertEqual(signals._claude_origin(record), (origin, source))
+
     def test_appended_lines_resume_and_replay_is_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -32,12 +32,18 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
-PARSER_VERSION = 1
+PARSER_VERSION = 2
 DEFAULT_BUDGET_SECONDS = 45.0
 MAX_OPEN_IDS = 4096
 SAFE_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:+/-]{0,63}$")
-CLAUDE_ORIGINS = {"human", "sdk", "scheduled", "task_notification"}
-CLAUDE_PROMPT_SOURCES = {"sdk": "sdk", "system": "system"}
+CLAUDE_TURN_ORIGINS = {
+    "human": "human", "sdk": "sdk", "scheduled": "scheduled", "task_notification": "task_notification",
+    "auto_continuation": "continuation",
+}
+CLAUDE_ORIGIN_KINDS = {"human": "human", "task-notification": "task_notification", "scheduled": "scheduled"}
+# promptSource "sdk" is a delivery path (the desktop app sends typed prompts
+# through the SDK), so it never decides origin on its own.
+CLAUDE_PROMPT_SOURCES = {"typed": "human", "queued": "human", "system": "system"}
 CLAUDE_SDK_ENTRYPOINTS = {"sdk-cli", "sdk-py", "sdk-ts"}
 CODEX_AUTOMATION_ORIGINATORS = {"codex_exec"}
 CODEX_INTERACTIVE_ORIGINATORS = {"Codex Desktop", "codex_cli_rs", "codex_vscode", "codex_work_desktop"}
@@ -272,8 +278,11 @@ def _claude_origin(record: dict[str, Any]) -> tuple[str, str]:
     if record.get("isSidechain") is True:
         return "subagent", "isSidechain"
     origin = record.get("turnOrigin")
-    if origin in CLAUDE_ORIGINS:
-        return str(origin), "turnOrigin"
+    if isinstance(origin, str) and origin:
+        return CLAUDE_TURN_ORIGINS.get(origin, "other"), "turnOrigin"
+    kind = record.get("origin").get("kind") if isinstance(record.get("origin"), dict) else None
+    if isinstance(kind, str) and kind:
+        return CLAUDE_ORIGIN_KINDS.get(kind, "other"), "origin.kind"
     source = record.get("promptSource")
     if source in CLAUDE_PROMPT_SOURCES:
         return CLAUDE_PROMPT_SOURCES[str(source)], "promptSource"
@@ -755,7 +764,7 @@ def census(connection: sqlite3.Connection) -> dict[str, Any]:
     query = f"""
       SELECT vendor, substr(started_at,1,7) AS month, count(*) AS turns,
              sum(origin_source<>'none') AS origin_any,
-             sum(origin_source IN ('turnOrigin','promptSource')) AS origin_observed,
+             sum(origin_source IN ('turnOrigin','origin.kind','promptSource')) AS origin_observed,
              sum(origin='human') AS human, sum(origin IN ('sdk','automated','oa_managed','scheduled','task_notification','system')) AS automated,
              sum(origin='subagent' OR sidechain=1) AS subagent, sum(origin='interactive_unattributed') AS interactive_unattributed,
              sum(origin='continuation') AS continuation, sum(origin='unknown') AS unknown,
