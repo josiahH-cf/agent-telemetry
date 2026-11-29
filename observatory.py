@@ -674,6 +674,85 @@ def upsert_source_file(
     return file_id
 
 
+PRUNED_SOURCE_TABLES = ("signal_files", "signal_turns", "signal_sessions")
+
+
+def preserve_pruned_sources(canonical: Path, target: sqlite3.Connection, roots: list[dict[str, Any]]) -> int:
+    """Carry forward retained rows whose provider transcript no longer exists.
+
+    Providers prune their own transcripts, so the canonical store can be the only
+    retained copy of that metadata. A rebuild re-reads every present transcript
+    from source and copies only rows for files that are gone; it never copies a
+    present file's row, so a real re-read still replaces it. Rows keep their
+    original parser state and the scan reports them as ``missing_cached``.
+    """
+    if not canonical.is_file():
+        return 0
+    by_root = {root["root_id"]: Path(root["path"]) for root in roots}
+    source = sqlite3.connect(f"file:{canonical}?mode=ro", uri=True)
+    copied = 0
+    try:
+        tables = {str(row[0]) for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"source_files", "usage_observations"} <= tables:
+            return 0
+        file_columns = [str(row[1]) for row in source.execute("PRAGMA table_info(source_files)")]
+        target_file_columns = {str(row[1]) for row in target.execute("PRAGMA table_info(source_files)")}
+        observation_columns = [str(row[1]) for row in source.execute("PRAGMA table_info(usage_observations)")]
+        target_observation_columns = {str(row[1]) for row in target.execute("PRAGMA table_info(usage_observations)")}
+        if not set(file_columns) <= target_file_columns or not set(observation_columns) <= target_observation_columns:
+            raise ObservatoryError("rebuild_preservation_schema_mismatch")
+        pruned: list[str] = []
+        for file_id, root_id, relative in source.execute("SELECT file_id, root_id, relative_path FROM source_files"):
+            base = by_root.get(str(root_id))
+            if base is None or not base.is_dir():
+                # An unconfigured or unavailable root is not evidence of pruning;
+                # the rebuild already names those roots, and the canonical store
+                # stays untouched until the rebuilt one passes integrity.
+                continue
+            if not (base / str(relative)).is_file():
+                pruned.append(str(file_id))
+        file_list = ",".join(file_columns)
+        observation_list = ",".join(observation_columns)
+        file_marks = ",".join("?" for _ in file_columns)
+        observation_marks = ",".join("?" for _ in observation_columns)
+        with target:
+            if pruned:
+                # source_files references its root row; the scan updates it later.
+                for root_id, base in by_root.items():
+                    root = next(item for item in roots if item["root_id"] == root_id)
+                    target.execute(
+                        "INSERT OR IGNORE INTO source_roots(root_id,vendor,host_os,root_path,status) VALUES(?,?,?,?,?)",
+                        (root_id, root["vendor"], root["host_os"], str(base), "unknown"),
+                    )
+            for start in range(0, len(pruned), 500):
+                chunk = pruned[start : start + 500]
+                marks = ",".join("?" for _ in chunk)
+                rows = source.execute(f"SELECT {file_list} FROM source_files WHERE file_id IN ({marks})", chunk).fetchall()
+                target.executemany(f"INSERT OR IGNORE INTO source_files({file_list}) VALUES({file_marks})", rows)
+                observations = source.execute(
+                    f"SELECT {observation_list} FROM usage_observations WHERE file_id IN ({marks})", chunk
+                ).fetchall()
+                target.executemany(
+                    f"INSERT OR IGNORE INTO usage_observations({observation_list}) VALUES({observation_marks})", observations
+                )
+                for table in PRUNED_SOURCE_TABLES:
+                    if table not in tables:
+                        continue
+                    import signals
+
+                    signals.ensure_schema(target)
+                    columns = [str(row[1]) for row in source.execute(f"PRAGMA table_info({table})")]
+                    names = ",".join(columns)
+                    values = source.execute(f"SELECT {names} FROM {table} WHERE file_id IN ({marks})", chunk).fetchall()
+                    target.executemany(
+                        f"INSERT OR IGNORE INTO {table}({names}) VALUES({','.join('?' for _ in columns)})", values
+                    )
+                copied += len(rows)
+    finally:
+        source.close()
+    return copied
+
+
 def import_legacy_cache(connection: sqlite3.Connection, root: dict[str, Any], state_root: Path, observed_at: str) -> int:
     marker = f"legacy_import:{root['root_id']}"
     if connection.execute("SELECT 1 FROM meta WHERE key=?", (marker,)).fetchone():
@@ -1758,6 +1837,7 @@ def _collect_into(
         import code_evidence
 
         code_evidence.preserve_rebuild_history(state_root / STORE_NAME, connection)
+        preserve_pruned_sources(state_root / STORE_NAME, connection, configured_roots(config))
     started_at = iso(now) or ""
     run_id = connection.execute("INSERT INTO runs(started_at,mode,status) VALUES(?,?,?)", (started_at, "rebuild" if rebuild else "incremental", "running")).lastrowid
     connection.commit()

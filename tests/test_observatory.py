@@ -482,6 +482,30 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(rebuilt["store"]["semantic_digest"], incremental["store"]["semantic_digest"])
         self.assertEqual(rebuilt["totals"], incremental["totals"])
 
+    def test_rebuild_retains_usage_whose_provider_transcript_was_pruned(self) -> None:
+        # Providers delete old transcripts (Claude Code's cleanup period, Codex
+        # rotation). The canonical store is then the only retained copy, so a
+        # rebuild must carry those rows forward instead of shrinking history.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = fixture_config(root)
+            self.populate(root, config)
+            now = dt.datetime(2026, 8, 20, 3, tzinfo=UTC)
+            incremental, _ = observatory.collect_observatory(config, PROJECT_ROOT, loop_snapshot(), now)
+            (root / "wsl_claude" / "project" / "one.jsonl").unlink()
+            (root / "windows_codex" / "2026" / "08" / "20" / "two.jsonl").unlink()
+            rebuilt, roots = observatory.collect_observatory(config, PROJECT_ROOT, loop_snapshot(), now, rebuild=True)
+            store = sqlite3.connect(root / "state" / observatory.STORE_NAME)
+            try:
+                retained = store.execute("SELECT count(*) FROM source_files").fetchone()[0]
+                missing = dict(store.execute("SELECT root_id, missing_cached FROM source_roots"))
+            finally:
+                store.close()
+        self.assertEqual(rebuilt["totals"], incremental["totals"])
+        self.assertEqual(retained, 4)
+        self.assertEqual((missing["wsl_claude"], missing["windows_codex"]), (1, 1))
+        self.assertEqual({row["root_id"]: row["status"] for row in roots}["wsl_claude"], "partial")
+
     def test_absent_roots_are_named_and_unknown_models_remain_unpriced(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
