@@ -812,7 +812,7 @@ def scan_codex_file(path: Path, prior: dict[str, Any], requested: set[int], hint
                                 total = {
                                     "input_tokens": safe_int(total_raw.get("input_tokens")),
                                     "cached_input_tokens": safe_int(total_raw.get("cached_input_tokens")),
-                                    "cache_write_tokens": safe_int(total_raw.get("cache_write_tokens")),
+                                    "cache_write_tokens": safe_int(total_raw.get("cache_write_input_tokens", total_raw.get("cache_write_tokens"))),
                                     "output_tokens": safe_int(total_raw.get("output_tokens")),
                                     "reasoning_output_tokens": safe_int(total_raw.get("reasoning_output_tokens")),
                                 }
@@ -823,6 +823,7 @@ def scan_codex_file(path: Path, prior: dict[str, Any], requested: set[int], hint
                                     last = dict(total) if counter_reset else {key: max(0, total[key] - safe_int(previous.get(key))) for key in OPENAI_KEYS}
                                 else:
                                     last = {key: safe_int(last_raw.get(key)) for key in OPENAI_KEYS}
+                                    last["cache_write_tokens"] = safe_int(last_raw.get("cache_write_input_tokens", last_raw.get("cache_write_tokens")))
                                 signature = (iso(parsed), total_tokens)
                                 previous_time = parse_timestamp(record.get("counter_timestamp"))
                                 replay = signature in signatures or (parsed is not None and previous_time is not None and parsed < previous_time)

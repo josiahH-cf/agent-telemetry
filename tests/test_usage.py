@@ -338,6 +338,27 @@ class OpenAIUsageTests(unittest.TestCase):
         self.assertEqual(records[str(path)]["total"]["input_tokens"], 3)
         self.assertEqual(records[str(path)]["rate_limits"]["primary"]["remaining_percent"], 75.0)
 
+    def test_counter_cache_writes_use_the_rollout_field_name(self) -> None:
+        # Current rollouts name the class cache_write_input_tokens in both
+        # counters. Read that spelling, keep the older one, and never let a
+        # cache write exceed uncached input (it is a subset of input).
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "rollout.jsonl"
+            usage_row = {"input_tokens": 100, "cached_input_tokens": 60, "cache_write_input_tokens": 30,
+                         "output_tokens": 5, "reasoning_output_tokens": 2, "total_tokens": 105}
+            path.write_bytes(
+                line({"timestamp": "2026-11-20T01:00:00Z", "type": "session_meta", "payload": {"id": "s"}})
+                + line({"timestamp": "2026-11-20T01:00:01Z", "type": "event_msg", "payload": {"type": "token_count",
+                        "info": {"total_token_usage": usage_row, "last_token_usage": usage_row}}})
+            )
+            record, _, _ = usage.scan_codex_file(path, {}, set(), "s")
+        self.assertEqual(record["total"]["cache_write_tokens"], 30)
+        self.assertEqual(record["turns"][0][5], 30)
+        priced = usage.price_tokens("openai", "gpt-6.1-sol", {"input_tokens": 100, "cached_input_tokens": 60, "cache_write_tokens": 30, "output_tokens": 5},
+                                    usage.load_prices(Path(__file__).resolve().parents[1] / "prices.json"))
+        # gpt-6.1-sol lists distinct 30m/12h write rates the record cannot choose between.
+        self.assertEqual(priced["unpriced_tokens"], 30)
+
     def test_windows_mount_budget_has_headroom_but_remains_hard_bounded(self) -> None:
         mounted = Path("/") / "mnt" / "fixture" / "sessions"
         self.assertEqual(
