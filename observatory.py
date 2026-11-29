@@ -1845,6 +1845,18 @@ def _collect_into(
     try:
         for root in configured_roots(config):
             root_results.append(scan_one_root(connection, root, state_root, now, rebuild=rebuild, allow_legacy_import=allow_legacy_import))
+        import signals
+
+        try:
+            # Restricted turn/session metadata with its own bounded budget; a
+            # failure is named and never aborts usage collection.
+            signals.collect(connection, config, now, budget_seconds=None if not rebuild else 0.0)
+        except Exception as exc:  # pragma: no cover - isolation path
+            with contextlib.suppress(sqlite3.Error), connection:
+                connection.execute(
+                    "INSERT OR REPLACE INTO meta(key,value) VALUES('signals_last_run',?)",
+                    (json.dumps({"status": "error", "detail_code": type(exc).__name__, "observed_at": iso(now)}),),
+                )
         import outcomes as receipt_outcomes
 
         for receipt in receipt_outcomes.ingest_receipt_roots(connection, config, now):

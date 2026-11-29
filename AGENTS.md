@@ -450,6 +450,13 @@ authors or commit messages. No Console write, new scheduler or probe is implied.
 - Add a provider source as a read-only, explicitly configured adapter with a
   bounded scan, stable cursor, named partial/error states, and content-sentinel
   fixtures. Do not discover provider roots by walking the machine.
+- Turn and session signals (initiation origin, client, calls per turn, turn
+  duration, compactions, model switches, fork/subagent lineage) come from
+  `signals.py` over the same configured roots and known files, inside its own
+  collection budget, into restricted tables only. The source capability map,
+  with each value labelled observed, derived or unavailable, is
+  [docs/SIGNALS.md](docs/SIGNALS.md). `--rebuild` keeps usage and signal rows
+  whose provider transcript has since been pruned.
 - Add an outcome adapter only under the contract in
   `docs/OUTCOME_ADAPTER.md`: explicit evidence roots, local-only prose/paths,
   stable identifiers, attribution strength, UTC, transactional cursors,
