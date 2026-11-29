@@ -11,7 +11,7 @@
       "unattributed": 0
     }
   },
-  "collected_at": "2026-11-29T11:00:07+00:00",
+  "collected_at": "2026-11-29T11:15:07+00:00",
   "date": "2026-11-29",
   "schema_version": 2,
   "vendors": {
@@ -27,7 +27,21 @@
         "unestimated_tokens": 0,
         "unpriced_tokens": 0
       },
-      "by_model": {},
+      "by_model": {
+        "claude-sonnet-5": {
+          "best_effort_estimate": null,
+          "classes": {
+            "cache_read_tokens": 0,
+            "cache_write_1h_tokens": 16882,
+            "cache_write_5m_tokens": 0,
+            "input_tokens": 2,
+            "output_tokens": 1065
+          },
+          "tokens": 17949,
+          "unpriced_tokens": 0,
+          "usd": 0.078182
+        }
+      },
       "by_scope": {
         "loop": {
           "best_effort_estimate": {
@@ -65,36 +79,85 @@
             "unestimated_tokens": 0,
             "unpriced_tokens": 0
           },
-          "by_model": {},
+          "by_model": {
+            "claude-sonnet-5": {
+              "best_effort_estimate": null,
+              "classes": {
+                "cache_read_tokens": 0,
+                "cache_write_1h_tokens": 16882,
+                "cache_write_5m_tokens": 0,
+                "input_tokens": 2,
+                "output_tokens": 1065
+              },
+              "tokens": 17949,
+              "unpriced_tokens": 0,
+              "usd": 0.078182
+            }
+          },
           "classes": {
             "cache_read_tokens": 0,
-            "cache_write_1h_tokens": 0,
+            "cache_write_1h_tokens": 16882,
             "cache_write_5m_tokens": 0,
-            "input_tokens": 0,
-            "output_tokens": 0
+            "input_tokens": 2,
+            "output_tokens": 1065
           },
-          "tokens": 0,
+          "tokens": 17949,
           "unpriced_tokens": 0,
-          "usd": 0.0
+          "usd": 0.078182
         }
       },
-      "tokens": 0,
+      "tokens": 17949,
       "unpriced_tokens": 0,
-      "usd": 0.0
+      "usd": 0.078182
     },
     "openai": {
       "best_effort_estimate": {
         "basis": "current_verified_rate_envelope",
         "caveat": "estimates_are_separate_from_exact_cost_and_omit_unknown_turn_level_long_context",
-        "estimated_tokens": 67738770,
-        "high_usd": 87.326436,
-        "low_usd": 0.873264,
-        "midpoint_usd": 44.09985,
+        "estimated_tokens": 71004121,
+        "high_usd": 92.708282,
+        "low_usd": 0.927082,
+        "midpoint_usd": 46.817682,
         "status": "available",
         "unestimated_tokens": 0,
-        "unpriced_tokens": 67738770
+        "unpriced_tokens": 71004121
       },
       "by_model": {
+        "gpt-6.2-astra": {
+          "best_effort_estimate": {
+            "basis": "current_verified_rate_envelope",
+            "candidate_models": [
+              "gpt-5.3-codex",
+              "gpt-5.4",
+              "gpt-5.4-mini",
+              "gpt-5.5",
+              "gpt-5.6-luna",
+              "gpt-5.6-sol",
+              "gpt-5.6-terra",
+              "gpt-6-astra",
+              "gpt-6-luna",
+              "gpt-6-sol",
+              "gpt-6.1-sol"
+            ],
+            "caveat": "unknown_model_and_no_turn_level_long_context",
+            "estimated_tokens": 3265351,
+            "high_usd": 5.381846,
+            "low_usd": 0.053818,
+            "midpoint_usd": 2.717832,
+            "status": "available",
+            "unpriced_tokens": 3265351
+          },
+          "classes": {
+            "cache_write_tokens": 0,
+            "cached_input_tokens": 3148416,
+            "input_tokens": 3238749,
+            "output_tokens": 26602,
+            "reasoning_output_tokens": 7125
+          },
+          "tokens": 3265351,
+          "unpriced_tokens": 3265351,
+          "usd": 0.0
+        },
         "gpt-6.2-sol": {
           "best_effort_estimate": {
             "basis": "current_verified_rate_envelope",
@@ -160,15 +223,50 @@
           "best_effort_estimate": {
             "basis": "current_verified_rate_envelope",
             "caveat": "estimates_are_separate_from_exact_cost_and_omit_unknown_turn_level_long_context",
-            "estimated_tokens": 67738770,
-            "high_usd": 87.326436,
-            "low_usd": 0.873264,
-            "midpoint_usd": 44.09985,
+            "estimated_tokens": 71004121,
+            "high_usd": 92.708282,
+            "low_usd": 0.927082,
+            "midpoint_usd": 46.817682,
             "status": "available",
             "unestimated_tokens": 0,
-            "unpriced_tokens": 67738770
+            "unpriced_tokens": 71004121
           },
           "by_model": {
+            "gpt-6.2-astra": {
+              "best_effort_estimate": {
+                "basis": "current_verified_rate_envelope",
+                "candidate_models": [
+                  "gpt-5.3-codex",
+                  "gpt-5.4",
+                  "gpt-5.4-mini",
+                  "gpt-5.5",
+                  "gpt-5.6-luna",
+                  "gpt-5.6-sol",
+                  "gpt-5.6-terra",
+                  "gpt-6-astra",
+                  "gpt-6-luna",
+                  "gpt-6-sol",
+                  "gpt-6.1-sol"
+                ],
+                "caveat": "unknown_model_and_no_turn_level_long_context",
+                "estimated_tokens": 3265351,
+                "high_usd": 5.381846,
+                "low_usd": 0.053818,
+                "midpoint_usd": 2.717832,
+                "status": "available",
+                "unpriced_tokens": 3265351
+              },
+              "classes": {
+                "cache_write_tokens": 0,
+                "cached_input_tokens": 3148416,
+                "input_tokens": 3238749,
+                "output_tokens": 26602,
+                "reasoning_output_tokens": 7125
+              },
+              "tokens": 3265351,
+              "unpriced_tokens": 3265351,
+              "usd": 0.0
+            },
             "gpt-6.2-sol": {
               "best_effort_estimate": {
                 "basis": "current_verified_rate_envelope",
@@ -207,18 +305,18 @@
           },
           "classes": {
             "cache_write_tokens": 0,
-            "cached_input_tokens": 66615296,
-            "input_tokens": 67501860,
-            "output_tokens": 236910,
-            "reasoning_output_tokens": 114313
+            "cached_input_tokens": 69763712,
+            "input_tokens": 70740609,
+            "output_tokens": 263512,
+            "reasoning_output_tokens": 121438
           },
-          "tokens": 67738770,
-          "unpriced_tokens": 67738770,
+          "tokens": 71004121,
+          "unpriced_tokens": 71004121,
           "usd": 0.0
         }
       },
-      "tokens": 67738770,
-      "unpriced_tokens": 67738770,
+      "tokens": 71004121,
+      "unpriced_tokens": 71004121,
       "usd": 0.0
     }
   }
