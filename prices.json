@@ -23,6 +23,17 @@
       "source": "https://platform.claude.com/docs/en/about-claude/pricing",
       "vendor": "anthropic"
     },
+    "claude-fable-5-2": {
+      "cache_read": 0.2,
+      "cache_write": 10.0,
+      "cache_write_1h": 16.0,
+      "effective_date": null,
+      "input": 8.0,
+      "output": 40.0,
+      "retrieved_at": "2026-11-29",
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "vendor": "anthropic"
+    },
     "claude-haiku-4-5": {
       "cache_read": 0.1,
       "cache_write": 1.25,
@@ -97,6 +108,17 @@
       "input": 2.0,
       "output": 10.0,
       "retrieved_at": "2026-10-20",
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "vendor": "anthropic"
+    },
+    "claude-sonnet-5-5": {
+      "cache_read": 0.1,
+      "cache_write": 2.5,
+      "cache_write_1h": 4.0,
+      "effective_date": null,
+      "input": 2.0,
+      "output": 10.0,
+      "retrieved_at": "2026-11-29",
       "source": "https://platform.claude.com/docs/en/about-claude/pricing",
       "vendor": "anthropic"
     },
@@ -256,11 +278,56 @@
       "retrieved_at": "2026-10-20",
       "source": "https://developers.openai.com/api/docs/pricing",
       "vendor": "openai"
+    },
+    "gpt-6.1-terra": {
+      "cache_read": 0.05,
+      "cache_write": null,
+      "cache_write_12h": 2.5,
+      "cache_write_30m": 1.25,
+      "effective_date": null,
+      "input": 1.0,
+      "long_context_input_multiplier": 2.0,
+      "long_context_output_multiplier": 1.5,
+      "long_context_threshold": 272000,
+      "output": 5.0,
+      "retrieved_at": "2026-11-29",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "vendor": "openai"
+    },
+    "gpt-6.2-astra": {
+      "cache_read": 0.4,
+      "cache_write": null,
+      "cache_write_12h": 20.0,
+      "cache_write_30m": 10.0,
+      "effective_date": null,
+      "input": 8.0,
+      "long_context_input_multiplier": 2.0,
+      "long_context_output_multiplier": 1.5,
+      "long_context_threshold": 272000,
+      "output": 40.0,
+      "retrieved_at": "2026-11-29",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "vendor": "openai"
+    },
+    "gpt-6.2-sol": {
+      "cache_read": 0.1,
+      "cache_write": null,
+      "cache_write_12h": 5.0,
+      "cache_write_30m": 2.5,
+      "effective_date": null,
+      "input": 2.0,
+      "long_context_input_multiplier": 2.0,
+      "long_context_output_multiplier": 1.5,
+      "long_context_threshold": 272000,
+      "output": 10.0,
+      "retrieved_at": "2026-11-29",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "vendor": "openai"
     }
   },
   "schema_version": 2,
   "unit": "per_million_tokens",
-  "verified_at": "2026-10-20",
+  "verified_at": "2026-11-29",
   "basis": "standard_api_list_price_equivalent",
   "qualification": "Standard global first-party API list prices. Batch, flex, fast/priority, data-residency/regional and other mode modifiers are not observed in provider records and are never applied; observed usage remains priced at the standard equivalent, not as an invoice or subscription charge. OpenAI cache-write tokens stay unpriced when the card lists distinct 30m/12h write rates because records do not report the duration.",
   "unpriced_models": {
@@ -275,6 +342,12 @@
       "reason": "no_exact_row_on_official_rate_card",
       "retrieved_at": "2026-10-20",
       "source": "https://developers.openai.com/api/docs/pricing"
+    },
+    "claude-haiku-5-5": {
+      "vendor": "anthropic",
+      "reason": "per_request_prompt_length_tier_not_applied_by_aggregate_pricing",
+      "retrieved_at": "2026-11-29",
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     }
   },
   "superseded": [

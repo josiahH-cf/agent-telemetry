@@ -80,11 +80,19 @@ class PricingCoverageTests(unittest.TestCase):
                          {"input": 10.0, "cache_write": 12.5, "cache_write_1h": 20.0, "cache_read": 0.25, "output": 50.0})
         self.assertEqual({k: rows["claude-opus-5-5"][k] for k in ("input", "cache_write", "cache_write_1h", "cache_read", "output")},
                          {"input": 4.0, "cache_write": 5.0, "cache_write_1h": 8.0, "cache_read": 0.2, "output": 20.0})
+        # Retrieved 2026-11-29 from the official card: Fable 5.2 hits are 0.025x input, Sonnet 5.5 hits 0.05x.
+        for model, rates in {"claude-fable-5-2": (8.0, 10.0, 16.0, 0.2, 40.0), "claude-sonnet-5-5": (2.0, 2.5, 4.0, 0.1, 10.0)}.items():
+            with self.subTest(model=model):
+                self.assertEqual(tuple(rows[model][k] for k in ("input", "cache_write", "cache_write_1h", "cache_read", "output")), rates)
+                self.assertEqual((rows[model]["vendor"], rows[model]["retrieved_at"]), ("anthropic", "2026-11-29"))
         official_openai = {  # short context input, cached input, output; long context input, cached, output
             "gpt-6-astra": (10.0, 1.0, 50.0, 20.0, 2.0, 75.0), "gpt-6.1-sol": (2.0, 0.1, 10.0, 4.0, 0.2, 15.0),
             "gpt-6-sol": (2.0, 0.2, 10.0, 4.0, 0.4, 15.0), "gpt-6-luna": (0.1, 0.01, 0.5, 0.2, 0.02, 0.75),
             "gpt-5.6-sol": (4.0, 0.4, 20.0, 8.0, 0.8, 30.0),
+            "gpt-6.2-astra": (8.0, 0.4, 40.0, 16.0, 0.8, 60.0), "gpt-6.2-sol": (2.0, 0.1, 10.0, 4.0, 0.2, 15.0),
+            "gpt-6.1-terra": (1.0, 0.05, 5.0, 2.0, 0.1, 7.5),
         }
+        retrieved = {"gpt-6.2-astra": "2026-11-29", "gpt-6.2-sol": "2026-11-29", "gpt-6.1-terra": "2026-11-29"}
         for model, (i, c, o, li, lc, lo) in official_openai.items():
             row = rows[model]
             with self.subTest(model=model):
@@ -93,18 +101,21 @@ class PricingCoverageTests(unittest.TestCase):
                 self.assertAlmostEqual(row["input"] * row["long_context_input_multiplier"], li)
                 self.assertAlmostEqual(row["cache_read"] * row["long_context_input_multiplier"], lc)
                 self.assertAlmostEqual(row["output"] * row["long_context_output_multiplier"], lo)
-                self.assertEqual(row["retrieved_at"], "2026-10-20")
+                self.assertEqual(row["retrieved_at"], retrieved.get(model, "2026-10-20"))
                 self.assertTrue(row["source"].startswith("https://developers.openai.com/"))
-        self.assertEqual(PRICES["verified_at"], "2026-10-20")
+                self.assertIsNone(row["cache_write"])  # distinct 30m/12h write rates; records report no duration
+        self.assertEqual(PRICES["verified_at"], "2026-11-29")
 
     def test_unknown_neighbours_and_unratified_models_stay_unpriced(self) -> None:
         for vendor, model in (("openai", "codex-auto-review"), ("openai", "gpt-5.3-codex-spark"), ("openai", "unknown"),
-                              ("openai", "gpt-6.1-sol-mini"), ("anthropic", "claude-fable-5-2"), ("anthropic", "claude-opus-5-5-fast")):
+                              ("openai", "gpt-6.1-sol-mini"), ("anthropic", "claude-haiku-5-5"), ("anthropic", "claude-opus-5-5-fast")):
             with self.subTest(model=model):
                 result = self.price(vendor, model, input_tokens=1000, output_tokens=10)
                 self.assertEqual(result["usd"], 0.0)
                 self.assertEqual(result["unpriced_tokens"], 1010)
-        self.assertEqual(set(PRICES["unpriced_models"]), {"codex-auto-review", "gpt-5.3-codex-spark"})
+        self.assertEqual(set(PRICES["unpriced_models"]), {"codex-auto-review", "gpt-5.3-codex-spark", "claude-haiku-5-5"})
+        # Haiku 5.5 rates depend on each request's prompt length; aggregate pricing cannot apply that tier.
+        self.assertEqual(PRICES["unpriced_models"]["claude-haiku-5-5"]["reason"], "per_request_prompt_length_tier_not_applied_by_aggregate_pricing")
         self.assertTrue(all(model not in PRICES["models"] for model in PRICES["unpriced_models"]))
 
     def test_subset_semantics_and_unreported_cache_write_duration(self) -> None:
@@ -132,7 +143,8 @@ class PricingCoverageTests(unittest.TestCase):
         current = self.price("openai", "gpt-5.6-sol", input_tokens=250_000, output_tokens=0)
         self.assertAlmostEqual(current["usd"], 1.0)
         view = consumer.pricing_view(PROJECT_ROOT)
-        self.assertEqual(view["unpriced_models"], {"codex-auto-review": "no_exact_row_on_official_rate_card", "gpt-5.3-codex-spark": "no_exact_row_on_official_rate_card"})
+        self.assertEqual(view["unpriced_models"], {"codex-auto-review": "no_exact_row_on_official_rate_card", "gpt-5.3-codex-spark": "no_exact_row_on_official_rate_card",
+                                                   "claude-haiku-5-5": "per_request_prompt_length_tier_not_applied_by_aggregate_pricing"})
         self.assertIn({"model": "gpt-5.6-sol", "superseded_on": "2026-10-20", "reason": "official_standard_rate_changed_effective_date_unpublished"}, view["superseded"])
         self.assertEqual(view["basis"], "standard_api_list_price_equivalent")
         self.assertNotIn("30.0", json.dumps(view))
