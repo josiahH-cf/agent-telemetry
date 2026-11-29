@@ -359,6 +359,25 @@ class OpenAIUsageTests(unittest.TestCase):
         # gpt-6.1-sol lists distinct 30m/12h write rates the record cannot choose between.
         self.assertEqual(priced["unpriced_tokens"], 30)
 
+    def test_subagent_rollout_keeps_its_own_session_after_a_copied_parent_header(self) -> None:
+        # A Codex subagent rollout starts with its own session_meta, then copies
+        # its parent's header with the inherited history. The file belongs to the
+        # child; crediting the later header moved subagent usage onto the parent.
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "rollout-child.jsonl"
+            usage_row = {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 2, "reasoning_output_tokens": 0, "total_tokens": 12}
+            path.write_bytes(
+                line({"timestamp": "2026-11-29T18:47:00Z", "type": "session_meta", "payload": {"id": "child", "parent_thread_id": "parent", "source": {"subagent": {}}}})
+                + line({"timestamp": "2026-11-29T18:40:00Z", "type": "session_meta", "payload": {"id": "parent"}})
+                + line({"timestamp": "2026-11-29T18:47:05Z", "type": "token_usage_record", "payload": {"thread_id": "child", "response_id": "r1", "usage": usage_row}})
+                + line({"timestamp": "2026-11-29T18:47:05Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": usage_row, "last_token_usage": usage_row}}})
+            )
+            record, _, _ = usage.scan_codex_file(path, {}, set(), None)
+            resumed, _, _ = usage.scan_codex_file(path, {**record, "size": 0, "mtime_ns": 0}, set(), None)
+        self.assertEqual(record["session"], "child")
+        self.assertEqual(len(record["responses"]), 1)
+        self.assertEqual(resumed["session"], "child")
+
     def test_windows_mount_budget_has_headroom_but_remains_hard_bounded(self) -> None:
         mounted = Path("/") / "mnt" / "fixture" / "sessions"
         self.assertEqual(

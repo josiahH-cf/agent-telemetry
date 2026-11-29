@@ -25,7 +25,7 @@ from typing import Any, Iterable
 
 SCHEMA_VERSION = 2
 CACHE_VERSION = 5
-CODEX_PARSER_VERSION = 1
+CODEX_PARSER_VERSION = 2
 HISTORY_FROM = "2026-08-02"
 SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,159}$")
 ROUND_RE = re.compile(r"^round(\d+)$")
@@ -780,10 +780,16 @@ def scan_codex_file(path: Path, prior: dict[str, Any], requested: set[int], hint
                             record["first_ts"] = min(value for value in (record.get("first_ts"), text) if value)
                             record["last_ts"] = max(value for value in (record.get("last_ts"), text) if value)
                         if obj.get("type") == "session_meta":
-                            if isinstance(payload.get("id"), str):
-                                record["session"] = payload["id"]
-                            if isinstance(payload.get("cwd"), str):
-                                record["cwd"] = payload["cwd"]
+                            # The first header names this rollout's own thread. A
+                            # subagent or fork rollout then copies its parent's
+                            # header with the inherited history; that later header
+                            # must not re-assign the file to the parent.
+                            if not record.get("session_meta_seen"):
+                                if isinstance(payload.get("id"), str):
+                                    record["session"] = payload["id"]
+                                if isinstance(payload.get("cwd"), str):
+                                    record["cwd"] = payload["cwd"]
+                                record["session_meta_seen"] = True
                         elif obj.get("type") == "turn_context" and isinstance(payload.get("model"), str):
                             record["model"] = safe_identifier(payload["model"])
                         elif obj.get("type") == "token_usage_record":
