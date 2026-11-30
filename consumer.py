@@ -14,6 +14,8 @@ Usage (from the repository root, read-only):
     python3 consumer.py --json --scope '{"sessions": [["openai","<uuid>"]]}'
     python3 consumer.py --json --scope '{"project_id": "obsidian-agent", "days": 30}'
     python3 consumer.py --json --scope '{"days": "all", "history": {"from": "2026-09-01", "to": "2026-09-16"}}'
+    python3 consumer.py --json --scope '{"signals": {"days": 30, "timezone": "America/Chicago"}}'
+    python3 consumer.py --json --scope '{"experiment": {"milestone_outcome_ids": ["oc-..."], "arms": {"A": {"effort": "high"}, "B": {"effort": "xhigh"}}}}'
 
 Additive private fields (OA-USAGE-001): ``period`` (inclusive UTC 7/30/90-day or all-history
 usage from per-source daily events, by environment, account and source, with the current day
@@ -28,6 +30,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -38,6 +41,7 @@ import forecasting
 import economics
 import observatory
 import portfolio
+import signals
 import usage
 from tools import attention as attention_ledger
 
@@ -175,8 +179,93 @@ def projects_view(connection: sqlite3.Connection, *, days: Any, project_id: str 
     return rows
 
 
+
+EXECUTION_BASIS = ("derived from the session's recorded working directory: a POSIX path (including /mnt/<drive>) ran in WSL; "
+                   "a drive-letter or UNC path (including \\\\wsl.localhost) ran on Windows; host_os names only the transcript folder")
+OA_ATTRIBUTION_BASIS = ("Obsidian Agent receipts that name this native session, mapped through the explicit economics project links; "
+                        "an OA Project without a link is unmapped, never guessed. The folder-based project_id is unchanged; this is an overlay")
+_DRIVE_PATH = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def execution_env(raw_cwd: Any) -> str:
+    """Where a session's work ran, from its working directory; never from the transcript folder."""
+    if not isinstance(raw_cwd, str) or not raw_cwd:
+        return "unknown"
+    if _DRIVE_PATH.match(raw_cwd) or raw_cwd.startswith("\\\\") or raw_cwd.startswith("//"):
+        return "windows"
+    if raw_cwd.startswith("/"):
+        return "wsl"
+    return "unknown"
+
+
+def _oa_project_codes(connection: sqlite3.Connection) -> tuple[dict[str, str], dict[str, str]]:
+    """OA project id -> Telemetry project code, and code -> public project id, from explicit links only."""
+    row = connection.execute("SELECT value FROM meta WHERE key='economics_project_links'").fetchone()
+    try:
+        links = json.loads(row[0]) if row else {}
+    except (TypeError, json.JSONDecodeError):
+        links = {}
+    links = {str(k): str(v) for k, v in links.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(links, dict) else {}
+    public = {str(r["project_code"]): str(r["public_label"] or r["project_code"]) for r in connection.execute("SELECT project_code, public_label FROM projects")}
+    return links, public
+
+
+def _oa_session_projects(connection: sqlite3.Connection) -> dict[tuple[str, str], set[str | None]]:
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outcome_events'").fetchone() is None:
+        return {}
+    found: dict[tuple[str, str], set[str | None]] = {}
+    for row in connection.execute("SELECT DISTINCT vendor, native_session_id, project_id FROM outcome_events WHERE native_session_id IS NOT NULL AND vendor IS NOT NULL"):
+        found.setdefault((str(row[0]), str(row[1])), set()).add(str(row[2]) if row[2] else None)
+    return found
+
+
+def _oa_attribution(projects: set[str | None], links: dict[str, str], public: dict[str, str]) -> dict[str, Any]:
+    named = {item for item in projects if item}
+    codes = sorted({links[item] for item in named if item in links})
+    if not named:
+        status = "no_project"
+    elif len(codes) > 1:
+        status = "multiple"
+    elif codes:
+        status = "mapped"
+    else:
+        status = "unmapped"
+    return {"status": status, "project_code": codes[0] if status == "mapped" else None,
+            "project_id": public.get(codes[0], codes[0]) if status == "mapped" else None,
+            "project_codes": codes, "unmapped_projects": len(named - set(links)), "basis": "oa_receipt"}
+
+
+def oa_attribution_view(connection: sqlite3.Connection) -> dict[str, Any]:
+    """Restricted overlay: OA's recorded Project for each OA-run session next to the folder-based project."""
+    receipts = _oa_session_projects(connection)
+    links, public = _oa_project_codes(connection)
+    by_status: dict[str, int] = {}
+    projects: dict[str, dict[str, Any]] = {}
+    observed = 0
+    for (vendor, session_id), named in sorted(receipts.items()):
+        row = connection.execute("SELECT project_code, public_label, tokens_json, cost_usd FROM sessions WHERE vendor=? AND session_id=?", (vendor, session_id)).fetchone()
+        if row is None:
+            continue
+        observed += 1
+        item = _oa_attribution(named, links, public)
+        by_status[item["status"]] = by_status.get(item["status"], 0) + 1
+        if item["status"] != "mapped":
+            continue
+        bucket = projects.setdefault(item["project_id"], {"project_id": item["project_id"], "project_code": item["project_code"], "sessions": 0,
+                                                         "tokens": 0, "api_equivalent_cost_usd": 0.0, "folder_projects": {}})
+        bucket["sessions"] += 1
+        bucket["tokens"] += _tokens(vendor, str(row["tokens_json"]))
+        bucket["api_equivalent_cost_usd"] = round(bucket["api_equivalent_cost_usd"] + float(row["cost_usd"]), 6)
+        folder = str(row["public_label"] or row["project_code"])
+        bucket["folder_projects"][folder] = bucket["folder_projects"].get(folder, 0) + 1
+    return {"status": "ok" if receipts else "not-observed", "basis": OA_ATTRIBUTION_BASIS, "sessions": observed,
+            "receipt_only_sessions": len(receipts) - observed, "by_status": dict(sorted(by_status.items())),
+            "projects": sorted(projects.values(), key=lambda item: (-item["tokens"], item["project_id"]))}
+
 def sessions_view(connection: sqlite3.Connection, pairs: list[tuple[str, str]]) -> list[dict[str, Any]]:
     out = []
+    receipts = _oa_session_projects(connection)
+    links, public = _oa_project_codes(connection)
     for vendor, session_id in list(dict.fromkeys(pairs))[:MAX_SESSIONS]:
         row = connection.execute("SELECT * FROM sessions WHERE vendor=? AND session_id=?", (vendor, session_id)).fetchone()
         if row is None:
@@ -189,6 +278,7 @@ def sessions_view(connection: sqlite3.Connection, pairs: list[tuple[str, str]]) 
                 "session_id": session_id,
                 "status": "observed",
                 "host_os": row["host_os"],
+                "execution_env": execution_env(row["raw_cwd"]),
                 "project_id": row["public_label"] or row["project_code"],
                 "attribution": "exact",
                 "linkage": row["linkage"],
@@ -203,6 +293,8 @@ def sessions_view(connection: sqlite3.Connection, pairs: list[tuple[str, str]]) 
                 "basis": "native transcript usage events deduplicated by event id across roots; last observation is not proof of completion",
             }
         )
+        if (vendor, session_id) in receipts:
+            out[-1]["oa_attribution"] = _oa_attribution(receipts[(vendor, session_id)], links, public)
     return out
 
 
@@ -288,7 +380,12 @@ def coverage_view(connection: sqlite3.Connection, now: dt.datetime) -> dict[str,
         missing.append({"source": "work-host", "status": "not-configured", "detail": "no work-host roots or Work metadata imports configured"})
     elif not any(r["environment"] == "work" for r in roots) and all(item["status"] == "never-observed" for item in work_imports):
         missing.append({"source": "work-host", "status": "never-observed", "detail": "a Work metadata import is configured but no snapshot has been accepted"})
-    return {"roots": roots, "missing": missing, **additions, "unpriced_note": "unpriced_tokens are volumes whose model/price is unknown; they are never folded into dollars"}
+    environments: dict[str, int] = {}
+    for row in connection.execute("SELECT host_os, raw_cwd FROM sessions"):
+        key = f"{row['host_os']}:{execution_env(row['raw_cwd'])}"
+        environments[key] = environments.get(key, 0) + 1
+    return {"roots": roots, "missing": missing, **additions, "unpriced_note": "unpriced_tokens are volumes whose model/price is unknown; they are never folded into dollars",
+            "execution_env": {"basis": EXECUTION_BASIS, "sessions_by_folder_and_execution": dict(sorted(environments.items()))}}
 
 
 def attention_view(project_root: Path, state_root: Path, now: dt.datetime) -> dict[str, Any]:
@@ -397,7 +494,7 @@ def consumer_view(project_root: Path, state_root: Path, scope: dict[str, Any] | 
         "forecasting": forecasting.view(None, scope, capacity=[], generation={}, now=now)}
     base['economics'] = economics.consumer_view(None, project_root, state_root, scope, now, {}, None, None, [])
     if not store.is_file():
-        return {**base, "status": "not-configured", "generation": {"status": "no-store"}, "projects": [], "sessions": [], "capacity": [], "coverage": {"roots": [], "missing": [{"source": "observatory", "status": "not-configured"}]}, "attention": attention_view(project_root, state_root, now), "publication": publication_view(state_root), "collection": dict(UNKNOWN_COLLECTION), "quality":{"status":"not-observed","groups":[],"outcomes":[],"outcomes_total":0}, "accounting": {"status": "not-configured", "run_usage": {}, "previous_period": None, "groups": [], "shared": None, "totals": None, "repositories": [], "sessions": [], "sessions_total": 0, "outcomes": [], "outcomes_total": 0, "coverage_gaps": [{"source": "observatory", "status": "not-configured"}]}}
+        return {**base, "status": "not-configured", "generation": {"status": "no-store"}, "projects": [], "sessions": [], "capacity": [], "coverage": {"roots": [], "missing": [{"source": "observatory", "status": "not-configured"}]}, "attention": attention_view(project_root, state_root, now), "publication": publication_view(state_root), "collection": dict(UNKNOWN_COLLECTION), "quality":{"status":"not-observed","groups":[],"outcomes":[],"outcomes_total":0}, "oa_attribution": {"status": "not-configured"}, "accounting": {"status": "not-configured", "run_usage": {}, "previous_period": None, "groups": [], "shared": None, "totals": None, "repositories": [], "sessions": [], "sessions_total": 0, "outcomes": [], "outcomes_total": 0, "coverage_gaps": [{"source": "observatory", "status": "not-configured"}]}}
     connection = open_read_only(store)
     try:
         connection.execute("BEGIN")
@@ -419,6 +516,7 @@ def consumer_view(project_root: Path, state_root: Path, scope: dict[str, Any] | 
             "publication": publication_view(state_root),
             "collection": collection_view(connection),
             "quality": outcome_quality.quality_view(connection, project_id=scope.get("outcome_project_id"), days=scope.get("days") if isinstance(scope.get("days"), int) else None, now=now),
+            "oa_attribution": oa_attribution_view(connection),
         }
         view["forecasting"] = forecasting.view(connection, scope, capacity=view["capacity"], generation=gen, now=now)
         view["accounting"] = outcome_quality.accounting_view(
@@ -432,6 +530,13 @@ def consumer_view(project_root: Path, state_root: Path, scope: dict[str, Any] | 
             view["history"] = portfolio.history_view(connection, scope.get("history"), now)
         if "feature_history" in scope:
             view["feature_history"] = outcome_quality.feature_history_view(connection, scope.get("feature_history"))
+        if "experiment" in scope:
+            view["experiment"] = outcome_quality.experiment_view(connection, scope.get("experiment"))
+        if "signals" in scope:
+            try:
+                view["signals"] = signals.baseline_view(connection, scope.get("signals") if isinstance(scope.get("signals"), dict) else {}, now)
+            except ValueError as error:
+                view["signals"] = {"status": "error", "error": str(error)}
         view["freshness"] = freshness_view(project_root, state_root, view["capacity"], view["collection"], view["publication"], now)
     finally:
         connection.close()

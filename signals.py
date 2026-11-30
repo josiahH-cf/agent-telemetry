@@ -734,11 +734,17 @@ def collect(
             continue
         counts[status] += 1
     remaining = counts["deferred"] + counts["budget"]
+    previous = connection.execute("SELECT value FROM meta WHERE key='signals_last_run'").fetchone()
+    try:
+        previous_backlog = int(json.loads(previous[0]).get("backlog")) if previous else None
+    except (TypeError, ValueError, AttributeError, json.JSONDecodeError):
+        previous_backlog = None
     summary = {
         "status": "partial" if remaining or counts["error"] else "ok",
         "parser_version": PARSER_VERSION,
         "candidates": len(candidates),
         "backlog": remaining,
+        "previous_backlog": previous_backlog,
         "counts": dict(sorted(counts.items())),
         "observed_at": observed_at,
     }
@@ -795,12 +801,198 @@ def census(connection: sqlite3.Connection) -> dict[str, Any]:
     return rows
 
 
+
+ORIGIN_CLASSES = {
+    "human": "human", "subagent": "subagent", "sdk": "automated", "automated": "automated",
+    "scheduled": "automated", "task_notification": "automated", "system": "automated",
+    "oa_managed": "oa_managed", "continuation": "continuation",
+    "interactive_unattributed": "interactive_unattributed", "unknown": "unknown",
+}
+UNATTENDED_CLASSES = {"automated", "oa_managed", "continuation"}
+SIGNAL_METRIC_IDS = {
+    "initiated_turns": "signal_initiated_turns", "turn_calls": "signal_turn_calls",
+    "turn_duration": "signal_turn_duration", "compactions": "signal_compactions",
+    "model_switches": "signal_model_switches", "lineage": "signal_lineage",
+}
+WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def origin_class(origin: Any, sidechain: Any = 0) -> str:
+    """Collapse a stored origin into the reporting class; a sidechain is always a subagent."""
+    if sidechain:
+        return "subagent"
+    return ORIGIN_CLASSES.get(str(origin), "other")
+
+
+def distribution(values: Iterable[Any]) -> dict[str, Any]:
+    """n, mean and nearest-rank median/p90/p99/max of the non-null values."""
+    ordered = sorted(float(value) for value in values if value is not None)
+    if not ordered:
+        return {"n": 0}
+    pick = lambda share: ordered[min(len(ordered) - 1, int(round(share * (len(ordered) - 1))))]  # noqa: E731
+    clean = lambda value: int(value) if float(value).is_integer() else round(value, 3)  # noqa: E731
+    return {"n": len(ordered), "mean": round(sum(ordered) / len(ordered), 3), "median": clean(pick(0.5)),
+            "p90": clean(pick(0.9)), "p99": clean(pick(0.99)), "max": clean(ordered[-1])}
+
+
+def _scope_window(scope: dict[str, Any], now: dt.datetime) -> tuple[str | None, Any]:
+    days = scope.get("days", 30)
+    if days == "all":
+        return None, "all"
+    if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 3660:
+        raise ValueError("signals.days must be an integer from 1 to 3660 or \"all\"")
+    return iso(now - dt.timedelta(days=days)), days
+
+
+def _zone(scope: dict[str, Any]) -> tuple[dt.tzinfo, str]:
+    name = scope.get("timezone", "UTC")
+    if not isinstance(name, str) or not name:
+        raise ValueError("signals.timezone must be an IANA name")
+    if name == "UTC":
+        return dt.timezone.utc, name
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    try:
+        return ZoneInfo(name), name
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValueError("signals.timezone is not a known IANA name") from exc
+
+
+def baseline_view(connection: sqlite3.Connection, scope: dict[str, Any] | None, now: dt.datetime) -> dict[str, Any]:
+    """Restricted baseline for the signal_* catalog rows: counts and distributions only, no identifiers."""
+    scope = dict(scope or {})
+    since, window = _scope_window(scope, now)
+    zone, zone_name = _zone(scope)
+    tables = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {"signal_turns", "signal_sessions", "signal_files"} <= tables:
+        return {"status": "not_collected", "metric_ids": SIGNAL_METRIC_IDS}
+    query = f"SELECT * FROM ({DEDUP_TURNS})" + (" WHERE started_at>=?" if since else "")
+    cursor = connection.execute(query, (since,) if since else ())
+    names = [item[0] for item in cursor.description]
+    turns = [dict(zip(names, row)) for row in cursor.fetchall()]
+    for turn in turns:
+        turn["class"] = origin_class(turn["origin"], turn["sidechain"])
+        turn["when"] = parse_ts(turn["started_at"])
+
+    initiated: collections.Counter[str] = collections.Counter(f"{t['vendor']}:{t['class']}" for t in turns)
+    origin_sources: collections.Counter[str] = collections.Counter(f"{t['vendor']}:{t['origin_source']}" for t in turns)
+    platforms: collections.Counter[str] = collections.Counter(str(t["client_platform"]) for t in turns if t["client_platform"])
+    hours: collections.Counter[int] = collections.Counter()
+    weekdays: collections.Counter[str] = collections.Counter()
+    active_days: set[dt.date] = set()
+    for turn in turns:
+        if turn["class"] == "human" and turn["when"] is not None:
+            local = turn["when"].astimezone(zone)
+            hours[local.hour] += 1
+            weekdays[WEEKDAYS[local.weekday()]] += 1
+            active_days.add(local.date())
+
+    grouped: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    for turn in turns:
+        grouped[f"{turn['vendor']}:{turn['class']}"].append(turn)
+    calls = {key: {"model_calls": distribution(t["model_calls"] for t in items),
+                   "tool_calls": distribution(t["tool_calls"] for t in items)} for key, items in sorted(grouped.items())}
+    durations = {key: {"seconds": distribution(None if t["duration_ms"] is None else t["duration_ms"] / 1000 for t in items),
+                       "source": dict(collections.Counter(str(t["duration_source"]) for t in items)),
+                       "aborted": sum(int(t["aborted"]) for t in items),
+                       "turns_with_api_errors": sum(1 for t in items if t["api_errors"])}
+                 for key, items in sorted(grouped.items())}
+
+    by_session: dict[tuple[str, str], list[dict[str, Any]]] = collections.defaultdict(list)
+    for turn in turns:
+        by_session[(str(turn["vendor"]), str(turn["session_id"]))].append(turn)
+    session_groups: dict[str, dict[str, list[float]]] = collections.defaultdict(lambda: collections.defaultdict(list))
+    fan_out: dict[str, collections.Counter[str]] = collections.defaultdict(collections.Counter)
+    for (vendor, _sid), items in by_session.items():
+        main = [t for t in items if t["class"] != "subagent"]
+        starts = [t["when"] for t in items if t["when"] is not None]
+        if not main or not starts:
+            continue
+        if any(t["class"] == "human" for t in main):
+            kind = "interactive"
+            for turn in items:
+                fan_out[vendor][turn["class"]] += int(turn["model_calls"])
+        elif all(t["class"] in UNATTENDED_CLASSES for t in main):
+            kind = "unattended"
+        else:
+            kind = "unattributed"
+        ends = [parse_ts(t["ended_at"]) for t in items if t["ended_at"]]
+        span_min = (max([e for e in ends if e is not None] + starts) - min(starts)).total_seconds() / 60
+        turn_min = sum(int(t["duration_ms"] or 0) for t in main) / 60000
+        bucket = session_groups[f"{vendor}:{kind}"]
+        bucket["initiated_turns"].append(len(main))
+        bucket["span_minutes"].append(span_min)
+        bucket["summed_turn_minutes"].append(turn_min)
+        if span_min >= 1:
+            bucket["turn_time_over_span"].append(min(1.0, turn_min / span_min))
+    sessions = {key: {name: distribution(values) for name, values in sorted(group.items())}
+                for key, group in sorted(session_groups.items())}
+    shares = {}
+    for vendor, counter in sorted(fan_out.items()):
+        total = sum(counter.values())
+        shares[vendor] = {"model_calls": total, "share_by_origin": {k: round(v / total, 3) for k, v in sorted(counter.items())} if total else {}}
+
+    session_filter = " WHERE coalesce(last_at, first_at)>=?" if since else ""
+    params = (since,) if since else ()
+    transcripts = {}
+    for row in connection.execute(
+        f"""SELECT vendor, count(*), sum(compactions_auto), sum(compactions_manual), sum(compactions_unknown),
+                   sum(compaction_pre_tokens), sum(compaction_post_tokens), sum(model_switches>0), sum(model_switches),
+                   sum(lineage_kind='fork'), sum(lineage_kind='subagent'), sum(lineage_kind='derived'), sum(pr_links>0)
+            FROM signal_sessions{session_filter} GROUP BY vendor ORDER BY vendor""", params):
+        transcripts[str(row[0])] = {
+            "transcripts": row[1],
+            "compactions": {"auto": row[2], "manual": row[3], "unknown_trigger": row[4],
+                            "client_pre_tokens": row[5], "client_post_tokens": row[6]},
+            "model_switches": {"transcripts_with_switch": row[7], "switches": row[8]},
+            "lineage": {"fork": row[9], "subagent": row[10], "derived": row[11]},
+            "transcripts_with_pr_link": row[12],
+        }
+    last = connection.execute("SELECT value FROM meta WHERE key='signals_last_run'").fetchone()
+    observed = sum(1 for t in turns if t["origin_source"] in {"turnOrigin", "origin.kind", "promptSource", "isSidechain"})
+    return {
+        "status": "ok",
+        "metric_ids": SIGNAL_METRIC_IDS,
+        "window": {"days": window, "since": since, "until": iso(now), "timezone": zone_name},
+        "coverage": {
+            "turns": len(turns),
+            "first_turn_at": min((t["started_at"] for t in turns if t["started_at"]), default=None),
+            "last_turn_at": max((t["started_at"] for t in turns if t["started_at"]), default=None),
+            "origin_observed_turns": observed,
+            "origin_derived_turns": len(turns) - observed,
+            "signal_files": dict(connection.execute("SELECT status, count(*) FROM signal_files GROUP BY status ORDER BY status").fetchall()),
+            "last_run": json.loads(last[0]) if last else None,
+            "note": "Signals exist only for transcripts present when collection ran; turns from files the provider pruned earlier are unavailable.",
+        },
+        "initiated_turns": {
+            "by_vendor_origin": dict(sorted(initiated.items())),
+            "origin_source": dict(sorted(origin_sources.items())),
+            "client_platform": dict(sorted(platforms.items())),
+            "human_by_local_hour": {f"{hour:02d}": hours[hour] for hour in range(24)},
+            "human_by_local_weekday": {day: weekdays[day] for day in WEEKDAYS},
+            "human_active_days": len(active_days),
+        },
+        "turn_calls": calls,
+        "turn_duration": durations,
+        "sessions": sessions,
+        "interactive_fan_out": shares,
+        "transcripts": transcripts,
+        "caveats": [
+            "Counts, not minutes: no value here measures human attention or value.",
+            "A session span includes idle time between turns; summed turn time is agent elapsed time, not model compute.",
+            "Claude turn durations are derived from timestamps; Codex durations are provider-measured.",
+        ],
+    }
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Restricted-tier turn/session signal adapter")
     parser.add_argument("--config", type=Path, default=Path(__file__).resolve().parent / "sources.local.json")
     parser.add_argument("--collect", action="store_true", help="advance signal cursors once (hold collect.lock)")
     parser.add_argument("--budget-seconds", type=float, default=None)
     parser.add_argument("--census", action="store_true", help="print restricted coverage counts as JSON")
+    parser.add_argument("--baseline", action="store_true", help="print the restricted signal baseline as JSON")
+    parser.add_argument("--days", default="30", help="baseline window in days, or all")
+    parser.add_argument("--timezone", default="UTC", help="IANA time zone for the human-turn hour and weekday counts")
     parser.add_argument("--store", type=Path, default=None, help="read an isolated store instead of the configured one")
     return parser.parse_args(argv)
 
@@ -824,6 +1016,14 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(census(connection), indent=1, sort_keys=True))
         finally:
             connection.close()
+    if args.baseline:
+        days: Any = "all" if args.days == "all" else int(args.days)
+        connection = sqlite3.connect(f"file:{store}?mode=ro", uri=True)
+        try:
+            view = baseline_view(connection, {"days": days, "timezone": args.timezone}, dt.datetime.now(dt.timezone.utc))
+        finally:
+            connection.close()
+        print(json.dumps(view, indent=1, sort_keys=True))
     return 0
 
 

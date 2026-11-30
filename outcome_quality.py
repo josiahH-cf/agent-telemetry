@@ -946,3 +946,109 @@ def feature_history_view(connection, request):
                       'basis': 'feature_exclusive plus shared_across_features is this milestone\'s whole-session union, each session once; '
                                'shared_outside_milestone is reported separately and never added.'}})
     return {**base, 'status': 'observed' if base['milestones'] else 'not-observed'}
+
+
+EXPERIMENT_CONTRACT = 'telemetry-experiment-v1'
+EXPERIMENT_DEFAULT_RULE = {'candidate_arm': 'A', 'baseline_arm': 'B', 'min_token_drop': 0.25, 'min_delivered_per_arm': 6}
+
+
+def _arm_of(feature, arms):
+    """The one arm whose settings every settings-bearing attempt matches; mixed or unassigned otherwise."""
+    keys = sorted({k for spec in arms.values() for k in spec})
+    matched = set()
+    for attempt in feature['attempts']:
+        settings = attempt['settings']
+        if all(settings.get(k) is None for k in keys):
+            continue  # an attempt that records no settings carries no arm evidence
+        hits = {name for name, spec in arms.items() if all(settings.get(k) == v for k, v in spec.items())}
+        if len(hits) != 1:
+            return 'mixed' if any(settings.get(k) == 'mixed' for k in keys) or len(hits) > 1 else 'unassigned'
+        matched |= hits
+    if not matched:
+        return 'unassigned'
+    return next(iter(matched)) if len(matched) == 1 else 'mixed'
+
+
+def _arm_measures(features):
+    delivered = [f for f in features if f['result']['delivered']]
+    tokens = [f['usage']['tokens'] for f in features]
+    costs = [f['usage']['api_equivalent_cost_usd'] for f in features]
+    known_tokens = sum(t for t in tokens if t is not None)
+    attempts = sum(len(f['attempts']) for f in features)
+    repairs = sum(sum(1 for a in f['attempts'] if a['repairs_of']) for f in features)
+    verdicts = {'accepted': 0, 'needs_changes': 0, 'not_reviewed': 0}
+    basis = {}
+    for f in features:
+        verdict = f['result']['review_verdict']
+        key = 'accepted' if verdict == 'accepted' else 'needs_changes' if verdict == 'needs-changes' else 'not_reviewed'
+        verdicts[key] += 1
+        if verdict in ('accepted', 'needs-changes'):
+            label = f['result']['acceptance_basis'] or 'unknown'
+            basis[label] = basis.get(label, 0) + 1
+    per_delivered = (known_tokens / len(delivered)) if delivered else None
+    return {'features': len(features), 'delivered': len(delivered),
+            'tokens': known_tokens, 'features_without_observed_usage': sum(t is None for t in tokens),
+            'tokens_per_delivered_feature': round(per_delivered, 1) if per_delivered is not None else None,
+            'api_equivalent_cost_usd': round(sum(c for c in costs if c is not None), 6),
+            'api_equivalent_per_delivered_feature': round(sum(c for c in costs if c is not None) / len(delivered), 6) if delivered else None,
+            'attempts': attempts, 'repairs': repairs,
+            'rework_per_feature': round((attempts + repairs) / len(features), 3) if features else None,
+            'checks_failed': sum(a['checks_failed'] for f in features for a in f['attempts']),
+            'verdicts': verdicts, 'verdict_basis': dict(sorted(basis.items()))}
+
+
+def experiment_view(connection, request):
+    """Compare pre-assigned setting arms (for example effort) across a milestone's features.
+
+    Each feature joins the arm whose settings all its settings-bearing attempts match; a feature
+    whose attempts span arms is mixed and excluded. Tokens are the feature's exclusive sessions,
+    divided by the arm's delivered features, so undelivered spend still counts against the arm.
+    A review verdict counts whichever surface recorded it; its acceptance basis is reported apart.
+    """
+    request = request if isinstance(request, dict) else {}
+    raw_arms = request.get('arms') if isinstance(request.get('arms'), dict) else {}
+    arms = {}
+    for name, spec in raw_arms.items():
+        if isinstance(name, str) and isinstance(spec, dict) and spec and all(k in COMPARABLE_SETTINGS and isinstance(v, str) for k, v in spec.items()):
+            arms[name] = dict(spec)
+    rule = dict(EXPERIMENT_DEFAULT_RULE)
+    supplied = request.get('rule') if isinstance(request.get('rule'), dict) else {}
+    for key in ('candidate_arm', 'baseline_arm'):
+        if isinstance(supplied.get(key), str):
+            rule[key] = supplied[key]
+    if isinstance(supplied.get('min_token_drop'), (int, float)) and not isinstance(supplied.get('min_token_drop'), bool) and 0 < supplied['min_token_drop'] < 1:
+        rule['min_token_drop'] = float(supplied['min_token_drop'])
+    if isinstance(supplied.get('min_delivered_per_arm'), int) and not isinstance(supplied.get('min_delivered_per_arm'), bool) and supplied['min_delivered_per_arm'] >= 1:
+        rule['min_delivered_per_arm'] = supplied['min_delivered_per_arm']
+    base = {'contract': EXPERIMENT_CONTRACT, 'arms': arms, 'rule': rule,
+            'basis': 'Arms come from the settings recorded on each attempt, not from intent. Tokens and API-equivalent dollars are '
+                     'feature-exclusive sessions only; milestone-shared usage is reported apart. A verdict is the reviewer\'s, '
+                     'not proof of value; delivery and checks are never acceptance.'}
+    if len(arms) < 2 or rule['candidate_arm'] not in arms or rule['baseline_arm'] not in arms:
+        return {**base, 'status': 'invalid-request', 'error': 'arms must name at least two setting sets, including the rule\'s candidate and baseline'}
+    history = feature_history_view(connection, {k: request.get(k) for k in ('feature_ids', 'milestone_outcome_ids')})
+    if history['status'] != 'observed' or not any(m['features'] for m in history['milestones']):
+        return {**base, 'status': 'not-observed' if history['status'] != 'not-requested' else 'not-requested', 'not_observed': history.get('not_observed')}
+    grouped = {name: [] for name in arms}
+    excluded = {'mixed': [], 'unassigned': []}
+    shared = 0
+    for milestone in history['milestones']:
+        shared += milestone['usage']['shared_across_features']['tokens'] or 0
+        for feature in milestone['features']:
+            arm = _arm_of(feature, arms)
+            (grouped[arm] if arm in grouped else excluded[arm]).append(feature)
+    measures = {name: _arm_measures(items) for name, items in grouped.items()}
+    candidate, baseline = measures[rule['candidate_arm']], measures[rule['baseline_arm']]
+    minimum = int(rule['min_delivered_per_arm'])
+    if candidate['delivered'] < minimum or baseline['delivered'] < minimum or not baseline['tokens_per_delivered_feature']:
+        decision = {'result': 'insufficient', 'reason': f'needs at least {minimum} delivered features in each compared arm'}
+    else:
+        drop = 1 - candidate['tokens_per_delivered_feature'] / baseline['tokens_per_delivered_feature']
+        no_more_rework = (candidate['rework_per_feature'] or 0) <= (baseline['rework_per_feature'] or 0)
+        adopt = drop >= float(rule['min_token_drop']) and no_more_rework
+        decision = {'result': 'adopt_candidate' if adopt else 'keep_baseline', 'token_drop': round(drop, 3),
+                    'rework_not_higher': no_more_rework}
+    return {**base, 'status': 'observed', 'measures': measures, 'decision': decision,
+            'excluded': {k: sorted(f['feature_id'] for f in v) for k, v in excluded.items()},
+            'milestone_shared_tokens': shared,
+            'milestones': [m['milestone_outcome_id'] for m in history['milestones']]}

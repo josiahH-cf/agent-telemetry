@@ -1,5 +1,82 @@
 # Stability pass findings and retention report
 
+## ST-58 — Decisions from the source review: readers, overlays, thresholds and an effort comparison (2026-11-30)
+
+- **As found:** the ST-57 turn signals had no reader in repository code, and a
+  failing signal pass was invisible because it never stops a collection. Every
+  Obsidian Agent run sat in `ad-hoc`: OA receipts name the Project for 184 of
+  265 OA-run sessions, but attribution is by working directory only. 798
+  sessions read from the Windows transcript folder ran in WSL. The retention
+  proposal had no check, and no repository view could compare setting arms
+  across a milestone's features.
+- **Repair (decided 2026-11-30):**
+  - `signals.baseline_view`, also exposed as the consumer `signals` scope and
+    `signals.py --baseline`, reads the six `signal_*` rows as counts and
+    distributions only.
+  - The doctor's `observatory_store` check now carries the signal pass: an
+    error, a stale run, file errors or a growing backlog warn.
+  - The doctor's `disk` check now carries report-only storage thresholds. It
+    warns over 5 GiB or a 1 s indexed lookup and prunes nothing.
+  - Both join existing checks because the page shows at most 24.
+  - The consumer adds the restricted `oa_attribution` overlay, mapped only
+    through the explicit project links, and `execution_env` from the working
+    directory.
+  - The `experiment` scope compares pre-assigned setting arms with a pre-set
+    rule.
+  - Public projects, days and closed history are unchanged.
+  - Haiku 5.5 stays unpriced, and the July model-less Codex usage stays a
+    permanent gap.
+  - Signal aggregates stay restricted.
+- **Evidence limits:**
+  - Signals exist only for transcripts present when collection ran.
+  - An OA Project without a link is `unmapped`, never guessed.
+  - Arms come from recorded attempt settings. A console or Dot review verdict
+    has basis `review-recorded`, because OA authenticates only Telegram actions
+    as human.
+- **Verification:**
+  - Fixture tests cover every new path, including identifier-free output, time
+    zone hours, mirrored sessions, unmapped and no-project receipts, thresholds,
+    a slow lookup, adopt, keep, insufficient, rework, undelivered spend, and
+    mixed and unassigned features.
+  - The live store reproduces the Nov 29 baseline (1,051 human-started Claude
+    turns, 17.7% fan-out share) in 0.34 s.
+  - The overlay matches reconciliation R1 plus a day: 184 mapped, 16 unmapped,
+    65 no project.
+  - The storage thresholds read `ok`: store 1,309 MiB, lookup 1 ms.
+  - On one real milestone, the comparison correctly returns `insufficient`: it
+    ran `high` and `medium`, never `xhigh`, and no feature was reviewed.
+- **Live delivery:** pending.
+
+## ST-57 — Turn and session signals, pruned-history rebuild, exact prices (2026-11-29)
+
+- **As found:**
+  - Transcripts record who started each turn, the client and platform, model
+    and tool calls, durations, compactions, model switches and lineage, but
+    none of it was collected.
+  - `--rebuild` would have dropped the usage of 9,386 transcripts the providers
+    had already deleted.
+  - Codex subagent rollouts were merged into their parents, because the last
+    of two session headers won (186.5M tokens, never double counted).
+  - The Codex counter path read the wrong cache-write field.
+  - Five observed models had no price.
+- **Repair:**
+  - `signals.py` adds restricted `signal_files`, `signal_turns` and
+    `signal_sessions` through a bounded incremental cursor, with metadata only.
+  - `--rebuild` carries forward rows whose transcript is gone.
+  - The first session header wins.
+  - `cache_write_input_tokens` is read.
+  - Exact official rows were added for Fable 5.2, Sonnet 5.5, GPT-6.2 Astra,
+    GPT-6.2 Sol and GPT-6.1 Terra. Haiku 5.5 stays unpriced, because its
+    per-request prompt-length tier cannot be applied to totals.
+- **Verification:**
+  - A content sentinel never reaches the store.
+  - Resume, replay and mirrored copies count once.
+  - In an isolated restored store, a forced replay of 591 files left closed-day
+    tokens identical. 375 tests pass.
+- **Live delivery:** six commits, `80fd2320b` through `8f7830354`, deployed
+  under the lock. The live backfill finished with backlog 0, and the next
+  scheduled run published normally.
+
 ## ST-55 — Usage-left windows read as stale or failed while fresh (2026-11-02)
 
 - **As found:** Claude's allowance capture had failed 656 runs in a row since

@@ -246,9 +246,14 @@ python3 -m unittest discover -s tests -v
   successful only after its public outputs were written), publication and Pages
   state (a failed or blocked publication warns at once), Claude usage-capture
   health, both schedulers, the lock, prices,
-  schemas, store integrity, configured Git metadata sources, machine
+  schemas, store integrity with the turn-signal pass (inside
+  `observatory_store`), configured Git metadata sources, machine
   reconciliation, hooks, Git HEAD commit/tree integrity, the tracked manifest,
-  clock watermark, collection age, and disk state.
+  clock watermark, collection age, and disk state with report-only storage
+  thresholds (inside `disk`: the store over
+  `observatory.retention.store_warn_bytes`, default 5 GiB, or one indexed lookup
+  over `lookup_warn_ms`, default 1,000, warns; nothing is pruned). The page
+  carries at most 24 checks, so new findings join an existing check.
 - A normal collection transactionally updates the canonical store, full
   envelope, bounded page envelope, public/local machine tiers, current-day
   history, and durable rounds. A missing or timed-out source is isolated rather
@@ -345,8 +350,10 @@ period data stay in the restricted store (`portfolio.py`) and never enter the
 public tier, the page, or closed history. `consumer.py` exposes them additively as
 `period`, `sources`, `conflicts`, `history`, and account-scoped `capacity`; `pricing`
 names each exact model id `prices.json` prices and its row's vendor, never a price.
-Restricted receipt lineage, trusted intervention origin, `feature_history` and
-`freshness` are described in [docs/OUTCOME_ADAPTER.md](docs/OUTCOME_ADAPTER.md).
+Restricted receipt lineage, trusted intervention origin, `feature_history`,
+`freshness`, the `oa_attribution` overlay, `execution_env` and `experiment` are
+described in [docs/OUTCOME_ADAPTER.md](docs/OUTCOME_ADAPTER.md); the `signals`
+scope is described in [docs/SIGNALS.md](docs/SIGNALS.md).
 
 **Selected-phase forecasts.** `consumer.py` adds the restricted local
 `telemetry-forecasting-v1` capability described in [docs/FORECASTING.md](docs/FORECASTING.md).

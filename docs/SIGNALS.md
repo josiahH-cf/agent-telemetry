@@ -59,6 +59,35 @@ row per `(vendor, turn_key)` (`signals.DEDUP_TURNS`) so mirrored and resumed
 copies count once. `python3 signals.py --census` prints restricted coverage
 counts; `--collect --budget-seconds N` advances cursors once under the lock.
 
+## Reading the signals
+
+`signals.baseline_view` is the one reader for the `signal_*` catalog rows. It
+returns counts and distributions only (n, mean, median, p90, p99, max), never a
+session, turn or file identifier:
+
+- initiated turns by vendor and origin class, the deciding field, client
+  platform, and human-started turns by local hour and weekday;
+- model and tool calls per turn, and turn duration with its source, by vendor
+  and origin class;
+- per session: initiated turns, span, summed turn time and their ratio,
+  separately for interactive (at least one human-started turn), unattended and
+  unattributed sessions;
+- in interactive sessions, each origin class's share of model calls (the
+  automated fan-out around a person's prompts);
+- compactions, model switches and lineage per vendor;
+- coverage: observed versus derived origins, signal file states and the last run.
+
+The window is `days` (default 30, or `"all"`) ending now; hours and weekdays use
+`timezone` (an IANA name, default `UTC`). Read it with
+`python3 consumer.py --json --scope '{"signals": {"days": 30, "timezone": "America/Chicago"}}'`
+or `python3 signals.py --baseline --days all --timezone America/Chicago`.
+A turn count is not attention, and a session span is not active time.
+
+The doctor's `observatory_store` check carries the signal pass as
+`_signals_<detail>`: it warns when the pass failed, has not run within the
+collection gap threshold, could not read a file, or left a larger backlog than
+the run before.
+
 Providers delete their own old transcripts. A store row whose transcript is gone
 is the only retained copy, so `--rebuild` carries usage and signal rows forward
 for files that no longer exist under an available configured root and reports

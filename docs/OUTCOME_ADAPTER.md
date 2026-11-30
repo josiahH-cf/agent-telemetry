@@ -295,3 +295,39 @@ derivation, distinct commit references on an outcome's receipts, so a candidate
 and a differing integrated or published revision count separately. Only a
 revision present in configured first-parent Git evidence joins a project; a
 candidate that never reached such a history joins nothing.
+
+## OA project overlay and setting-arm experiments (2026-11-30, ST-58)
+
+`telemetry-consumer-v1` adds, without changing earlier fields:
+
+- `oa_attribution` in every view: for each native session that receipts name,
+  the OA Project mapped through the explicit `economics.project_links` table,
+  as `mapped`, `multiple`, `unmapped` (an OA Project with no link, never
+  guessed) or `no_project`. The summary gives sessions by status, receipt-only
+  sessions, and per mapped Project its sessions, tokens, API-equivalent dollars
+  and the folder-based projects those sessions sit in. A requested session row
+  carries the same `oa_attribution`. Folder attribution, and therefore the
+  public `projects`, `days` and history, is unchanged.
+- `execution_env` on requested session rows, and
+  `coverage.execution_env.sessions_by_folder_and_execution`: where the work ran
+  (`wsl`, `windows`, `unknown`) from the working directory, next to `host_os`,
+  which names only the transcript folder. A Windows client working on WSL
+  files through `\\wsl.localhost` counts as `windows`.
+- `experiment` when scope contains
+  `{"experiment": {"milestone_outcome_ids": [...] | "feature_ids": [...], "arms": {"A": {"effort": "high"}, "B": {"effort": "xhigh"}}, "rule": {...}}}`:
+  contract `telemetry-experiment-v1`. Arms are sets of `COMPARABLE_SETTINGS`
+  values. A feature joins the arm that every attempt recording those settings
+  matches; one whose attempts span arms is `mixed`, one matching none is
+  `unassigned`, and both are excluded by name. Per arm it reports features,
+  delivered features, exclusive tokens and API-equivalent dollars, tokens and
+  dollars per delivered feature (undelivered spend still counts), attempts,
+  repairs, failed checks, review verdicts and their acceptance basis. The
+  default rule (`candidate_arm` A, `baseline_arm` B, `min_token_drop` 0.25,
+  `min_delivered_per_arm` 6) returns `adopt_candidate`, `keep_baseline` or
+  `insufficient`. A console or Dot review verdict counts with basis
+  `review-recorded`; only a Telegram-authenticated one has basis `human`.
+
+The producer runs an experiment by fixing each feature's settings before its
+first start (OA's per-feature `milestone-program-destination` override with a
+reason naming the arm). Telemetry never assigns arms.
+

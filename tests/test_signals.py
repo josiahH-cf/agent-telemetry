@@ -7,8 +7,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import consumer
 import observatory
 import signals
+import stability
 from tests.test_observatory import PROJECT_ROOT, fixture_config, loop_snapshot, write_lines
 
 
@@ -268,7 +270,7 @@ class SignalTests(unittest.TestCase):
             disabled = signals.collect(connection, config, dt.datetime(2026, 11, 20, 10, 7, tzinfo=UTC))
             connection.close()
         self.assertEqual((deferred["status"], deferred["backlog"]), ("partial", 1))
-        self.assertEqual((resumed["status"], turns), ("ok", 4))
+        self.assertEqual((resumed["status"], turns, resumed["previous_backlog"]), ("ok", 4, 1))
         self.assertEqual(disabled, {"status": "disabled"})
 
     def test_pruned_transcript_keeps_rows_and_stops_being_a_candidate(self) -> None:
@@ -309,6 +311,108 @@ class SignalTests(unittest.TestCase):
             kept = connection.execute("SELECT count(*) FROM signal_turns").fetchone()[0]
             connection.close()
         self.assertEqual(kept, 4)
+
+
+    def baseline_fixture(self, root: Path) -> dict[str, object]:
+        config = fixture_config(root)
+        rows = self.claude_fixture()
+        name = "55555555-5555-5555-5555-555555555555.jsonl"
+        write_lines(self.roots(config)["wsl_claude"] / "project" / name, rows)
+        write_lines(self.roots(config)["windows_claude"] / "project" / name, rows)  # mirrored copy counts once
+        base = self.roots(config)["wsl_codex"] / "2026" / "11" / "20"
+        write_lines(base / "rollout-parent.jsonl", codex_session("thread-parent") + codex_turn("turn-a", 1) + codex_turn("turn-b", 2, user=False, aborted=True))
+        write_lines(base / "rollout-exec.jsonl", codex_session("thread-exec", originator="codex_exec", source="exec") + codex_turn("turn-d", 4))
+        return config
+
+    def test_baseline_view_reports_catalog_signals_as_counts_without_identifiers(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = self.baseline_fixture(root)
+            now = dt.datetime(2026, 11, 20, 12, tzinfo=UTC)
+            connection = self.collect(config, now)
+            view = signals.baseline_view(connection, {"days": 30, "timezone": "America/Chicago"}, now)
+            later = signals.baseline_view(connection, {"days": 1}, now + dt.timedelta(days=5))
+            with self.assertRaises(ValueError):
+                signals.baseline_view(connection, {"days": 0}, now)
+            with self.assertRaises(ValueError):
+                signals.baseline_view(connection, {"timezone": "Not/AZone"}, now)
+            connection.close()
+        text = json.dumps(view)
+        for identifier in ("s-claude", "thread-parent", "thread-exec", "turn-a", "p-u1", SENTINEL):
+            self.assertNotIn(identifier, text)
+        self.assertEqual(set(view["metric_ids"].values()), {row["metric_id"] for row in __import__("metric_catalog").CATALOG if row["metric_id"].startswith("signal_")})
+        self.assertEqual(view["coverage"]["turns"], 7)
+        self.assertEqual(view["initiated_turns"]["by_vendor_origin"], {
+            "anthropic:automated": 1, "anthropic:human": 1, "anthropic:interactive_unattributed": 1, "anthropic:subagent": 1,
+            "openai:automated": 1, "openai:continuation": 1, "openai:human": 1})
+        # Claude's prompt at 09:00 UTC Fri Nov 20 is 03:00 Central; Codex's provider started_at
+        # (11:07 UTC Wed Nov 18) is 05:07 Central. Hours use the provider start, not the record time.
+        hours = {hour: count for hour, count in view["initiated_turns"]["human_by_local_hour"].items() if count}
+        self.assertEqual(hours, {"03": 1, "05": 1})
+        weekdays = {day: count for day, count in view["initiated_turns"]["human_by_local_weekday"].items() if count}
+        self.assertEqual(weekdays, {"Wed": 1, "Fri": 1})
+        self.assertEqual(view["turn_calls"]["anthropic:human"]["model_calls"]["median"], 2)
+        self.assertEqual(view["turn_duration"]["openai:human"]["seconds"]["median"], 29)
+        self.assertEqual(view["turn_duration"]["openai:continuation"]["aborted"], 1)
+        self.assertIn("anthropic:interactive", view["sessions"])
+        self.assertIn("openai:unattended", view["sessions"])
+        fan = view["interactive_fan_out"]["anthropic"]
+        self.assertEqual(fan["model_calls"], 4)  # human 2, sdk 1, subagent 1
+        self.assertEqual(fan["share_by_origin"], {"automated": 0.25, "human": 0.5, "interactive_unattributed": 0.0, "subagent": 0.25})
+        claude = view["transcripts"]["anthropic"]
+        self.assertEqual((claude["transcripts"], claude["compactions"]["auto"], claude["model_switches"]["switches"]), (2, 2, 4))
+        self.assertEqual(later["coverage"]["turns"], 0)
+
+    def test_consumer_signals_scope_returns_the_view_or_a_named_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = self.baseline_fixture(root)
+            now = dt.datetime(2026, 11, 20, 12, tzinfo=UTC)
+            self.collect(config, now).close()
+            good = consumer.consumer_view(PROJECT_ROOT, root / "state", {"signals": {"days": "all"}}, now=now)
+            bad = consumer.consumer_view(PROJECT_ROOT, root / "state", {"signals": {"days": -1}}, now=now)
+            absent = consumer.consumer_view(PROJECT_ROOT, root / "state", {}, now=now)
+        self.assertEqual((good["signals"]["status"], good["signals"]["coverage"]["turns"]), ("ok", 7))
+        self.assertEqual(bad["signals"]["status"], "error")
+        self.assertNotIn("signals", absent)
+
+    def test_doctor_names_a_failed_stale_or_growing_signal_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = self.baseline_fixture(root)
+            now = dt.datetime(2026, 11, 20, 12, tzinfo=UTC)
+            state = root / "state"
+            connection = self.collect(config, now)
+
+            def check(value: dict[str, object] | None, at: dt.datetime = now) -> tuple[str, str]:
+                with connection:
+                    connection.execute("DELETE FROM meta WHERE key='signals_last_run'")
+                    if value is not None:
+                        connection.execute("INSERT INTO meta(key,value) VALUES('signals_last_run',?)", (json.dumps(value),))
+                return stability._signals_status(config, state, at)
+
+            fresh = {"status": "ok", "backlog": 0, "previous_backlog": 0, "counts": {"ok": 3}, "observed_at": "2026-11-20T12:00:00+00:00"}
+            results = {
+                "ok": check(fresh),
+                "not_run": check(None),
+                "error": check({"status": "error", "detail_code": "OperationalError", "observed_at": "2026-11-20T12:00:00+00:00"}),
+                "stale": check(fresh, now + dt.timedelta(hours=6)),
+                "file_errors": check({**fresh, "status": "partial", "counts": {"error": 2}}),
+                "growing": check({**fresh, "status": "partial", "backlog": 40, "previous_backlog": 10}),
+                "draining": check({**fresh, "status": "partial", "backlog": 10, "previous_backlog": 40}),
+            }
+            config["observatory"]["signals"] = {"enabled": False}  # type: ignore[index]
+            results["disabled"] = stability._signals_status(config, state, now)
+            connection.close()
+        self.assertEqual(results["ok"], ("ok", "status_ok_backlog_0"))
+        self.assertEqual(results["not_run"], ("warn", "not_run"))
+        self.assertEqual(results["error"], ("warn", "error_OperationalError"))
+        self.assertEqual(results["stale"][0], "warn")
+        self.assertTrue(results["stale"][1].startswith("stale_minutes_"))
+        self.assertEqual(results["file_errors"], ("warn", "file_errors_2"))
+        self.assertEqual(results["growing"], ("warn", "backlog_growing_10_to_40"))
+        self.assertEqual(results["draining"], ("ok", "status_partial_backlog_10"))
+        self.assertEqual(results["disabled"], ("ok", "disabled"))
 
 
 if __name__ == "__main__":

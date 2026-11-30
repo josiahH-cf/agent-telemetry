@@ -20,6 +20,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Iterable
@@ -92,6 +93,9 @@ STATIC_TRACKED_PATHS = {
     "stability.py",
     "tests/test_collect.py",
     "tests/test_signals.py",
+    "tests/test_attribution_overlay.py",
+    "tests/test_effort_experiment.py",
+    "tests/test_retention_thresholds.py",
     "tests/test_attention.py",
     "tests/test_attention_collect.py",
     "tests/test_attention_catalog.py",
@@ -741,6 +745,101 @@ def _observatory_status(config: dict[str, Any], state_root: Path) -> tuple[tuple
     return ("ok" if store_ok else "fail", store_detail), ("ok" if roots_ok else "warn", roots_detail)
 
 
+
+def _signals_status(config: dict[str, Any], state_root: Path, now: dt.datetime) -> tuple[str, str]:
+    """The turn-signal pass by its last recorded run; its failures never stop a collection, so the doctor names them."""
+    observatory_config = config.get("observatory") if isinstance(config.get("observatory"), dict) else {}
+    options = observatory_config.get("signals") if isinstance(observatory_config.get("signals"), dict) else {}
+    if options.get("enabled") is False:
+        return "ok", "disabled"
+    store = state_root / OBSERVATORY_STORE
+    if not store.is_file():
+        return "warn", "store_absent"
+    try:
+        connection = sqlite3.connect(f"file:{store}?mode=ro", uri=True, timeout=3)
+        try:
+            row = connection.execute("SELECT value FROM meta WHERE key='signals_last_run'").fetchone()
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error):
+        return "warn", "store_unreadable"
+    if row is None:
+        return "warn", "not_run"
+    try:
+        last = json.loads(row[0])
+    except (TypeError, json.JSONDecodeError):
+        return "warn", "last_run_unreadable"
+    if not isinstance(last, dict):
+        return "warn", "last_run_unreadable"
+    status = str(last.get("status") or "unknown")
+    if status == "error":
+        return "warn", f"error_{_safe_detail(last.get('detail_code'))}"
+    observed = parse_timestamp(last.get("observed_at"))
+    age = int((now - observed).total_seconds() // 60) if observed else None
+    if age is None or age > GAP_THRESHOLD_MINUTES:
+        return "warn", f"stale_minutes_{age if age is not None else 'unknown'}"
+    counts = last.get("counts") if isinstance(last.get("counts"), dict) else {}
+    errors = safe_int(counts.get("error"))
+    if errors:
+        return "warn", f"file_errors_{errors}"
+    backlog = safe_int(last.get("backlog"))
+    previous = last.get("previous_backlog")
+    if backlog and isinstance(previous, int) and backlog > previous:
+        return "warn", f"backlog_growing_{previous}_to_{backlog}"
+    return "ok", f"status_{_safe_detail(status)}_backlog_{backlog}"
+
+
+STATUS_ORDER = {"ok": 0, "warn": 1, "fail": 2}
+
+
+def _combined(primary: tuple[str, str], secondary: tuple[str, str], label: str) -> tuple[str, str]:
+    """One check carrying two findings: the worse status, both details, still a safe page token."""
+    status = max(primary[0], secondary[0], key=lambda value: STATUS_ORDER.get(value, 1))
+    detail = f"{primary[1]}_{label}_{secondary[1]}"
+    return status, detail if SAFE_DETAIL_RE.fullmatch(detail) else f"{primary[1]}_{label}_{secondary[0]}"
+
+RETENTION_STORE_WARN_BYTES = 5 * 1024 ** 3
+RETENTION_LOOKUP_WARN_MS = 1000
+
+
+def _tree_bytes(root: Path) -> int:
+    total = 0
+    for directory, _dirs, files in os.walk(root):
+        for name in files:
+            with contextlib.suppress(OSError):
+                total += os.lstat(os.path.join(directory, name)).st_size
+    return total
+
+
+def _retention_status(config: dict[str, Any], project_root: Path, state_root: Path) -> tuple[str, str]:
+    """Report-only storage thresholds: store size and one indexed lookup. Nothing is pruned or rewritten."""
+    observatory_config = config.get("observatory") if isinstance(config.get("observatory"), dict) else {}
+    options = observatory_config.get("retention") if isinstance(observatory_config.get("retention"), dict) else {}
+    store_warn = safe_int(options.get("store_warn_bytes"), RETENTION_STORE_WARN_BYTES) or RETENTION_STORE_WARN_BYTES
+    lookup_warn = safe_int(options.get("lookup_warn_ms"), RETENTION_LOOKUP_WARN_MS) or RETENTION_LOOKUP_WARN_MS
+    store = state_root / OBSERVATORY_STORE
+    if not store.is_file():
+        return "warn", "store_absent"
+    size = sum(path.stat().st_size for path in (store, store.with_name(store.name + "-wal")) if path.is_file())
+    try:
+        connection = sqlite3.connect(f"file:{store}?mode=ro", uri=True, timeout=3)
+        try:
+            row = connection.execute("SELECT max(day_utc) FROM usage_observations").fetchone()
+            started = time.monotonic()
+            connection.execute("SELECT vendor, model, sum(input_tokens), sum(output_tokens), count(*) FROM usage_observations WHERE day_utc=? GROUP BY vendor, model", (row[0] if row else None,)).fetchall()
+            lookup_ms = int((time.monotonic() - started) * 1000)
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error):
+        return "warn", "store_unreadable"
+    git_mib = _tree_bytes(project_root / ".git") // (1024 * 1024) if (project_root / ".git").is_dir() else 0
+    detail = f"store_mib_{size // (1024 * 1024)}_lookup_ms_{lookup_ms}_git_mib_{git_mib}"
+    if size > store_warn:
+        return "warn", f"store_over_threshold_{detail}"
+    if lookup_ms > lookup_warn:
+        return "warn", f"lookup_slow_{detail}"
+    return "ok", detail
+
 def _code_sources_status(config: dict[str, Any], state_root: Path) -> tuple[str, str]:
     """Configured Git metadata sources by recorded state; a stalled or unreadable source is named."""
     observatory_config = config.get("observatory") if isinstance(config.get("observatory"), dict) else {}
@@ -922,7 +1021,8 @@ def run_doctor(
     schema_status, schema_detail = _schema_status(config, project_root)
     add("schemas", schema_status, schema_detail)
     store_check, roots_check = _observatory_status(config, state_root)
-    add("observatory_store", *store_check)
+    # The page carries at most 24 checks, so the signal pass reports inside the store check.
+    add("observatory_store", *_combined(store_check, _signals_status(config, state_root, now), "signals"))
     add("provider_roots", *roots_check)
     add("code_sources", *_code_sources_status(config, state_root))
     machine_status, machine_detail = _machine_manifest_status(project_root)
@@ -945,7 +1045,8 @@ def run_doctor(
     freshness = collection_freshness(state_root, now, GAP_THRESHOLD_MINUTES)
     add("collection_age", "ok" if freshness["fresh"] else "warn", f"status_{freshness['status']}_minutes_{freshness['age_minutes']}")
     disk_status, disk_detail, disk = _disk_status(project_root, state_root)
-    add("disk", disk_status, disk_detail)
+    # Report-only storage thresholds share the disk check for the same 24-check page limit.
+    add("disk", *_combined((disk_status, disk_detail), _retention_status(config, project_root, state_root), "retention"))
 
     overall = "fail" if any(item["status"] == "fail" for item in checks) else "warn" if any(item["status"] == "warn" for item in checks) else "ok"
     return {
