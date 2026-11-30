@@ -45,7 +45,17 @@
   - The storage thresholds read `ok`: store 1,309 MiB, lookup 1 ms.
   - On one real milestone, the comparison correctly returns `insufficient`: it
     ran `high` and `medium`, never `xhigh`, and no feature was reviewed.
-- **Live delivery:** pending.
+- **Live delivery:**
+  - Source commit `4a59c91c9` reached production in one hold of the collection
+    lock (backup ref `refs/backup/st58-predeploy-20261130T101805Z`). The 394
+    tests, scrub and doctor passed in the live checkout.
+  - The scheduled 10:33Z run published it: collect, scrub, commit and publish
+    ok, snapshot `7e04afe86`, Pages 200.
+  - The page's doctor reads `observatory_store …_signals_status_ok_backlog_0`
+    and `disk …_retention_store_mib_1310_lookup_ms_2_git_mib_943`.
+  - The three catalog rows are in `metrics.jsonl`, and no native session id
+    appears on the page.
+  - Only the open day's public rows and history files changed.
 
 ## ST-57 — Turn and session signals, pruned-history rebuild, exact prices (2026-11-29)
 
