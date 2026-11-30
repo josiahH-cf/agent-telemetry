@@ -3,26 +3,26 @@
     {
       "coverage": {
         "from": "2026-02-28T12:19:02+00:00",
-        "to": "2026-11-30T11:00:36+00:00"
+        "to": "2026-11-30T11:15:46+00:00"
       },
       "dataset": "projects",
       "path": "data/machine/projects.jsonl",
       "rows": 16,
       "schema": "data/schema/projects.schema.json",
       "semantics": "One public project identity or bulk bucket with lifetime totals and per-OS coverage.",
-      "sha256": "6b66105c6885b34d00565458ac2408e106a66841a28b09f666996e9db07cc583"
+      "sha256": "9f643615a0758757acc322a917a91caaf1e6c50a8d7b565deb4490901179291f"
     },
     {
       "coverage": {
         "from": "2026-02-28T12:19:02+00:00",
-        "to": "2026-11-30T11:00:36+00:00"
+        "to": "2026-11-30T11:15:46+00:00"
       },
       "dataset": "sessions",
       "path": "data/machine/sessions.jsonl",
-      "rows": 15873,
+      "rows": 15875,
       "schema": "data/schema/sessions.schema.json",
       "semantics": "One provider session after cross-source event deduplication; working directories are excluded.",
-      "sha256": "678e9ffeeea26967effe9238ac5acd62829f0ce3d1a23680051aec1f5d2baa9c"
+      "sha256": "35f7bbd09fee6c88a7ceee7469961950739308feeafb31c396e42ae30dded254"
     },
     {
       "coverage": {
@@ -34,7 +34,7 @@
       "rows": 778,
       "schema": "data/schema/days.schema.json",
       "semantics": "UTC daily usage by public project identity, vendor, and host operating system.",
-      "sha256": "0481b0de5d62b2903c153913342def8070a779b11a454d1a22805fed68b5d62f"
+      "sha256": "6c50cda4c5c93303f09e9f71c04ea247454be3f1fa623cbeb316211adbd8fd3d"
     },
     {
       "coverage": {
@@ -99,14 +99,14 @@
     {
       "coverage": {
         "from": "2026-09-09T03:18:25+00:00",
-        "to": "2026-11-30T10:58:47+00:00"
+        "to": "2026-11-30T11:09:00+00:00"
       },
       "dataset": "outcomes",
       "path": "data/machine/outcomes.jsonl",
-      "rows": 4733,
+      "rows": 4740,
       "schema": "data/schema/outcomes.schema.json",
       "semantics": "Successor outcome receipts (Obsidian Agent console rebuild): per-outcome counts, dispositions, check/publication/update statuses and native linkage strength; no titles, prompts or paths.",
-      "sha256": "f6dda7c01db09193e5a2c9cfc1d8f731f33bbe94d93a679ed717845b1e44c74e"
+      "sha256": "e13772ea070e2ea58a28fe5483c21c1c4e1d2070a4f2277ee7f2e44a90d4ba01"
     },
     {
       "coverage": {
@@ -115,10 +115,10 @@
       },
       "dataset": "code_changes",
       "path": "data/machine/code_changes.jsonl",
-      "rows": 3112,
+      "rows": 3113,
       "schema": "data/schema/code_changes.schema.json",
       "semantics": "Deduplicated explicitly configured read-only Git first-parent revisions and numeric shortstat, joined by projects.project_code. No filenames, code, author, message or native revision; never a quality or productivity score.",
-      "sha256": "1e1c71ede28c28d88f52e4d1d1bdfb8fd727fa840fa366257ccea7b23105ae31",
+      "sha256": "4944b306dd3918c99057840fd06c1610bec816a0830812e448883a10d0c36c7e",
       "source_coverage": {
         "by_project": {
           "obsidian-agent": {
@@ -150,20 +150,21 @@
             "status": "current"
           },
           "proj-f2d91d0e": {
-            "from": "1970-01-01",
-            "status": "current"
+            "from": null,
+            "status": "partial"
           }
         },
         "from": null,
         "reasons": [
+          "code_history_rewritten",
           "code_root_unavailable"
         ],
-        "rewrites_resumed": 19,
+        "rewrites_resumed": 20,
         "sources": 9,
         "states": {
-          "current": 8,
+          "current": 7,
           "disabled": 0,
-          "partial": 0,
+          "partial": 1,
           "retained-last-good": 0,
           "unavailable": 1
         },
@@ -196,6 +197,6 @@
       "sha256": "ca9d402e2a21facc7e2ac9b9ae69c9793d35ea79346f3c2b4d95c3dc2670aeaa"
     }
   ],
-  "generated_at": "2026-11-30T11:00:07+00:00",
+  "generated_at": "2026-11-30T11:15:06+00:00",
   "schema_version": 1
 }
