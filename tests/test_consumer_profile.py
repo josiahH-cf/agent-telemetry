@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import io
 import json
 import os
 import stat
@@ -49,6 +51,28 @@ class ConsumerProfileTests(unittest.TestCase):
         sql = "SELECT * FROM sessions WHERE vendor='anthropic' AND session_id='it''s private' AND n=12 AND x=X'ab'\n  LIMIT 3"
         self.assertEqual(consumer_profile.normalize_sql(sql), "SELECT * FROM sessions WHERE vendor=? AND session_id=? AND n=? AND x=? LIMIT ?")
         self.assertEqual(consumer_profile.normalize_sql("SELECT a FROM observations_day1"), "SELECT a FROM observations_day1")
+
+    def test_a_parity_failure_names_no_dynamic_key_on_stderr_or_in_the_receipt(self) -> None:
+        private = "acct_private_owner"  # lowercase, so it looks like an ordinary field name
+        left = {"accounting": {"groups": [{"by_owner": {private: {"tokens": 1}}}]}, "status": "current"}
+        right = {"accounting": {"groups": [{"by_owner": {private: {"tokens": 2}}}]}, "status": "current"}
+        with tempfile.TemporaryDirectory() as temporary:
+            first, second = Path(temporary) / "base.json", Path(temporary) / "candidate.json"
+            first.write_text(json.dumps(left, sort_keys=True), encoding="ascii")
+            second.write_text(json.dumps(right, sort_keys=True), encoding="ascii")
+            before = (first.read_bytes(), second.read_bytes())
+            error = io.StringIO()
+            with contextlib.redirect_stderr(error):
+                result = consumer_profile.parity(first, second)
+            self.assertEqual((first.read_bytes(), second.read_bytes()), before)
+        expected = "$.accounting.<key>[0].<key>.<key>.<key>"
+        self.assertEqual(result, {"equal": False, "bytes": [len(before[0]), len(before[1])], "first_difference": expected})
+        self.assertEqual(error.getvalue(), f"parity: first differing key path {expected}\n")
+        for text in (error.getvalue(), json.dumps(result)):
+            for name in (private, "by_owner", "tokens"):
+                self.assertNotIn(name, text)
+        self.assertEqual(consumer_profile.safe_path(("acct_private_owner",)), "$.<key>")
+        self.assertEqual(consumer_profile.safe_path(()), "$")
 
     def test_profile_on_a_private_copy_records_blocks_parity_and_no_private_value(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

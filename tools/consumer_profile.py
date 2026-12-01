@@ -379,38 +379,55 @@ def _store_facts(store: Path) -> dict[str, Any]:
         connection.close()
 
 
-def _first_difference(left: Any, right: Any, path: str = "$") -> str | None:
+# The fixed top-level blocks of the telemetry-consumer-v1 view. Every other key, at any depth, may be
+# a project, account, model, outcome or session identifier, so a reported path names it only as <key>.
+VIEW_BLOCKS = frozenset({
+    "contract", "producer", "generated_at", "scope", "pricing", "forecasting", "economics", "status", "generation",
+    "projects", "period", "sources", "conflicts", "sessions", "capacity", "coverage", "attention", "units",
+    "publication", "collection", "quality", "oa_attribution", "accounting", "history", "feature_history",
+    "experiment", "signals", "freshness",
+})
+
+
+def _first_difference(left: Any, right: Any, path: tuple[str | int, ...] = ()) -> tuple[str | int, ...] | None:
+    """The first differing path as keys (str) and list indices (int), or None when equal."""
     if type(left) is not type(right):
         return path
     if isinstance(left, dict):
         for key in sorted(set(left) | set(right)):
             if key not in left or key not in right:
-                return f"{path}.{key}"
-            found = _first_difference(left[key], right[key], f"{path}.{key}")
-            if found:
+                return path + (key,)
+            found = _first_difference(left[key], right[key], path + (key,))
+            if found is not None:
                 return found
         return None
     if isinstance(left, list):
         for index, (a, b) in enumerate(zip(left, right)):
-            found = _first_difference(a, b, f"{path}[{index}]")
-            if found:
+            found = _first_difference(a, b, path + (index,))
+            if found is not None:
                 return found
-        return None if len(left) == len(right) else f"{path}[{min(len(left), len(right))}]"
+        return None if len(left) == len(right) else path + (min(len(left), len(right)),)
     return None if left == right else path
 
 
-def _safe_path(path: str) -> str:
-    """A key path with every key that is not a plain field name masked, so no label leaves the run."""
-    return re.sub(r"\.([^.\[]+)", lambda m: "." + (m.group(1) if re.fullmatch(r"[a-z_][a-z0-9_]{0,63}", m.group(1)) else "<key>"), path)
+def safe_path(path: tuple[str | int, ...]) -> str:
+    """A key path that keeps list indices and the view's own block names; any other key is <key>."""
+    text = "$"
+    for depth, part in enumerate(path):
+        if isinstance(part, int):
+            text += f"[{part}]"
+        else:
+            text += "." + (part if depth == 0 and part in VIEW_BLOCKS else "<key>")
+    return text
 
 
 def parity(left: Path, right: Path) -> dict[str, Any]:
     a, b = left.read_bytes(), right.read_bytes()
     if a == b:
         return {"equal": True, "bytes": len(a), "first_difference": None}
-    found = _first_difference(json.loads(a), json.loads(b)) or "$"
+    found = safe_path(_first_difference(json.loads(a), json.loads(b)) or ())
     print(f"parity: first differing key path {found}", file=sys.stderr)
-    return {"equal": False, "bytes": [len(a), len(b)], "first_difference": _safe_path(found)}
+    return {"equal": False, "bytes": [len(a), len(b)], "first_difference": found}
 
 
 def _full_scans(run: dict[str, Any]) -> dict[str, Any]:
