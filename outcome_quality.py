@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import hashlib
 from collections import defaultdict
+from operator import itemgetter
 
 import usage
 import observatory
@@ -98,13 +99,20 @@ def _read_outcome_records(connection):
     cursor = connection.cursor()
     cursor.row_factory = None
     rows = cursor.execute(RECEIPT_QUERY).fetchall()
-    records = _parse_records([row[-1] for row in rows])
-    return [(row[:-1], record) for row, record in zip(rows, records)]
+    records = _parse_records(list(map(itemgetter(-1), rows)))
+    return list(zip(map(itemgetter(slice(None, -1)), rows), records))
 
 
 def _outcome_records(connection):
     """(OUTCOME_COLUMNS values, parsed record) for each receipt with an outcome, in ledger order."""
     return read_memo(connection, 'outcome_records', lambda: _read_outcome_records(connection))
+
+
+def _bound_records(connection):
+    """The receipts whose stored vendor and native session columns are both set, in ledger order."""
+    native = COLUMN['native_session_id']
+    return read_memo(connection, 'bound_records', lambda: [(row, r) for row, r in _outcome_records(connection)
+                                                           if row[native] is not None and r.get('vendor') is not None])
 
 
 def _receipts(connection):
@@ -416,10 +424,13 @@ def _rollup_usage(connection):
     if not observatory.has_managed_rollup(connection):
         return {}
     usable = {(row[0], row[1]): [] for row in connection.execute('SELECT vendor, session_id FROM managed_usage_sessions WHERE stale=0')}
-    for row in connection.execute('SELECT * FROM managed_usage_days'):
-        days = usable.get((row['vendor'], row['session_id']))
+    cursor = connection.cursor()
+    cursor.row_factory = None
+    keys = ('day', 'events', 'latest', *observatory.TOKEN_COLUMNS)
+    for row in cursor.execute(f"SELECT vendor, session_id, day_utc, events, latest_timestamp_utc, {', '.join(observatory.TOKEN_COLUMNS)} FROM managed_usage_days"):
+        days = usable.get((row[0], row[1]))
         if days is not None:
-            days.append({'day': row['day_utc'], 'events': row['events'], 'latest': row['latest_timestamp_utc'], **{key: row[key] for key in observatory.TOKEN_COLUMNS}})
+            days.append(dict(zip(keys, row[2:])))
     return usable
 
 
@@ -436,10 +447,7 @@ def _session_latest(session):
 
 def _managed_sessions(connection):
     sessions = {}
-    native = COLUMN['native_session_id']
-    for row, r in _outcome_records(connection):
-        if r.get('vendor') is None or row[native] is None:  # the stored vendor and native session columns
-            continue
+    for _row, r in _bound_records(connection):
         s = sessions.setdefault((r['vendor'], r['native_session_id']), {'outcomes': {}, 'usage': [], 'bound': []})
         if r.get('project_id') or r['outcome_id'] not in s['outcomes']:
             s['outcomes'][r['outcome_id']] = r.get('project_id') or s['outcomes'].get(r['outcome_id'])
@@ -819,7 +827,7 @@ def accounting_view(connection, *, reporting=None, days=None, now=None, registry
     if not portfolio._table_exists(connection, 'portfolio_daily') or portfolio.period_bounds(days, now) is None:
         return {**base, 'detail_code': 'store_schema_before_portfolio' if portfolio.period_bounds(days, now) else 'unsupported_window'}
     reporting = _reporting(reporting)
-    projects_rows = {row['project_id']: row for row in connection.execute('SELECT project_id, project_code, public_label, category FROM projects')}
+    projects_rows = {row['project_id']: row for row in observatory.project_rows(connection)}
     public = lambda registry_id: (projects_rows[registry_id]['public_label'] or projects_rows[registry_id]['project_code']) if registry_id in projects_rows else registry_id
     keys_by_measured, resolutions = defaultdict(set), defaultdict(list)
     groups_by_key = {entry['key']: entry['groups'] for entry in (reporting or {}).get('repositories', [])}

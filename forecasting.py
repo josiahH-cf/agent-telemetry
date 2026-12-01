@@ -486,7 +486,11 @@ def view(connection: sqlite3.Connection | None, scope: dict[str, Any], *, capaci
     if connection is None or not _has_tables(connection):
         return {**base, "status": "unavailable", "request_reason": base["request_reason"] or "forecast_store_unavailable"}
     admissions, observations, rejected = _events(connection)
-    latest = connection.execute("SELECT status FROM runs ORDER BY run_id DESC LIMIT 1").fetchone()
+    if observatory.in_read_scope(connection):
+        newest = observatory.newest_runs(connection).get("any")
+        latest = None if newest is None else (newest["status"],)
+    else:
+        latest = connection.execute("SELECT status FROM runs ORDER BY run_id DESC LIMIT 1").fetchone()
     if latest is not None and latest[0] != "success":
         return {**base, "status": "unavailable", "request_reason": "collection_generation_incomplete",
             "comparisons": [{"forecast_id": key, "forecast": value["forecast"], "status": "unavailable", "reason": "collection_generation_incomplete", "errors": []} for key, value in admissions.items() if key in (scope.get("forecast_comparisons") or [])]}

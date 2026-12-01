@@ -19,6 +19,7 @@ from itertools import repeat
 from operator import itemgetter
 from pathlib import Path
 
+import code_evidence
 import observatory
 import outcome_quality
 from tools import attention
@@ -73,20 +74,21 @@ def outcome_fields(connection):
     facts = outcome_quality._run_facts(connection)
     registered = _meta(connection, 'economics_projects', {})
     registered.update({r['project_code']: r['public_label'] or r['project_code']
-                       for r in connection.execute('SELECT project_code,public_label FROM projects WHERE registered=1')})
+                       for r in observatory.project_rows(connection) if r['registered'] == 1})
     # Bulk buckets resolve by explicit rules but name no project: a bucket session is unknown association.
     for bucket in observatory.BUCKET_IDS:
         registered.pop(bucket, None)
     links = _meta(connection, 'economics_project_links', {})
     labels = {label: code for code, label in registered.items()}
     has_code = observatory.has_table(connection, 'code_observations')
-    # Each revision's code projects from one read of the table (on first need), not one index scan per revision.
+    # Each revision's code projects from the read's one pass over the table (on first need), not one
+    # index scan per revision.
     code_projects = {}
 
     def revision_rows(revision):
         if not code_projects:
             code_projects[None] = None
-            for r in connection.execute('SELECT native_revision, project_id FROM code_observations'):
+            for r in code_evidence.observation_rows(connection):
                 code_projects.setdefault(r['native_revision'], []).append(r['project_id'])
         return code_projects.get(revision) or ()
 
@@ -598,11 +600,11 @@ def _consumer_snapshot(connection, project_root, state_root, now):
     import portfolio
 
     buckets = portfolio._collect_buckets(connection, None, snapshot['collection']['date'], lambda r: [(r['day_utc'], r['project_id'])])
-    labels = {r['project_id']: r['public_label'] or r['project_code'] for r in connection.execute('SELECT project_id,public_label,project_code FROM projects')}
+    labels = {r['project_id']: r['public_label'] or r['project_code'] for r in observatory.project_rows(connection)}
     snapshot['metrics']['observatory']['daily'] = [
-        {'date': day, 'project_id': labels.get(pid, pid), 'cost_usd': portfolio._metrics(bucket)['api_equivalent_cost_usd'],
-         'unpriced_tokens': portfolio._metrics(bucket)['unpriced_tokens'], 'tokens': portfolio._metrics(bucket)['tokens']}
-        for (day, pid), bucket in buckets.items()]
+        {'date': day, 'project_id': labels.get(pid, pid), 'cost_usd': metrics['api_equivalent_cost_usd'],
+         'unpriced_tokens': metrics['unpriced_tokens'], 'tokens': metrics['tokens']}
+        for (day, pid), metrics in ((key, portfolio._metrics(bucket)) for key, bucket in buckets.items())]
     try:
         parsed = attention.parse_ledger(state_root, attention.load_public_project_map(project_root), now=now)
         deferred = attention.active_deferred_dates(state_root, now=now)

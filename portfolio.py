@@ -576,6 +576,11 @@ def _detail(identity: sqlite3.Row, status: str) -> str | None:
 
 
 def _identities(connection: sqlite3.Connection, now: dt.datetime) -> list[dict[str, Any]]:
+    """Each source identity's state at ``now``; a consumer read builds it once and its readers only read it."""
+    return observatory.read_memo(connection, ("identities", now), lambda: _read_identities(connection, now))
+
+
+def _read_identities(connection: sqlite3.Connection, now: dt.datetime) -> list[dict[str, Any]]:
     roots = {str(row["import_id"]): row for row in connection.execute("SELECT * FROM import_roots")}
     last_success = {str(row["root_id"]): row["last_success_at"] for row in connection.execute("SELECT root_id, last_success_at FROM source_roots")}
     output = []
@@ -629,10 +634,16 @@ def period_bounds(days: Any, now: dt.datetime) -> tuple[int | None, str | None, 
     return None
 
 
-def _collect_buckets(connection: sqlite3.Connection, from_day: str | None, to_day: str, key_of: Any) -> dict[Any, dict[str, Any]]:
+def _window_rows(connection: sqlite3.Connection, table: str, from_day: str | None, to_day: str) -> list[sqlite3.Row]:
+    """One table's rows for one inclusive UTC window; a consumer read reads each window once."""
     clause, params = ("day_utc<=?", [to_day]) if from_day is None else ("day_utc>=? AND day_utc<=?", [from_day, to_day])
+    return observatory.read_memo(connection, ("window_rows", table, from_day, to_day),
+                                 lambda: connection.execute(f"SELECT * FROM {table} WHERE {clause}", params).fetchall())
+
+
+def _collect_buckets(connection: sqlite3.Connection, from_day: str | None, to_day: str, key_of: Any) -> dict[Any, dict[str, Any]]:
     buckets: dict[Any, dict[str, Any]] = {}
-    for row in connection.execute(f"SELECT * FROM portfolio_daily WHERE {clause}", params):
+    for row in _window_rows(connection, "portfolio_daily", from_day, to_day):
         for key in key_of(row):
             bucket = buckets.setdefault(key, _blank())
             for column in TOKEN_COLUMNS:
@@ -641,7 +652,7 @@ def _collect_buckets(connection: sqlite3.Connection, from_day: str | None, to_da
             bucket["unpriced"] += int(row["unpriced_tokens"])
             bucket["session_days"] += int(row["sessions"])
             bucket["rows"] += 1
-    for row in connection.execute(f"SELECT * FROM portfolio_session_days WHERE {clause}", params):
+    for row in _window_rows(connection, "portfolio_session_days", from_day, to_day):
         for key in key_of(row):
             if key in buckets:
                 buckets[key]["sessions"].add((row["vendor"], row["session_id"]))
@@ -707,6 +718,10 @@ def project_periods(connection: sqlite3.Connection, days: Any, now: dt.datetime)
     bounds = period_bounds(days, now)
     if bounds is None:
         return {}
+    return observatory.read_memo(connection, ("project_periods", bounds), lambda: _read_project_periods(connection, bounds))
+
+
+def _read_project_periods(connection: sqlite3.Connection, bounds: tuple[int | None, str | None, str]) -> dict[str, dict[str, Any]]:
     window_days, from_day, to_day = bounds
     buckets = _collect_buckets(connection, from_day, to_day, lambda row: [str(row["project_id"])])
     return {project: {"days": window_days, "from_day": from_day, "to_day": to_day, **{key: value for key, value in _metrics(bucket).items() if key != "token_classes"}, "metrics": dict(METRICS)} for project, bucket in buckets.items()}

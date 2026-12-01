@@ -73,7 +73,10 @@ def open_read_only(path: Path) -> sqlite3.Connection:
 
 
 def generation(connection: sqlite3.Connection) -> dict[str, Any]:
-    row = connection.execute("SELECT run_id, started_at, finished_at, mode, semantic_digest FROM runs WHERE status='success' ORDER BY run_id DESC LIMIT 1").fetchone()
+    if observatory.in_read_scope(connection):
+        row = observatory.newest_runs(connection).get("success")
+    else:
+        row = connection.execute("SELECT run_id, started_at, finished_at, mode, semantic_digest FROM runs WHERE status='success' ORDER BY run_id DESC LIMIT 1").fetchone()
     if row is None:
         return {"run_id": None, "finished_at": None, "digest": None, "status": "never-collected"}
     return {"run_id": int(row["run_id"]), "started_at": row["started_at"], "finished_at": row["finished_at"], "mode": row["mode"], "digest": row["semantic_digest"], "status": "ok"}
@@ -86,9 +89,12 @@ def collection_view(connection: sqlite3.Connection) -> dict[str, Any]:
     layers or schema validation failed is reported here with its sanitized detail code.
     """
 
-    row = connection.execute(
-        "SELECT status, detail_code, started_at, finished_at FROM runs WHERE status IN ('success','failure') ORDER BY run_id DESC LIMIT 1"
-    ).fetchone()
+    if observatory.in_read_scope(connection):
+        row = observatory.newest_runs(connection).get("completed")
+    else:
+        row = connection.execute(
+            "SELECT status, detail_code, started_at, finished_at FROM runs WHERE status IN ('success','failure') ORDER BY run_id DESC LIMIT 1"
+        ).fetchone()
     if row is None:
         return dict(UNKNOWN_COLLECTION)
     status = str(row["status"]) if row["status"] in COLLECTION_STATUSES else "unknown"
@@ -151,7 +157,7 @@ def projects_view(connection: sqlite3.Connection, *, days: Any, project_id: str 
     if isinstance(days, int) and not isinstance(days, bool) and days > 0:
         since = _iso(now - dt.timedelta(days=days))
     windows: dict[Any, dict[str, Any]] | None = None
-    for row in connection.execute("SELECT * FROM projects ORDER BY cost_usd DESC, project_id"):
+    for row in observatory.projects_by_cost(connection):
         public_id = row["public_label"] or row["project_code"]
         if project_id and project_id not in (public_id, row["project_id"], row["project_code"]):
             continue
@@ -180,6 +186,12 @@ def projects_view(connection: sqlite3.Connection, *, days: Any, project_id: str 
     return rows
 
 
+def _session_scan(connection: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Every session's folder, directory, window columns and tokens; a consumer read reads the table once."""
+    return observatory.read_memo(connection, "session_scan", lambda: connection.execute(
+        "SELECT host_os, raw_cwd, last_ts, project_id, vendor, session_id, cost_usd, unpriced_tokens, tokens_json FROM sessions").fetchall())
+
+
 def _project_windows(connection: sqlite3.Connection, since: str) -> dict[Any, dict[str, Any]]:
     """Each project's sessions whose last observation is at or after ``since``, from one read of the table.
 
@@ -187,7 +199,9 @@ def _project_windows(connection: sqlite3.Connection, since: str) -> dict[Any, di
     distinct ``vendor:session_id`` keys, the dollars in that order, unpriced tokens and session tokens.
     """
     windows: dict[Any, dict[str, Any]] = {}
-    for s in connection.execute("SELECT project_id, vendor, session_id, cost_usd, unpriced_tokens, tokens_json FROM sessions WHERE last_ts>=?", (since,)):
+    for s in _session_scan(connection):
+        if s["last_ts"] is None or not s["last_ts"] >= since:
+            continue
         window = windows.setdefault(s["project_id"], {"sessions": set(), "cost": [], "unpriced": 0, "tokens": 0})
         if s["vendor"] is not None and s["session_id"] is not None:
             window["sessions"].add(f"{s['vendor']}:{s['session_id']}")
@@ -229,7 +243,7 @@ def _read_oa_project_codes(connection: sqlite3.Connection) -> tuple[dict[str, st
     except (TypeError, json.JSONDecodeError):
         links = {}
     links = {str(k): str(v) for k, v in links.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(links, dict) else {}
-    public = {str(r["project_code"]): str(r["public_label"] or r["project_code"]) for r in connection.execute("SELECT project_code, public_label FROM projects")}
+    public = {str(r["project_code"]): str(r["public_label"] or r["project_code"]) for r in observatory.project_rows(connection)}
     return links, public
 
 
@@ -247,8 +261,7 @@ def _read_oa_session_projects(connection: sqlite3.Connection) -> dict[tuple[str,
         # Inside a read: the events with an outcome come from the read's one ordered pass, and only the
         # events without one (a keyed search) are read here.
         native, project = (outcome_quality.COLUMN[name] for name in ("native_session_id", "project_id"))
-        rows = [(record["vendor"], row[native], row[project]) for row, record in outcome_quality._outcome_records(connection)
-                if row[native] is not None and record.get("vendor") is not None]
+        rows = [(record["vendor"], row[native], row[project]) for row, record in outcome_quality._bound_records(connection)]
         rows += connection.execute("SELECT DISTINCT vendor, native_session_id, project_id FROM outcome_events WHERE outcome_id IS NULL AND native_session_id IS NOT NULL AND vendor IS NOT NULL").fetchall()
     for row in rows:
         found.setdefault((str(row[0]), str(row[1])), set()).add(str(row[2]) if row[2] else None)
@@ -417,7 +430,7 @@ def coverage_view(connection: sqlite3.Connection, now: dt.datetime) -> dict[str,
     elif not any(r["environment"] == "work" for r in roots) and all(item["status"] == "never-observed" for item in work_imports):
         missing.append({"source": "work-host", "status": "never-observed", "detail": "a Work metadata import is configured but no snapshot has been accepted"})
     environments: dict[str, int] = {}
-    for row in connection.execute("SELECT host_os, raw_cwd FROM sessions"):
+    for row in _session_scan(connection):
         key = f"{row['host_os']}:{execution_env(row['raw_cwd'])}"
         environments[key] = environments.get(key, 0) + 1
     return {"roots": roots, "missing": missing, **additions, "unpriced_note": "unpriced_tokens are volumes whose model/price is unknown; they are never folded into dollars",

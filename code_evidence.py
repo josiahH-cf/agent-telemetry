@@ -202,7 +202,14 @@ def public_rows(connection):
     return [{'change_id': r['change_id'], 'project_id': r['project_id'], 'at': r['at'],
              'date': r['at'][:10], 'files_changed': r['files_changed'], 'insertions': r['insertions'],
              'deletions': r['deletions'], 'source': 'read_only_git_first_parent'}
-            for r in connection.execute('SELECT * FROM code_observations ORDER BY at,change_id')]
+            for r in observation_rows(connection)]
+
+
+def observation_rows(connection):
+    """Every code observation in (at, change_id) order; a consumer read reads the table once."""
+    import observatory
+
+    return observatory.read_memo(connection, 'code_observations', lambda: connection.execute('SELECT * FROM code_observations ORDER BY at,change_id').fetchall())
 
 
 def coverage(connection):
@@ -217,7 +224,7 @@ def coverage(connection):
     rejections = json.loads(rejection_row[0]) if rejection_row else []
     project_row = connection.execute("SELECT value FROM meta WHERE key='economics_projects'").fetchone()
     approved = set(json.loads(project_row[0])) if project_row else set()
-    approved |= {r[0] for r in connection.execute('SELECT project_code FROM projects WHERE registered=1')}
+    approved |= {r['project_code'] for r in observatory.project_rows(connection) if r['registered'] == 1}
     approved |= {r[0] for r in connection.execute('SELECT DISTINCT project_id FROM code_observations')}
     by_project = {}
     for pid in {r['project_id'] for r in rows} & approved:

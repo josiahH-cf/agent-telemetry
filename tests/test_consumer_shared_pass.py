@@ -118,6 +118,67 @@ class OnePassTests(OrderingStore):
                 scans = [sql for sql in statements if sql.startswith(("SELECT", "WITH")) and any(line == "SCAN sessions" for line in self.plan(sql))]
                 self.assertLessEqual(len(scans), 2, scans)
 
+    def test_no_table_is_read_in_full_more_than_once_per_read(self) -> None:
+        scope = {**fixture.SCOPES["reporting"], "history": {"days": 30}, "weekly_account": True, "sessions": fixture.SCOPES["sessions"]["sessions"]}
+        scans: dict[str, int] = {}
+        for sql in self.traced(scope):
+            sql = normalize_sql(sql)
+            if not re.match(r"(?i)\s*(select|with)\b", sql):
+                continue
+            for line in self.plan(sql):
+                match = re.fullmatch(r"SCAN (\w+)(?: AS \w+)?", line)
+                if match:
+                    scans[match.group(1)] = scans.get(match.group(1), 0) + 1
+        self.assertEqual({table: count for table, count in scans.items() if count > 1}, {})
+        self.assertIn("sessions", scans)
+
+    def test_the_shared_run_walk_answers_like_each_run_statement(self) -> None:
+        connection = sqlite3.connect(self.store)
+        try:
+            with connection:
+                connection.execute("INSERT INTO runs(started_at, finished_at, mode, status, detail_code) VALUES('2026-09-16T11:55:00Z', '2026-09-16T11:56:00Z', 'incremental', 'failure', 'scan_partial')")
+                connection.execute("INSERT INTO runs(started_at, finished_at, mode, status) VALUES('2026-09-16T11:58:00Z', NULL, 'incremental', 'collected')")
+        finally:
+            connection.close()
+        for histories in ("newest collected", "newest failure", "no success at all"):
+            if histories == "no success at all":
+                connection = sqlite3.connect(self.store)
+                try:
+                    with connection:
+                        connection.execute("UPDATE runs SET status='failure' WHERE status='success'")
+                finally:
+                    connection.close()
+            connection = consumer.open_read_only(self.store)
+            try:
+                alone = (consumer.generation(connection), consumer.collection_view(connection),
+                         tuple(connection.execute("SELECT status FROM runs ORDER BY run_id DESC LIMIT 1").fetchone()))
+                with observatory.read_scope(connection):
+                    newest = observatory.newest_runs(connection)
+                    shared = (consumer.generation(connection), consumer.collection_view(connection), (newest["any"]["status"],))
+            finally:
+                connection.close()
+            self.assertEqual(shared, alone, histories)
+            self.assertEqual(alone[1]["status"], "failure")
+            self.assertEqual(alone[0]["status"], "never-collected" if histories == "no success at all" else "ok")
+            connection = sqlite3.connect(self.store)
+            try:
+                with connection:
+                    connection.execute("DELETE FROM runs WHERE status='collected'")
+            finally:
+                connection.close()
+
+    def test_the_project_orders_equal_the_statements_they_replace(self) -> None:
+        connection = consumer.open_read_only(self.store)
+        try:
+            by_cost = [tuple(row) for row in connection.execute("SELECT * FROM projects ORDER BY cost_usd DESC, project_id")]
+            in_table_order = [tuple(row) for row in connection.execute("SELECT * FROM projects")]
+            with observatory.read_scope(connection):
+                self.assertEqual([tuple(row) for row in observatory.projects_by_cost(connection)], by_cost)
+                self.assertEqual([tuple(row) for row in observatory.project_rows(connection)], in_table_order)
+        finally:
+            connection.close()
+        self.assertGreater(len(by_cost), 1)
+
     def test_the_outcome_items_are_built_once_per_read(self) -> None:
         calls = []
         original = outcome_quality._outcome_items

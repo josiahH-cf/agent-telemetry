@@ -647,6 +647,38 @@ def managed_rollup_counts(connection: sqlite3.Connection) -> dict[str, int] | No
             "unbuilt": sum(key not in state for key in managed)}
 
 
+def project_rows(connection: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Every project row in table order; a consumer read reads the table once and every reader shares it."""
+    return read_memo(connection, "project_rows", lambda: connection.execute("SELECT * FROM projects ORDER BY rowid").fetchall())
+
+
+def projects_by_cost(connection: sqlite3.Connection) -> list[sqlite3.Row]:
+    """``project_rows`` in ``ORDER BY cost_usd DESC, project_id`` order (cost is NOT NULL, project_id the key)."""
+    return sorted(project_rows(connection), key=lambda row: (-row["cost_usd"], row["project_id"]))
+
+
+NEWEST_RUNS_QUERY = ("SELECT run_id, status, detail_code, started_at, finished_at, mode, semantic_digest FROM runs "
+                     "WHERE run_id>=COALESCE((SELECT run_id FROM runs WHERE status='success' ORDER BY run_id DESC LIMIT 1), -9223372036854775808) "
+                     "ORDER BY run_id DESC")
+
+
+def newest_runs(connection: sqlite3.Connection) -> dict[str, sqlite3.Row]:
+    """The newest run (``any``), newest completed run (``completed``: success or failure) and newest
+    successful run (``success``), from one statement: the runs back to that success (all runs when none)."""
+
+    def read() -> dict[str, sqlite3.Row]:
+        found: dict[str, sqlite3.Row] = {}
+        for row in connection.execute(NEWEST_RUNS_QUERY):
+            found.setdefault("any", row)
+            if row["status"] in ("success", "failure"):
+                found.setdefault("completed", row)
+            if row["status"] == "success":
+                found.setdefault("success", row)
+        return found
+
+    return read_memo(connection, "newest_runs", read)
+
+
 def session_row(connection: sqlite3.Connection, vendor: Any, session_id: Any, columns: str = "*") -> sqlite3.Row | None:
     """One stored session by its primary key, which the derived rebuild always writes as ``session_key``.
 
@@ -1386,7 +1418,7 @@ def economics_summary(connection: sqlite3.Connection) -> dict[str, Any]:
     """
     return {"source_roots": _summary_roots(connection), "projects": [
         {"project_id": row["public_label"] or row["project_code"], "project_code": row["project_code"], "public_label": row["public_label"], "category": row["category"]}
-        for row in connection.execute("SELECT project_code, public_label, category FROM projects ORDER BY cost_usd DESC,project_id")]}
+        for row in projects_by_cost(connection)]}
 
 
 def public_summary(connection: sqlite3.Connection) -> dict[str, Any]:
