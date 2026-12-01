@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import secrets
 from collections import defaultdict
 from operator import itemgetter
 
@@ -85,13 +86,21 @@ def _brace_delimited(text):
     return stripped[:1] == '{' and stripped[-1:] == '}'
 
 
+# A string drawn at random once per process: no stored record can hold it, by any spelling.
+_RECORD_MARKER = secrets.token_hex(16)
+_RECORD_SEPARATOR = f',\n"{_RECORD_MARKER}",\n'
+
+
 def _parse_records(texts):
     """``json.loads`` of each stored record, decoded a batch at a time where that cannot differ.
 
     A batch decodes as one JSON array only when every record text is a string that, stripped, starts
-    with ``{`` and ends with ``}``. Records are joined by a comma and a newline, and a JSON string may
-    not hold a raw newline, so no string can run across two records. The array must then hold exactly
-    one object per record. Anything else decodes one record at a time, raising as ``json.loads`` does.
+    with ``{`` and ends with ``}``. Between two records the array holds the process's random marker,
+    and it must decode to exactly object, marker, object, ..., object. No record can produce the marker,
+    so every marker the array holds at its top level is one of the separators: each separator then lies
+    outside every record and outside any string, and each record text is exactly one object that
+    decodes alone to the same value. Anything else decodes one record at a time, raising as
+    ``json.loads`` does.
     """
     records = []
     for start in range(0, len(texts), _RECORD_BATCH):
@@ -99,12 +108,14 @@ def _parse_records(texts):
         parsed = None
         if all(type(text) is str and _brace_delimited(text) for text in chunk):
             try:
-                parsed = json.loads('[' + ',\n'.join(chunk) + ']')
+                parsed = json.loads('[' + _RECORD_SEPARATOR.join(chunk) + ']')
             except (ValueError, RecursionError):
                 parsed = None
-        if parsed is None or len(parsed) != len(chunk) or not all(type(record) is dict for record in parsed):
-            parsed = [json.loads(text) for text in chunk]
-        records.extend(parsed)
+        if (parsed is None or len(parsed) != 2 * len(chunk) - 1 or parsed[1::2] != [_RECORD_MARKER] * (len(chunk) - 1)
+                or not all(type(record) is dict for record in parsed[0::2])):
+            records.extend([json.loads(text) for text in chunk])
+        else:
+            records.extend(parsed[0::2])
     return records
 
 

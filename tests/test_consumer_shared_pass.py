@@ -293,6 +293,11 @@ class ParseAndCollectorTests(unittest.TestCase):
             ['{"a":1},{"b":"', '"}'],
             # Brace-delimited texts whose string would run across the join into a third text's extra object.
             ['{"a":"}', '{"}', '{"c":1},{"d":2}'],
+            # An array left open in one text and closed in the next, while a third text holds two objects:
+            # the batch would hold one object per text without each text being one object.
+            ['{"a":[{}', '{}]}', '{"c":1},{"d":2}'],
+            # A text that copies the separator's shape around a guessed marker.
+            ['{"a":[{}', '{}]},"' + "0" * 32 + '",{"x":1}'],
         ):
             with self.subTest(odd=odd):
                 with self.assertRaises(json.JSONDecodeError) as start:
