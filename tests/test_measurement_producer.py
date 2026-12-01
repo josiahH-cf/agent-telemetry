@@ -104,18 +104,29 @@ class PricingCoverageTests(unittest.TestCase):
                 self.assertEqual(row["retrieved_at"], retrieved.get(model, "2026-10-20"))
                 self.assertTrue(row["source"].startswith("https://developers.openai.com/"))
                 self.assertIsNone(row["cache_write"])  # distinct 30m/12h write rates; records report no duration
-        self.assertEqual(PRICES["verified_at"], "2026-11-29")
+        self.assertEqual(PRICES["verified_at"], "2026-12-01")
 
     def test_unknown_neighbours_and_unratified_models_stay_unpriced(self) -> None:
         for vendor, model in (("openai", "codex-auto-review"), ("openai", "gpt-5.3-codex-spark"), ("openai", "unknown"),
-                              ("openai", "gpt-6.1-sol-mini"), ("anthropic", "claude-haiku-5-5"), ("anthropic", "claude-opus-5-5-fast")):
+                              ("openai", "gpt-6.1-sol-mini"), ("anthropic", "claude-haiku-5-5"), ("anthropic", "claude-opus-5-5-fast"),
+                              ("anthropic", "unknown")):
             with self.subTest(model=model):
                 result = self.price(vendor, model, input_tokens=1000, output_tokens=10)
                 self.assertEqual(result["usd"], 0.0)
                 self.assertEqual(result["unpriced_tokens"], 1010)
-        self.assertEqual(set(PRICES["unpriced_models"]), {"codex-auto-review", "gpt-5.3-codex-spark", "claude-haiku-5-5"})
+        self.assertEqual(set(PRICES["unpriced_models"]), {"codex-auto-review", "gpt-5.3-codex-spark", "claude-haiku-5-5", "unknown"})
         # Haiku 5.5 rates depend on each request's prompt length; aggregate pricing cannot apply that tier.
         self.assertEqual(PRICES["unpriced_models"]["claude-haiku-5-5"]["reason"], "per_request_prompt_length_tier_not_applied_by_aggregate_pricing")
+        # "unknown" is the collector's placeholder when a usage record carries no valid model id; no rate card prices it.
+        self.assertEqual((usage.safe_identifier(None), usage.safe_identifier("<synthetic>")), ("unknown", "unknown"))
+        self.assertEqual(PRICES["unpriced_models"]["unknown"]["reason"], "no_valid_model_id_in_usage_record")
+        # MC-R07: every model on the 2026-12-01 list of observed models without a price row carries that day's check.
+        for model in ("claude-haiku-5-5", "unknown"):
+            with self.subTest(listed=model):
+                entry = PRICES["unpriced_models"][model]
+                self.assertEqual(set(entry), {"vendor", "reason", "source", "retrieved_at"})
+                self.assertEqual((entry["vendor"], entry["retrieved_at"]), ("anthropic", "2026-12-01"))
+                self.assertEqual(entry["source"], "https://platform.claude.com/docs/en/about-claude/pricing")
         self.assertTrue(all(model not in PRICES["models"] for model in PRICES["unpriced_models"]))
 
     def test_subset_semantics_and_unreported_cache_write_duration(self) -> None:
@@ -144,7 +155,8 @@ class PricingCoverageTests(unittest.TestCase):
         self.assertAlmostEqual(current["usd"], 1.0)
         view = consumer.pricing_view(PROJECT_ROOT)
         self.assertEqual(view["unpriced_models"], {"codex-auto-review": "no_exact_row_on_official_rate_card", "gpt-5.3-codex-spark": "no_exact_row_on_official_rate_card",
-                                                   "claude-haiku-5-5": "per_request_prompt_length_tier_not_applied_by_aggregate_pricing"})
+                                                   "claude-haiku-5-5": "per_request_prompt_length_tier_not_applied_by_aggregate_pricing",
+                                                   "unknown": "no_valid_model_id_in_usage_record"})
         self.assertIn({"model": "gpt-5.6-sol", "superseded_on": "2026-10-20", "reason": "official_standard_rate_changed_effective_date_unpublished"}, view["superseded"])
         self.assertEqual(view["basis"], "standard_api_list_price_equivalent")
         self.assertNotIn("30.0", json.dumps(view))

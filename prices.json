@@ -327,7 +327,7 @@
   },
   "schema_version": 2,
   "unit": "per_million_tokens",
-  "verified_at": "2026-11-29",
+  "verified_at": "2026-12-01",
   "basis": "standard_api_list_price_equivalent",
   "qualification": "Standard global first-party API list prices. Batch, flex, fast/priority, data-residency/regional and other mode modifiers are not observed in provider records and are never applied; observed usage remains priced at the standard equivalent, not as an invoice or subscription charge. OpenAI cache-write tokens stay unpriced when the card lists distinct 30m/12h write rates because records do not report the duration.",
   "unpriced_models": {
@@ -346,7 +346,13 @@
     "claude-haiku-5-5": {
       "vendor": "anthropic",
       "reason": "per_request_prompt_length_tier_not_applied_by_aggregate_pricing",
-      "retrieved_at": "2026-11-29",
+      "retrieved_at": "2026-12-01",
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+    },
+    "unknown": {
+      "vendor": "anthropic",
+      "reason": "no_valid_model_id_in_usage_record",
+      "retrieved_at": "2026-12-01",
       "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     }
   },
