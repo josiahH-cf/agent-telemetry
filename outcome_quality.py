@@ -9,6 +9,7 @@ import json
 import hashlib
 import secrets
 from collections import defaultdict
+from itertools import repeat
 from operator import itemgetter
 
 import usage
@@ -91,6 +92,25 @@ _RECORD_MARKER = secrets.token_hex(16)
 _RECORD_SEPARATOR = f',\n"{_RECORD_MARKER}",\n'
 
 
+def _all_brace_delimited(chunk):
+    """``all(type(text) is str and _brace_delimited(text) for text in chunk)``.
+
+    A text that already starts with ``{`` and ends with ``}`` is brace-delimited, since stripping removes
+    neither brace, so a chunk of such strings is checked in bulk and any other chunk text by text.
+    """
+    if set(map(type, chunk)) == {str} and all(map(str.startswith, chunk, repeat('{'))) and all(map(str.endswith, chunk, repeat('}'))):
+        return True
+    return all(type(text) is str and _brace_delimited(text) for text in chunk)
+
+
+def _batch_text(chunk):
+    """``'[' + _RECORD_SEPARATOR.join(chunk) + ']'``, copying the chunk's texts once instead of three times."""
+    parts = list(chunk)
+    parts[0] = '[' + parts[0]
+    parts[-1] = parts[-1] + ']'
+    return _RECORD_SEPARATOR.join(parts)
+
+
 def _parse_records(texts):
     """``json.loads`` of each stored record, decoded a batch at a time where that cannot differ.
 
@@ -106,13 +126,13 @@ def _parse_records(texts):
     for start in range(0, len(texts), _RECORD_BATCH):
         chunk = texts[start:start + _RECORD_BATCH]
         parsed = None
-        if all(type(text) is str and _brace_delimited(text) for text in chunk):
+        if _all_brace_delimited(chunk):
             try:
-                parsed = json.loads('[' + _RECORD_SEPARATOR.join(chunk) + ']')
+                parsed = json.loads(_batch_text(chunk))
             except (ValueError, RecursionError):
                 parsed = None
         if (parsed is None or len(parsed) != 2 * len(chunk) - 1 or parsed[1::2] != [_RECORD_MARKER] * (len(chunk) - 1)
-                or not all(type(record) is dict for record in parsed[0::2])):
+                or set(map(type, parsed[0::2])) != {dict}):
             records.extend([json.loads(text) for text in chunk])
         else:
             records.extend(parsed[0::2])
@@ -120,11 +140,17 @@ def _parse_records(texts):
 
 
 def _read_outcome_records(connection):
+    """The ordered pass, fetched and decoded a batch at a time so the stored texts of one batch are freed before the next.
+
+    Each fetched batch is exactly one decoding batch of ``_parse_records``: the same rows, decoded the same way.
+    """
     cursor = connection.cursor()
     cursor.row_factory = None
-    rows = cursor.execute(RECEIPT_QUERY).fetchall()
-    records = _parse_records(list(map(itemgetter(-1), rows)))
-    return list(zip(map(itemgetter(slice(None, -1)), rows), records))
+    cursor.execute(RECEIPT_QUERY)
+    records = []
+    while rows := cursor.fetchmany(_RECORD_BATCH):
+        records.extend(zip(map(itemgetter(slice(None, -1)), rows), _parse_records(list(map(itemgetter(-1), rows)))))
+    return records
 
 
 def _outcome_records(connection):
