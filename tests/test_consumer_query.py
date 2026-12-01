@@ -6,17 +6,20 @@ changes on the same test-built store. No repository data file is read.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import io
 import json
 import re
 import shutil
 import sqlite3
+import sys
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import consumer
+import economics
 import observatory
 import outcome_quality
 from tests import consumer_fixture as fixture
@@ -24,12 +27,44 @@ from tests.consumer_fixture import EXPECTED, FixtureStore, printed
 from tools.consumer_profile import normalize_sql
 
 SESSION_PLAN = "SEARCH sessions USING INDEX sqlite_autoindex_sessions_1 (session_key=?)"
+# Inside a consumer read every caller shares this one statement: each session's whole row, once.
+READ_LOOKUP = "SELECT * FROM sessions WHERE session_key=? AND vendor=? AND session_id=?"
+LOOKUP = re.compile(r"SELECT (.+) FROM sessions WHERE session_key=\? AND vendor=\? AND session_id=\?")
+ROOT = Path(__file__).resolve().parents[1]
+
+# Every caller of ``observatory.session_row``, each called alone (outside a consumer read) on the fixture
+# store; the phase union also reaches the managed-session lookup and outcome_fields the outcome items' lookup.
+LONE_CALLERS = {
+    "consumer.oa_attribution_view": consumer.oa_attribution_view,
+    "consumer.sessions_view": lambda connection: consumer.sessions_view(connection, [("anthropic", fixture.S1), ("anthropic", fixture.S4), ("openai", fixture.C1)]),
+    "outcome_quality.quality_view": outcome_quality.quality_view,
+    "outcome_quality.phase_usage_union": lambda connection: outcome_quality.phase_usage_union(connection, ["run-four"]),
+    "outcome_quality.feature_history_view": lambda connection: outcome_quality.feature_history_view(connection, {"feature_ids": ["feat-a"], "milestone_outcome_ids": ["ms-1"]}),
+    "economics.outcome_fields": economics.outcome_fields,
+}
 
 
-# The column lists the lookup sites pass the helper (consumer.oa_attribution_view, outcome_quality's
-# outcome items, phase union and feature history, economics.outcome_fields; the rest read every column).
-SITE_COLUMNS = ("*", "project_code, public_label, tokens_json, cost_usd", "vendor,tokens_json,cost_usd,unpriced_tokens",
-                "first_ts,last_ts,models_json", "project_code")
+def lookup_sites() -> set[tuple[str, int]]:
+    """Each (module, line) of the product code that calls ``observatory.session_row``."""
+    sites: set[tuple[str, int]] = set()
+    for path in sorted([*ROOT.glob("*.py"), *ROOT.glob("tools/*.py")]):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "session_row"
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "observatory"):
+                sites.add((path.relative_to(ROOT).as_posix(), node.lineno))
+    return sites
+
+
+def session_reads(connection: sqlite3.Connection, statements: list[str]) -> list[tuple[str, list[str]]]:
+    """Each traced statement whose query plan reads the sessions table, with that plan."""
+    found = []
+    for sql in statements:
+        if sql.split(" ", 1)[0].upper() not in ("SELECT", "WITH"):
+            continue
+        plan = [str(row[3]) for row in connection.execute(f"EXPLAIN QUERY PLAN {sql}")]
+        if any(re.match(r"(?:SEARCH|SCAN) sessions\b", line) for line in plan):
+            found.append((sql, plan))
+    return found
 
 
 class KeyedLookupTests(FixtureStore):
@@ -49,25 +84,63 @@ class KeyedLookupTests(FixtureStore):
                 printed(self.project, self.state, scope)
         return reads
 
-    def test_every_session_lookup_is_a_keyed_search_made_once_per_session(self) -> None:
+    def test_inside_a_read_each_session_lookup_is_the_one_keyed_statement_once_per_session(self) -> None:
         reads = self.reads()
-        statements = {sql for read in reads for sql in read}
-        self.assertEqual([sql for sql in statements if re.search(r"FROM sessions WHERE vendor=\S+ AND session_id=", sql)], [], "a lookup still filters columns without the key")
-        pattern = re.compile(r"(SELECT .+ FROM sessions) WHERE session_key=\? AND vendor=\? AND session_id=\?$")
-        # Inside a read every site shares one helper, which fetches each session's whole row once.
-        self.assertEqual(sorted({match.group(1) for match in (pattern.match(normalize_sql(sql)) for sql in statements) if match}), ["SELECT * FROM sessions"])
-        for read in reads:
-            keyed = [sql for sql in read if pattern.match(normalize_sql(sql))]
-            self.assertGreater(len(keyed), 0)
-            self.assertEqual(len(keyed), len(set(keyed)), "a session row was fetched twice in one read")
-        connection = sqlite3.connect(f"file:{self.store}?mode=ro", uri=True)
+        plans = sqlite3.connect(f"file:{self.store}?mode=ro", uri=True)
         try:
-            for columns in SITE_COLUMNS:
-                select = f"SELECT {columns} FROM sessions"
-                plan = [row[3] for row in connection.execute(f"EXPLAIN QUERY PLAN {select} WHERE session_key=? AND vendor=? AND session_id=?", (None, None, None))]
-                self.assertEqual(plan, [SESSION_PLAN], select)
+            for name, read in zip(fixture.SCOPES, reads):
+                full, lookups = 0, []
+                for sql, plan in session_reads(plans, read):
+                    # The read's one unfiltered pass over the table; every other statement on it is a lookup.
+                    if plan == ["SCAN sessions"] and " WHERE " not in normalize_sql(sql).upper():
+                        full += 1
+                        continue
+                    self.assertEqual((normalize_sql(sql), plan), (READ_LOOKUP, [SESSION_PLAN]), name)
+                    lookups.append(sql)
+                self.assertLessEqual(full, 1, name)
+                # The traced text carries each lookup's key, so a repeated text is one session fetched twice.
+                self.assertGreater(len(set(lookups)), 1, f"{name}: too few sessions looked up to compare")
+                self.assertEqual(len(lookups), len(set(lookups)), f"{name}: a session row was fetched twice in one read")
         finally:
-            connection.close()
+            plans.close()
+
+    def test_outside_a_read_each_caller_reads_its_own_columns_on_the_keyed_plan(self) -> None:
+        helper = observatory.session_row
+        calls: list[tuple[tuple[str, int], str, bool]] = []
+
+        def recorded(connection: sqlite3.Connection, vendor: object, session_id: object, columns: str = "*") -> sqlite3.Row | None:
+            caller = sys._getframe(1)
+            site = (Path(caller.f_code.co_filename).resolve().relative_to(ROOT).as_posix(), caller.f_lineno)
+            calls.append((site, " ".join(columns.split()), observatory.in_read_scope(connection)))
+            return helper(connection, vendor, session_id, columns)
+
+        exercised: set[tuple[str, int]] = set()
+        plans = sqlite3.connect(f"file:{self.store}?mode=ro", uri=True)
+        try:
+            with mock.patch.object(observatory, "session_row", recorded):
+                for name, call in LONE_CALLERS.items():
+                    calls.clear()
+                    statements: list[str] = []
+                    connection = consumer.open_read_only(self.store)
+                    connection.set_trace_callback(lambda sql: statements.append(" ".join(sql.split())))
+                    try:
+                        call(connection)
+                    finally:
+                        connection.close()
+                    self.assertTrue(calls, f"{name} looked up no session")
+                    self.assertEqual([scoped for _site, _columns, scoped in calls if scoped], [], f"{name} looked up inside a read")
+                    read = set()
+                    for sql, plan in session_reads(plans, statements):
+                        match = LOOKUP.fullmatch(normalize_sql(sql))
+                        self.assertIsNotNone(match, f"{name}: {normalize_sql(sql)} is not a keyed lookup")
+                        self.assertEqual(plan, [SESSION_PLAN], f"{name}: {normalize_sql(sql)}")
+                        read.add(match.group(1))  # type: ignore[union-attr]
+                    # Alone, every statement the caller runs on the table is a keyed lookup of the columns it asked for.
+                    self.assertEqual(read, {columns for _site, columns, _scoped in calls}, name)
+                    exercised.update(site for site, _columns, _scoped in calls)
+        finally:
+            plans.close()
+        self.assertEqual(exercised, lookup_sites(), "every session lookup site is exercised outside a read")
 
     def test_a_lone_caller_still_reads_only_its_columns(self) -> None:
         connection = consumer.open_read_only(self.store)
