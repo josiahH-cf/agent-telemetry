@@ -401,14 +401,21 @@ def _reporting(value):
     return {'repositories': repositories, 'projects': projects, 'unclaimed': value.get('unclaimed') == 'own-group'}
 
 
+def _receipt_count(value):
+    """A receipt usage counter: a non-negative int that is not a bool; anything else is None."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
 def _receipt_tokens(vendor, value):
     if not isinstance(value, dict):
         return None
-    number = lambda key: value.get(key) if isinstance(value.get(key), int) and not isinstance(value.get(key), bool) and value.get(key) >= 0 else None
-    if number('input_tokens') is None or number('output_tokens') is None:
+    get = value.get
+    inputs, outputs = _receipt_count(get('input_tokens')), _receipt_count(get('output_tokens'))
+    if inputs is None or outputs is None:
         return None
-    keys = ('input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens') if vendor == 'anthropic' else ('input_tokens', 'output_tokens')
-    return sum(number(key) or 0 for key in keys)
+    if vendor != 'anthropic':
+        return inputs + outputs
+    return inputs + (_receipt_count(get('cache_creation_input_tokens')) or 0) + (_receipt_count(get('cache_read_input_tokens')) or 0) + outputs
 
 
 def _portions(vendor, record):
@@ -498,7 +505,10 @@ def _session_latest(session):
 def _managed_sessions(connection):
     sessions = {}
     for _row, r in _bound_records(connection):
-        s = sessions.setdefault((r['vendor'], r['native_session_id']), {'outcomes': {}, 'usage': [], 'bound': []})
+        key = (r['vendor'], r['native_session_id'])
+        s = sessions.get(key)
+        if s is None:
+            s = sessions[key] = {'outcomes': {}, 'usage': [], 'bound': []}
         if r.get('project_id') or r['outcome_id'] not in s['outcomes']:
             s['outcomes'][r['outcome_id']] = r.get('project_id') or s['outcomes'].get(r['outcome_id'])
         if r['kind'] == 'usage.observed':
