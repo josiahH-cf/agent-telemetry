@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import itertools
 import json
 import re
 import sqlite3
@@ -430,6 +431,21 @@ def _first_events(connection: sqlite3.Connection, event_ids: list[str]) -> dict[
     return found
 
 
+def _later(current: Any, event: Any, at: int) -> Any:
+    """Of two events of one outcome, the later in stored order; ``event`` arrived later in the pass."""
+    if current is None or event[0][at] != current[0][at] or event[1]["event_id"] > current[1]["event_id"]:
+        return event
+    return current
+
+
+def _ends(events: list[Any], at: int) -> tuple[Any, Any]:
+    """The first and last of one outcome's events in stored order (at, then event_id)."""
+    first_at, last_at = events[0][0][at], events[-1][0][at]
+    event_id = lambda event: event[1]["event_id"]
+    return (min(itertools.takewhile(lambda event: event[0][at] == first_at, events), key=event_id),
+            max(itertools.takewhile(lambda event: event[0][at] == last_at, reversed(events)), key=event_id))
+
+
 def _public_rows(connection: sqlite3.Connection, economics: Any, outcome_quality: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     public: list[dict[str, Any]] = []
     local: list[dict[str, Any]] = []
@@ -438,33 +454,37 @@ def _public_rows(connection: sqlite3.Connection, economics: Any, outcome_quality
     OUTCOME, AT, STATUS, NATIVE = (column[name] for name in ("outcome_id", "at", "status", "native_session_id"))
     # event_id, kind, linkage and vendor are validated receipt fields stored verbatim in the record and its columns.
     by_outcome: dict[str, list[tuple[Any, ...]]] = {}
-    for row, record in outcome_quality._outcome_records(connection):
-        by_outcome.setdefault(str(row[OUTCOME]), []).append((row[AT], record["event_id"], record["kind"], row[STATUS], record["linkage"], record.get("vendor"), row[NATIVE]))
+    for event in outcome_quality._outcome_records(connection):
+        by_outcome.setdefault(str(event[0][OUTCOME]), []).append(event)
     outcomes = sorted(by_outcome.items())
-    for _outcome_id, events in outcomes:
-        events.sort()  # the stored order inside one outcome: at, then the unique event_id
-    first_events = _first_events(connection, [events[0][1] for _outcome_id, events in outcomes])
+    # The stored order inside one outcome is (at, event_id). The pass arrives in (at, ledger_seq, event_id)
+    # order, so it is already ascending by at: an earlier event is only ever one with an equal at and a
+    # smaller event_id. ``_later`` picks the stored order's last of two events without sorting them all.
+    ends = [_ends(events, AT) for _outcome_id, events in outcomes]
+    first_events = _first_events(connection, [first[1]["event_id"] for first, _last in ends])
     economic_fields = economics.outcome_fields(connection)
-    for outcome_id, events in outcomes:
-        environment, root_id, producer, outcome_kind, project_id = first_events[events[0][1]]
+    for (outcome_id, events), (first, last) in zip(outcomes, ends):
+        environment, root_id, producer, outcome_kind, project_id = first_events[first[1]["event_id"]]
         questions = answers = checks_passed = checks_failed = updates_applied = updates_failed = 0
-        disposition, publication = "active", None
+        disposition, publication = None, None
         exact = correlated = False
         vendors: set[str] = set()
         natives: set[str] = set()
-        for _at, _event_id, kind, status, linkage, vendor, native in events:
+        for event in events:
+            row, record = event
+            kind, status, linkage, vendor, native = record["kind"], row[STATUS], record["linkage"], record.get("vendor"), row[NATIVE]
             if kind == "question.opened":
                 questions += 1
             elif kind == "question.answered":
                 answers += 1
             elif status:
                 if kind == "outcome.disposition":
-                    disposition = str(status)
+                    disposition = _later(disposition, event, AT)
                 elif kind == "check.result":
                     checks_passed += str(status) in CHECKS_PASSED
                     checks_failed += str(status) in CHECKS_FAILED
                 elif kind == "publication.result":
-                    publication = str(status)
+                    publication = _later(publication, event, AT)
                 elif kind == "update.result":
                     updates_applied += str(status) in UPDATES_APPLIED
                     updates_failed += str(status) in UPDATES_FAILED
@@ -488,17 +508,17 @@ def _public_rows(connection: sqlite3.Connection, economics: Any, outcome_quality
             "producer": str(producer),
             "environment": environment,
             "outcome_kind": outcome_kind,
-            "first_at": events[0][0],
-            "last_at": events[-1][0],
+            "first_at": first[0][AT],
+            "last_at": last[0][AT],
             "events": len(events),
             "questions": questions,
             "answers": answers,
             "checks_passed": checks_passed,
             "checks_failed": checks_failed,
-            "publication_status": publication,
+            "publication_status": str(publication[0][STATUS]) if publication else None,
             "updates_applied": updates_applied,
             "updates_failed": updates_failed,
-            "disposition": disposition,
+            "disposition": str(disposition[0][STATUS]) if disposition else "active",
             "linkage": "exact" if exact else "correlated" if correlated else "unattributed",
             "vendors": sorted(vendors),
         }

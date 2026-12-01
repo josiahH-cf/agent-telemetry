@@ -15,6 +15,8 @@ import re
 import tempfile
 import uuid
 from collections import Counter, defaultdict
+from itertools import repeat
+from operator import itemgetter
 from pathlib import Path
 
 import observatory
@@ -59,10 +61,16 @@ def retain_configuration(connection, registry, config):
             {code: row.get('public_label') or code for code, row in registry['public'].items()})))
 
 
+FULL_REVISION = re.compile(r'[0-9a-fA-F]{40,64}')
+RECEIPT_REVISION = re.compile(r'[0-9a-fA-F]{7,64}')
+KIND = itemgetter('kind')
+
+
 def outcome_fields(connection):
     """Additive public fields, using the existing receipt/native-session union."""
     by_outcome, owners = outcome_quality._receipts(connection)
     items = outcome_quality._all_outcome_items(connection)
+    facts = outcome_quality._run_facts(connection)
     registered = _meta(connection, 'economics_projects', {})
     registered.update({r['project_code']: r['public_label'] or r['project_code']
                        for r in connection.execute('SELECT project_code,public_label FROM projects WHERE registered=1')})
@@ -85,12 +93,13 @@ def outcome_fields(connection):
     fields = {}
     for item in items:
         rows = by_outcome[item['outcome_id']]
-        explicit = {links.get(r.get('project_id')) or labels.get(r.get('project_id'))
-                    or (r.get('project_id') if r.get('project_id') in registered else None) for r in rows}
+        # Each receipt's explicit project depends only on its project_id, so each distinct value is resolved once.
+        explicit = {links.get(project_id) or labels.get(project_id) or (project_id if project_id in registered else None)
+                    for project_id in set(map(dict.get, rows, repeat('project_id')))}
         explicit.discard(None)
-        pairs = {(r['vendor'], r['native_session_id']) for r in rows if r.get('vendor') and r.get('native_session_id')}
-        revisions = {str(r['commit']).lower() for r in rows if isinstance(r.get('commit'), str)
-                     and re.fullmatch(r'[0-9a-fA-F]{40,64}', r['commit'])}
+        attempt_count, binding_count, _repair_of, pairs = facts[item['outcome_id']]
+        commits = [commit for commit in map(dict.get, rows, repeat('commit')) if isinstance(commit, str)]
+        revisions = {commit.lower() for commit in commits if FULL_REVISION.fullmatch(commit)}
         revision_projects = {project_id for revision in revisions if has_code
                              for project_id in revision_rows(revision)
                              if project_id in registered}
@@ -111,18 +120,15 @@ def outcome_fields(connection):
             project, strength = next(iter(native)), 'correlated'
         else:
             project, strength = None, 'unattributed'
-        attempts = {r['attempt_id'] for r in rows if r.get('attempt_id')}
-        bindings = {r['event_id'] for r in rows if r['kind'] == 'session.bound'}
-        receipt_revisions = {str(r['commit']).lower() for r in rows if isinstance(r.get('commit'), str)
-                            and re.fullmatch(r'[0-9a-fA-F]{7,64}', r['commit'])}
+        receipt_revisions = {commit.lower() for commit in commits if RECEIPT_REVISION.fullmatch(commit)}
         fields[item['outcome_id']] = {
             'project_id': project, 'project_attribution': strength,
             'delivered': item['delivered'], 'review_verdict': item['verdict'], 'acceptance_basis': item['acceptance_basis'],
-            'attempts': len(attempts) if attempts else len(bindings) if bindings else 0 if item['measurement_complete'] else None,
-            'attempt_basis': 'explicit_attempt_ids' if attempts else 'session_bindings' if bindings else 'complete_refinement_capture' if item['measurement_complete'] else 'not_observed',
+            'attempts': attempt_count if attempt_count else binding_count if binding_count else 0 if item['measurement_complete'] else None,
+            'attempt_basis': 'explicit_attempt_ids' if attempt_count else 'session_bindings' if binding_count else 'complete_refinement_capture' if item['measurement_complete'] else 'not_observed',
             'repairs': item['repairs'], 'human_interventions': item['human_interventions'],
             'measurement_since': item['measurement_since'], 'measurement_complete': item['measurement_complete'],
-            'verification_observed': any(r['kind'] == 'check.result' for r in rows),
+            'verification_observed': 'check.result' in map(KIND, rows),
             'receipt_code_revisions': len(receipt_revisions) if receipt_revisions else None,
             'usage_attribution': item['usage_attribution'], 'api_equivalent_cost_usd': item['api_equivalent_cost_usd'],
             'unpriced_tokens': item['unpriced_tokens'], 'elapsed_seconds': item['elapsed_seconds'],

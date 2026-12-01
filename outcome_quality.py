@@ -133,7 +133,21 @@ range bounds elapsed/wait evidence; it is not a human-attention measurement.
 
 def _all_outcome_items(connection):
     """Every outcome's item, built once per read; readers that add fields copy an item first."""
-    return read_memo(connection, 'outcome_items', lambda: _outcome_items(connection, *_receipts(connection)))
+    return _outcome_walk(connection)[0]
+
+
+def _run_facts(connection):
+    """Each outcome's (attempt ids, session bindings, repaired outcome, sorted bound native sessions)."""
+    return _outcome_walk(connection)[1]
+
+
+def _outcome_walk(connection):
+    return read_memo(connection, 'outcome_walk', lambda: _read_outcome_walk(connection))
+
+
+def _read_outcome_walk(connection):
+    facts = {}
+    return _outcome_items(connection, *_receipts(connection), facts=facts), facts
 
 
 def _selected_items(items, *, project_id=None, days=None, now=None):
@@ -153,7 +167,7 @@ def _selected_items(items, *, project_id=None, days=None, now=None):
     return selected
 
 
-def _outcome_items(connection, by_outcome, native_owners, *, project_id=None, days=None, now=None):
+def _outcome_items(connection, by_outcome, native_owners, *, project_id=None, days=None, now=None, facts=None):
     items=[]
     for oid, rows in by_outcome.items():
         project=next((r.get('project_id') for r in rows if r.get('project_id')),None)
@@ -176,6 +190,7 @@ def _outcome_items(connection, by_outcome, native_owners, *, project_id=None, da
         delivered=False
         feedback, repairs, commands = set(), set(), set()
         wait_rows, intervention_rows, origin_observed = [], [], False
+        attempt_ids, bindings, repair_of = set(), set(), None
         for r in rows:
             get=r.get
             kind=r['kind']
@@ -195,6 +210,10 @@ def _outcome_items(connection, by_outcome, native_owners, *, project_id=None, da
                 measurement=r
             if get('repair_of'):
                 repairs.add(r['repair_of'])
+                if repair_of is None:
+                    repair_of=r['repair_of']
+            if get('attempt_id'):
+                attempt_ids.add(r['attempt_id'])
             if get('actor_origin') is not None:
                 origin_observed=True
             if kind=='tool.observed':
@@ -212,6 +231,10 @@ def _outcome_items(connection, by_outcome, native_owners, *, project_id=None, da
                 intervention_rows.append(r)
             elif kind in ('question.opened','question.answered'):
                 wait_rows.append(r)
+            elif kind=='session.bound':
+                bindings.add(r['event_id'])
+        if facts is not None:
+            facts[oid]=(len(attempt_ids), len(bindings), repair_of, sorted(pairs))
         comparable=lambda values: next(iter(values)) if len(values) == 1 else 'mixed' if values else None
         shared=any(len(native_owners[p])>1 for p in pairs)
         sessions=[]
@@ -646,22 +669,6 @@ def _in_range(session, from_day, to_day):
     return tokens, (session['api_equivalent_cost_usd'] if whole else None), (session['unpriced_tokens'] if whole else None)
 
 
-def _run_facts(connection):
-    """Each outcome's attempts, repaired outcome and bound native sessions, from its receipts alone."""
-    return read_memo(connection, 'run_facts', lambda: _read_run_facts(connection))
-
-
-def _read_run_facts(connection):
-    facts = {}
-    for oid, rows in _receipts(connection)[0].items():
-        attempt_ids = {r['attempt_id'] for r in rows if r.get('attempt_id')}
-        bindings = {r['event_id'] for r in rows if r['kind'] == 'session.bound'}
-        facts[oid] = (len(attempt_ids) if attempt_ids else (len(bindings) or None),
-                      next((r['repair_of'] for r in rows if r.get('repair_of')), None),
-                      sorted({(r['vendor'], r['native_session_id']) for r in rows if r.get('vendor') and r.get('native_session_id')}))
-    return facts
-
-
 def _owner(candidates, shared_basis):
     groups = {c[1] for c in candidates if c[0] == 'group'}
     specials = sorted({c for c in candidates if c[0] != 'group'})
@@ -847,7 +854,8 @@ def accounting_view(connection, *, reporting=None, days=None, now=None, registry
     items = [dict(item) for item in _all_outcome_items(connection)]
     facts = _run_facts(connection)
     for item in items:
-        item['attempts'], item['repair_of'], pairs = facts[item['outcome_id']]
+        attempt_ids, bindings, item['repair_of'], pairs = facts[item['outcome_id']]
+        item['attempts'] = attempt_ids if attempt_ids else (bindings or None)
         attributed, allocation = 0, 'exact' if pairs else 'not-bound'
         for pair in pairs:
             s = sessions.get(pair)
