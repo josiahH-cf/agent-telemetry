@@ -262,6 +262,11 @@ def _oa_session_projects(connection: sqlite3.Connection) -> dict[tuple[str, str]
     return outcome_quality.read_memo(connection, "oa_session_projects", lambda: _read_oa_session_projects(connection))
 
 
+# Value types whose equal values print alike and are alike in truth: text and null. A stored value equal to one
+# of them (of the values JSON and SQLite give) is one of them, so equal rows of these types file the same way.
+_PRINTS_AS_EQUAL = frozenset({str, type(None)})
+
+
 def _read_oa_session_projects(connection: sqlite3.Connection) -> dict[tuple[str, str], set[str | None]]:
     if not observatory.has_table(connection, "outcome_events"):
         return {}
@@ -273,13 +278,17 @@ def _read_oa_session_projects(connection: sqlite3.Connection) -> dict[tuple[str,
         # events without one (a keyed search) are read here.
         native, project = (outcome_quality.COLUMN[name] for name in ("native_session_id", "project_id"))
         bound = outcome_quality._bound_records(connection)
-        rows = list(zip(map(operator.itemgetter("vendor"), map(operator.itemgetter(1), bound)), map(operator.itemgetter(native), map(operator.itemgetter(0), bound)),
-                        map(operator.itemgetter(project), map(operator.itemgetter(0), bound))))
+        # Each distinct (vendor, session, project) once, in first-seen order, when every distinct value is text or
+        # null: a dropped row equals a kept one, so it files the same way and the map below is the same. Any other
+        # stored value (true and 1 are equal keys that print differently; a list is no key) files row by row, as before.
         try:
-            # Each distinct (vendor, session, project) once, in first-seen order: the map below is the same.
-            rows = list(dict.fromkeys(rows))
+            rows = list(dict.fromkeys(zip(map(operator.itemgetter("vendor"), map(operator.itemgetter(1), bound)),
+                                          map(operator.itemgetter(native), map(operator.itemgetter(0), bound)),
+                                          map(operator.itemgetter(project), map(operator.itemgetter(0), bound)))))
         except TypeError:
-            pass  # an unhashable stored vendor: every row, as before
+            rows = None
+        if rows is None or not set(map(type, itertools.chain.from_iterable(rows))) <= _PRINTS_AS_EQUAL:
+            rows = [(record["vendor"], row[native], row[project]) for row, record in bound]
         rows += connection.execute("SELECT DISTINCT vendor, native_session_id, project_id FROM outcome_events WHERE outcome_id IS NULL AND native_session_id IS NOT NULL AND vendor IS NOT NULL").fetchall()
     for row in rows:
         found.setdefault((str(row[0]), str(row[1])), set()).add(str(row[2]) if row[2] else None)

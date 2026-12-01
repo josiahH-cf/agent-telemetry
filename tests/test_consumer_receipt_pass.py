@@ -1,8 +1,9 @@
 """MC-CHECK13: the shared ordered receipt pass, fetched and decoded a batch at a time, answers as the start commit's did.
 
 The pass now fetches one decoding batch of rows at a time, checks a batch's braces in bulk, copies a batch's texts once
-to join them, and the receipt-session overlay files each distinct (vendor, session, project) once. The start commit's
-(7e69a12e6) functions are kept here verbatim as the reference. Every store is test-built from synthetic receipts.
+to join them, and the receipt-session overlay files each distinct (vendor, session, project) once when every value is
+text or null. The start commit's (7e69a12e6) functions are kept here verbatim as the reference. Every store is
+test-built from synthetic receipts.
 """
 
 from __future__ import annotations
@@ -190,6 +191,36 @@ class ReceiptPassTests(unittest.TestCase):
             connection.close()
         self.assertEqual(shared, start)
         self.assertIn("['anthropic']", {vendor for vendor, _session in shared})
+
+    def test_stored_vendors_that_compare_equal_but_print_differently_are_mapped_as_before(self) -> None:
+        # true, 1 and 1.0 are equal keys, as are false, 0, 0.0 and -0.0, yet each prints differently.
+        odd = (True, 1, 1.0, False, 0, 0.0, -0.0, "anthropic")
+        store = self.store(3000, 5)
+        connection = sqlite3.connect(store)
+        try:
+            with connection:
+                native, project = connection.execute(
+                    "SELECT native_session_id, project_id FROM outcome_events WHERE native_session_id IS NOT NULL AND outcome_id IS NOT NULL"
+                    " GROUP BY native_session_id, project_id ORDER BY COUNT(*) DESC, native_session_id LIMIT 1").fetchone()
+                rows = connection.execute("SELECT event_id, record_json FROM outcome_events WHERE native_session_id=? AND project_id IS ? AND outcome_id IS NOT NULL"
+                                          " ORDER BY ledger_seq", (native, project)).fetchall()
+                self.assertGreaterEqual(len(rows), len(odd))
+                for (event_id, text), vendor in zip(rows, odd):
+                    record = json.loads(text)
+                    record["vendor"] = vendor
+                    connection.execute("UPDATE outcome_events SET record_json=? WHERE event_id=?", (json.dumps(record, sort_keys=True, separators=(",", ":")), event_id))
+        finally:
+            connection.close()
+        connection = consumer.open_read_only(store)
+        try:
+            with observatory.read_scope(connection):
+                shared = consumer._read_oa_session_projects(connection)
+            start = start_read_oa_session_projects(connection)
+        finally:
+            connection.close()
+        self.assertEqual(shared, start)
+        self.assertEqual(list(shared), list(start))
+        self.assertLessEqual({(str(vendor), native) for vendor in odd}, set(shared))
 
 
 if __name__ == "__main__":
