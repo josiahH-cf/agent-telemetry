@@ -580,9 +580,15 @@ def _identities(connection: sqlite3.Connection, now: dt.datetime) -> list[dict[s
     return observatory.read_memo(connection, ("identities", now), lambda: _read_identities(connection, now))
 
 
+def import_root_rows(connection: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Every import root in import_id order; a consumer read reads the table once and every reader shares it."""
+    return observatory.read_memo(connection, "import_root_rows", lambda: connection.execute("SELECT * FROM import_roots ORDER BY import_id").fetchall())
+
+
 def _read_identities(connection: sqlite3.Connection, now: dt.datetime) -> list[dict[str, Any]]:
-    roots = {str(row["import_id"]): row for row in connection.execute("SELECT * FROM import_roots")}
-    last_success = {str(row["root_id"]): row["last_success_at"] for row in connection.execute("SELECT root_id, last_success_at FROM source_roots")}
+    # Both maps are keyed by the table's primary key, so the shared rows' order does not matter here.
+    roots = {str(row["import_id"]): row for row in import_root_rows(connection)}
+    last_success = {str(row["root_id"]): row["last_success_at"] for row in observatory.source_root_rows(connection)}
     output = []
     for identity in connection.execute("SELECT * FROM source_identities WHERE origin IN ('local','import') ORDER BY source_key"):
         status = _source_status(identity, roots, now, last_success)
@@ -766,7 +772,7 @@ def coverage_additions(connection: sqlite3.Connection, now: dt.datetime) -> dict
         return {"imports": [], "import_snapshots": [], "sources": []}
     identities = _identities(connection, now)
     imports = []
-    for root in connection.execute("SELECT * FROM import_roots ORDER BY import_id"):
+    for root in import_root_rows(connection):
         members = [item for item in identities if item["origin"] == "import" and item["import_id"] == root["import_id"]]
         observed = [item for item in members if item["status"] != "never-observed"]
         keys = [item["source_key"] for item in observed]
@@ -777,12 +783,16 @@ def coverage_additions(connection: sqlite3.Connection, now: dt.datetime) -> dict
     return {"imports": imports, "import_snapshots": snapshots}
 
 
+CONFLICT_COLUMNS = ("kind", "source_key", "detail_code", "occurrences", "first_seen_at", "last_seen_at")
+
+
 def conflicts_view(connection: sqlite3.Connection) -> dict[str, Any]:
     if not _table_exists(connection, "import_conflicts"):
         return {"total": 0, "items": []}
-    total = connection.execute("SELECT COUNT(*) FROM import_conflicts").fetchone()[0]
-    items = [dict(row) for row in connection.execute("SELECT kind, source_key, detail_code, occurrences, first_seen_at, last_seen_at FROM import_conflicts ORDER BY last_seen_at DESC, conflict_key LIMIT ?", (MAX_LISTED,))]
-    return {"total": int(total), "items": items}
+    # One read of the table: the listed rows and, beside each, the count of every row.
+    rows = connection.execute(f"SELECT {', '.join(CONFLICT_COLUMNS)}, COUNT(*) OVER () FROM import_conflicts ORDER BY last_seen_at DESC, conflict_key LIMIT ?", (MAX_LISTED,)).fetchall()
+    total = rows[0][len(CONFLICT_COLUMNS)] if rows else 0
+    return {"total": int(total), "items": [dict(zip(CONFLICT_COLUMNS, row)) for row in rows]}
 
 
 def capacity_identity(connection: sqlite3.Connection, source_key: str) -> dict[str, Any]:

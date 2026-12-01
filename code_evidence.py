@@ -225,7 +225,7 @@ def coverage(connection):
     project_row = connection.execute("SELECT value FROM meta WHERE key='economics_projects'").fetchone()
     approved = set(json.loads(project_row[0])) if project_row else set()
     approved |= {r['project_code'] for r in observatory.project_rows(connection) if r['registered'] == 1}
-    approved |= {r[0] for r in connection.execute('SELECT DISTINCT project_id FROM code_observations')}
+    approved |= {r['project_id'] for r in observation_rows(connection)}
     by_project = {}
     for pid in {r['project_id'] for r in rows} & approved:
         sources = [r for r in rows if r['project_id'] == pid]

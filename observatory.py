@@ -1395,9 +1395,14 @@ def semantic_digest(connection: sqlite3.Connection) -> str:
     return hashlib.sha256(json_text(payload).encode()).hexdigest()
 
 
+def source_root_rows(connection: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Every source root in root_id order; a consumer read reads the table once and every reader shares it."""
+    return read_memo(connection, "source_root_rows", lambda: connection.execute("SELECT * FROM source_roots ORDER BY root_id").fetchall())
+
+
 def _summary_roots(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     roots = []
-    for row in connection.execute("SELECT * FROM source_roots ORDER BY root_id"):
+    for row in source_root_rows(connection):
         roots.append(
             {
                 "root_id": row["root_id"], "vendor": row["vendor"], "host_os": row["host_os"],

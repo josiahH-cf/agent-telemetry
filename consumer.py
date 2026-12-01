@@ -424,7 +424,7 @@ def _capacity_rows(state_root: Path, connection: sqlite3.Connection, now: dt.dat
 def coverage_view(connection: sqlite3.Connection, now: dt.datetime) -> dict[str, Any]:
     roots = []
     identities = {item["root_id"]: item for item in portfolio.sources_view(connection, now) if item["origin"] == "local"}
-    for row in connection.execute("SELECT * FROM source_roots ORDER BY root_id"):
+    for row in observatory.source_root_rows(connection):
         # Environment is authoritative only when configured; an unconfigured root is unknown, not Personal.
         environment = identities[row["root_id"]]["environment"] if row["root_id"] in identities else (row["environment"] if "environment" in row.keys() and not portfolio.has_identities(connection) else None)
         roots.append({"root_id": row["root_id"], "vendor": row["vendor"], "host_os": row["host_os"], "environment": environment, "status": row["status"], "last_success_at": row["last_success_at"], "freshness": _age_status(row["last_success_at"], now), "files": int(row["files_seen"]), "partial_files": int(row["partial_files"]), "error_files": int(row["error_files"])})

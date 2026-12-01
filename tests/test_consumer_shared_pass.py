@@ -18,10 +18,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import code_evidence
 import consumer
 import observatory
 import outcome_quality
 import outcomes
+import portfolio
 from tests import consumer_fixture as fixture
 from tests.consumer_fixture import EXPECTED, first_difference, printed
 from tools.consumer_profile import normalize_sql
@@ -119,18 +121,65 @@ class OnePassTests(OrderingStore):
                 self.assertLessEqual(len(scans), 2, scans)
 
     def test_no_table_is_read_in_full_more_than_once_per_read(self) -> None:
-        scope = {**fixture.SCOPES["reporting"], "history": {"days": 30}, "weekly_account": True, "sessions": fixture.SCOPES["sessions"]["sessions"]}
-        scans: dict[str, int] = {}
-        for sql in self.traced(scope):
-            sql = normalize_sql(sql)
-            if not re.match(r"(?i)\s*(select|with)\b", sql):
-                continue
-            for line in self.plan(sql):
-                match = re.fullmatch(r"SCAN (\w+)(?: AS \w+)?", line)
-                if match:
-                    scans[match.group(1)] = scans.get(match.group(1), 0) + 1
-        self.assertEqual({table: count for table, count in scans.items() if count > 1}, {})
-        self.assertIn("sessions", scans)
+        # A full read is any SCAN of a table (or of the alias SQLite prints): of its rows, through an
+        # index, or through a covering index. SEARCH plans read a keyed range and are not counted.
+        full_read = re.compile(r"SCAN (\w+)(?: AS \w+)?(?: USING (?:COVERING )?INDEX .+)?")
+        composite = {**fixture.SCOPES["reporting"], "history": {"days": 30}, "weekly_account": True, "sessions": fixture.SCOPES["sessions"]["sessions"]}
+        for name, scope in {**fixture.SCOPES, "composite": composite}.items():
+            with self.subTest(scope=name):
+                scans: dict[str, int] = {}
+                for sql in self.traced(scope):
+                    sql = normalize_sql(sql)
+                    if not re.match(r"(?i)\s*(select|with)\b", sql):
+                        continue
+                    for line in self.plan(sql):
+                        match = full_read.fullmatch(line)
+                        if match:
+                            scans[match.group(1)] = scans.get(match.group(1), 0) + 1
+                self.assertEqual({table: count for table, count in scans.items() if count > 1}, {})
+                # The counter sees plain scans (sessions), index scans (the ordered outcome-event pass,
+                # source_roots by root_id) and covering-index scans alike.
+                self.assertTrue({"sessions", "outcome_events", "source_roots"} <= set(scans), sorted(scans))
+
+    def test_the_shared_root_code_and_conflict_reads_answer_like_the_statements_they_replace(self) -> None:
+        listed = portfolio.MAX_LISTED
+        connection = sqlite3.connect(self.store)
+        try:
+            with connection:
+                connection.executemany("INSERT INTO import_roots(import_id, environment, status, detail_code, last_checked_at, last_success_at) VALUES(?,?,?,?,?,?)",
+                                       [(f"import-{index}", "work", "available", None, "2026-09-16T11:00:00Z", "2026-09-16T11:00:00Z") for index in (3, 1, 2)])
+                connection.executemany("INSERT INTO import_conflicts(conflict_key, kind, source_key, detail_code, first_seen_at, last_seen_at, occurrences) VALUES(?,?,?,?,?,?,?)",
+                                       [(f"conflict-{index:03d}", "event_identity", f"import:{index % 3}", "differs", "2026-09-01T00:00:00Z",
+                                         f"2026-09-{1 + index % 9:02d}T00:00:00Z", index) for index in range(listed + 7)])
+                connection.executemany("INSERT INTO code_observations(change_id, project_id, native_revision, at, files_changed, insertions, deletions) VALUES(?,?,?,?,?,?,?)",
+                                       [(f"change-{index}", f"proj-{index % 2}", f"{index:040x}", f"2026-09-1{index}T00:00:00Z", 1, 2, 3) for index in range(4)])
+        finally:
+            connection.close()
+        for conflicts in ("many", "none"):
+            connection = consumer.open_read_only(self.store)
+            try:
+                total = connection.execute("SELECT COUNT(*) FROM import_conflicts").fetchone()[0]
+                items = [dict(row) for row in connection.execute("SELECT kind, source_key, detail_code, occurrences, first_seen_at, last_seen_at FROM import_conflicts ORDER BY last_seen_at DESC, conflict_key LIMIT ?", (listed,))]
+                source_roots = [tuple(row) for row in connection.execute("SELECT * FROM source_roots ORDER BY root_id")]
+                import_roots = [tuple(row) for row in connection.execute("SELECT * FROM import_roots ORDER BY import_id")]
+                code_projects = {row[0] for row in connection.execute("SELECT DISTINCT project_id FROM code_observations")}
+                with observatory.read_scope(connection):
+                    self.assertEqual(portfolio.conflicts_view(connection), {"total": int(total), "items": items})
+                    self.assertEqual([tuple(row) for row in observatory.source_root_rows(connection)], source_roots)
+                    self.assertEqual([tuple(row) for row in portfolio.import_root_rows(connection)], import_roots)
+                    self.assertEqual({row["project_id"] for row in code_evidence.observation_rows(connection)}, code_projects)
+                self.assertEqual(portfolio.conflicts_view(connection), {"total": int(total), "items": items})
+            finally:
+                connection.close()
+            self.assertEqual((total, len(items)), (listed + 7, listed) if conflicts == "many" else (0, 0))
+            self.assertEqual(len(import_roots), 3)
+            self.assertEqual(len(code_projects), 2)
+            connection = sqlite3.connect(self.store)
+            try:
+                with connection:
+                    connection.execute("DELETE FROM import_conflicts")
+            finally:
+                connection.close()
 
     def test_the_shared_run_walk_answers_like_each_run_statement(self) -> None:
         connection = sqlite3.connect(self.store)
