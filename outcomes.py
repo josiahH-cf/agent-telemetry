@@ -406,53 +406,105 @@ def ingest_receipt_roots(connection: sqlite3.Connection, config: dict[str, Any],
 def public_rows(connection: sqlite3.Connection) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """One public row per outcome: counts, enums, times and linkage only."""
 
+    import economics
+    import observatory
+    import outcome_quality
+
+    # One ordered pass over the events serves these rows and the economic fields alike.
+    with observatory.read_scope(connection):
+        return _public_rows(connection, economics, outcome_quality)
+
+
+# The columns public rows read from each outcome's first event only, fetched by that event's key.
+FIRST_EVENT_COLUMNS = ("environment", "root_id", "producer", "outcome_kind", "project_id")
+FIRST_EVENT_BATCH = 500
+
+
+def _first_events(connection: sqlite3.Connection, event_ids: list[str]) -> dict[str, tuple[Any, ...]]:
+    found: dict[str, tuple[Any, ...]] = {}
+    for start in range(0, len(event_ids), FIRST_EVENT_BATCH):
+        chunk = event_ids[start:start + FIRST_EVENT_BATCH]
+        query = f"SELECT event_id, {', '.join(FIRST_EVENT_COLUMNS)} FROM outcome_events WHERE event_id IN ({','.join('?' * len(chunk))})"
+        for row in connection.execute(query, chunk):
+            found[row[0]] = tuple(row)[1:]
+    return found
+
+
+def _public_rows(connection: sqlite3.Connection, economics: Any, outcome_quality: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     public: list[dict[str, Any]] = []
     local: list[dict[str, Any]] = []
     root_environments = {str(row["root_id"]): normalize_environment(row["environment"]) for row in connection.execute("SELECT root_id, environment FROM receipt_roots")}
-    by_outcome: dict[str, list[sqlite3.Row]] = {}
-    for row in connection.execute("SELECT * FROM outcome_events WHERE outcome_id IS NOT NULL ORDER BY outcome_id, at, event_id"):
-        by_outcome.setdefault(str(row["outcome_id"]), []).append(row)
-    import economics
-
+    column = outcome_quality.COLUMN
+    OUTCOME, AT, STATUS, NATIVE = (column[name] for name in ("outcome_id", "at", "status", "native_session_id"))
+    # event_id, kind, linkage and vendor are validated receipt fields stored verbatim in the record and its columns.
+    by_outcome: dict[str, list[tuple[Any, ...]]] = {}
+    for row, record in outcome_quality._outcome_records(connection):
+        by_outcome.setdefault(str(row[OUTCOME]), []).append((row[AT], record["event_id"], record["kind"], row[STATUS], record["linkage"], record.get("vendor"), row[NATIVE]))
+    outcomes = sorted(by_outcome.items())
+    for _outcome_id, events in outcomes:
+        events.sort()  # the stored order inside one outcome: at, then the unique event_id
+    first_events = _first_events(connection, [events[0][1] for _outcome_id, events in outcomes])
     economic_fields = economics.outcome_fields(connection)
-    for outcome_id, rows in sorted(by_outcome.items()):
-        kinds: dict[str, int] = {}
-        for row in rows:
-            kinds[str(row["kind"])] = kinds.get(str(row["kind"]), 0) + 1
-        disposition = next((str(r["status"]) for r in reversed(rows) if r["kind"] == "outcome.disposition" and r["status"]), "active")
-        checks = [str(r["status"]) for r in rows if r["kind"] == "check.result" and r["status"]]
-        publications = [str(r["status"]) for r in rows if r["kind"] == "publication.result" and r["status"]]
-        updates = [str(r["status"]) for r in rows if r["kind"] == "update.result" and r["status"]]
-        linkage = "exact" if any(r["linkage"] == "exact" for r in rows) else "correlated" if any(r["linkage"] == "correlated" for r in rows) else "unattributed"
+    for outcome_id, events in outcomes:
+        environment, root_id, producer, outcome_kind, project_id = first_events[events[0][1]]
+        questions = answers = checks_passed = checks_failed = updates_applied = updates_failed = 0
+        disposition, publication = "active", None
+        exact = correlated = False
+        vendors: set[str] = set()
+        natives: set[str] = set()
+        for _at, _event_id, kind, status, linkage, vendor, native in events:
+            if kind == "question.opened":
+                questions += 1
+            elif kind == "question.answered":
+                answers += 1
+            elif status:
+                if kind == "outcome.disposition":
+                    disposition = str(status)
+                elif kind == "check.result":
+                    checks_passed += str(status) in CHECKS_PASSED
+                    checks_failed += str(status) in CHECKS_FAILED
+                elif kind == "publication.result":
+                    publication = str(status)
+                elif kind == "update.result":
+                    updates_applied += str(status) in UPDATES_APPLIED
+                    updates_failed += str(status) in UPDATES_FAILED
+            if linkage == "exact":
+                exact = True
+            elif linkage == "correlated":
+                correlated = True
+            if vendor:
+                vendors.add(str(vendor))
+            if native:
+                natives.add(str(native))
         public_id = "outc-" + hashlib.sha256(outcome_id.encode()).hexdigest()[:16]
         # Rows stored before environment normalisation existed (or by a future producer) validate at read time.
-        environment = normalize_environment(rows[0]["environment"])
+        environment = normalize_environment(environment)
         if environment not in ENVIRONMENTS:
-            environment = root_environments.get(str(rows[0]["root_id"]))
+            environment = root_environments.get(str(root_id))
         if environment not in ENVIRONMENTS:
             environment = "personal"
         item = {
             "outcome_id": public_id,
-            "producer": str(rows[0]["producer"]),
+            "producer": str(producer),
             "environment": environment,
-            "outcome_kind": rows[0]["outcome_kind"],
-            "first_at": rows[0]["at"],
-            "last_at": rows[-1]["at"],
-            "events": len(rows),
-            "questions": kinds.get("question.opened", 0),
-            "answers": kinds.get("question.answered", 0),
-            "checks_passed": sum(1 for s in checks if s in CHECKS_PASSED),
-            "checks_failed": sum(1 for s in checks if s in CHECKS_FAILED),
-            "publication_status": publications[-1] if publications else None,
-            "updates_applied": sum(1 for s in updates if s in UPDATES_APPLIED),
-            "updates_failed": sum(1 for s in updates if s in UPDATES_FAILED),
+            "outcome_kind": outcome_kind,
+            "first_at": events[0][0],
+            "last_at": events[-1][0],
+            "events": len(events),
+            "questions": questions,
+            "answers": answers,
+            "checks_passed": checks_passed,
+            "checks_failed": checks_failed,
+            "publication_status": publication,
+            "updates_applied": updates_applied,
+            "updates_failed": updates_failed,
             "disposition": disposition,
-            "linkage": linkage,
-            "vendors": sorted({str(r["vendor"]) for r in rows if r["vendor"]}),
+            "linkage": "exact" if exact else "correlated" if correlated else "unattributed",
+            "vendors": sorted(vendors),
         }
         item.update(economic_fields.get(outcome_id, {}))
         public.append(item)
-        local.append({**item, "internal_outcome_id": outcome_id, "project_id": rows[0]["project_id"], "public_project_code": item.get('project_id'), "native_session_ids": sorted({str(r["native_session_id"]) for r in rows if r["native_session_id"]})})
+        local.append({**item, "internal_outcome_id": outcome_id, "project_id": project_id, "public_project_code": item.get('project_id'), "native_session_ids": sorted(natives)})
     return public, local
 
 

@@ -195,7 +195,9 @@ def collect(connection, config, registry, salt, now):
 
 
 def public_rows(connection):
-    if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='code_observations'").fetchone():
+    import observatory
+
+    if not observatory.has_table(connection, 'code_observations'):
         return []
     return [{'change_id': r['change_id'], 'project_id': r['project_id'], 'at': r['at'],
              'date': r['at'][:10], 'files_changed': r['files_changed'], 'insertions': r['insertions'],
@@ -205,7 +207,9 @@ def public_rows(connection):
 
 def coverage(connection):
     """Only safe counts/status enums enter the page; root identities stay private."""
-    if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='code_roots'").fetchone():
+    import observatory
+
+    if not observatory.has_table(connection, 'code_roots'):
         return {'status': 'not-configured', 'sources': 0, 'states': {}, 'from': None, 'to': None, 'by_project': {}, 'reasons': []}
     rows = list(connection.execute('SELECT project_id,status,detail_code,cursor_json,last_scan_at FROM code_roots'))
     counts = {state: sum(r['status'] == state for r in rows) for state in ('current', 'partial', 'retained-last-good', 'unavailable', 'disabled')}

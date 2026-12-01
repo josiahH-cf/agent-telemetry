@@ -28,7 +28,9 @@ identity on ``capacity`` rows. ``projects[].window`` keeps its whole-session mea
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import gc
 import json
 import re
 import sqlite3
@@ -148,6 +150,7 @@ def projects_view(connection: sqlite3.Connection, *, days: Any, project_id: str 
     periods = portfolio.project_periods(connection, portfolio.DEFAULT_PERIOD_DAYS if days is None else days, now)
     if isinstance(days, int) and not isinstance(days, bool) and days > 0:
         since = _iso(now - dt.timedelta(days=days))
+    windows: dict[Any, dict[str, Any]] | None = None
     for row in connection.execute("SELECT * FROM projects ORDER BY cost_usd DESC, project_id"):
         public_id = row["public_label"] or row["project_code"]
         if project_id and project_id not in (public_id, row["project_id"], row["project_code"]):
@@ -169,14 +172,30 @@ def projects_view(connection: sqlite3.Connection, *, days: Any, project_id: str 
         if periods:
             item["period"] = periods.get(str(row["project_id"])) or {**next(iter(periods.values())), **{key: 0 for key in ("tokens", "unpriced_tokens", "sessions", "session_days")}, "api_equivalent_cost_usd": 0.0}
         if since:
-            window = connection.execute(
-                "SELECT COUNT(DISTINCT vendor||':'||session_id) AS sessions, SUM(cost_usd) AS cost, SUM(unpriced_tokens) AS unpriced FROM sessions WHERE project_id=? AND last_ts>=?",
-                (row["project_id"], since),
-            ).fetchone()
-            tokens = sum(_tokens(str(s["vendor"]), str(s["tokens_json"])) for s in connection.execute("SELECT vendor, tokens_json FROM sessions WHERE project_id=? AND last_ts>=?", (row["project_id"], since)))
-            item["window"] = {"days": days, "since": since, "sessions": int(window["sessions"] or 0), "tokens": tokens, "api_equivalent_cost_usd": round(float(window["cost"] or 0.0), 6), "unpriced_tokens": int(window["unpriced"] or 0), "basis": "sessions whose last observation falls in the window; a session spanning the boundary counts whole"}
+            if windows is None:
+                windows = _project_windows(connection, since)
+            window = windows.get(row["project_id"]) or {"sessions": set(), "cost": [], "unpriced": 0, "tokens": 0}
+            item["window"] = {"days": days, "since": since, "sessions": len(window["sessions"]), "tokens": window["tokens"], "api_equivalent_cost_usd": round(float(sum(window["cost"]) if window["cost"] else 0.0), 6), "unpriced_tokens": window["unpriced"], "basis": "sessions whose last observation falls in the window; a session spanning the boundary counts whole"}
         rows.append(item)
     return rows
+
+
+def _project_windows(connection: sqlite3.Connection, since: str) -> dict[Any, dict[str, Any]]:
+    """Each project's sessions whose last observation is at or after ``since``, from one read of the table.
+
+    The same rows, in the same table order, that a per-project ``project_id=? AND last_ts>=?`` filter reads:
+    distinct ``vendor:session_id`` keys, the dollars in that order, unpriced tokens and session tokens.
+    """
+    windows: dict[Any, dict[str, Any]] = {}
+    for s in connection.execute("SELECT project_id, vendor, session_id, cost_usd, unpriced_tokens, tokens_json FROM sessions WHERE last_ts>=?", (since,)):
+        window = windows.setdefault(s["project_id"], {"sessions": set(), "cost": [], "unpriced": 0, "tokens": 0})
+        if s["vendor"] is not None and s["session_id"] is not None:
+            window["sessions"].add(f"{s['vendor']}:{s['session_id']}")
+        if s["cost_usd"] is not None:
+            window["cost"].append(float(s["cost_usd"]))
+        window["unpriced"] += int(s["unpriced_tokens"] or 0)
+        window["tokens"] += _tokens(str(s["vendor"]), str(s["tokens_json"]))
+    return windows
 
 
 
@@ -200,6 +219,10 @@ def execution_env(raw_cwd: Any) -> str:
 
 def _oa_project_codes(connection: sqlite3.Connection) -> tuple[dict[str, str], dict[str, str]]:
     """OA project id -> Telemetry project code, and code -> public project id, from explicit links only."""
+    return observatory.read_memo(connection, "oa_project_codes", lambda: _read_oa_project_codes(connection))
+
+
+def _read_oa_project_codes(connection: sqlite3.Connection) -> tuple[dict[str, str], dict[str, str]]:
     row = connection.execute("SELECT value FROM meta WHERE key='economics_project_links'").fetchone()
     try:
         links = json.loads(row[0]) if row else {}
@@ -215,10 +238,19 @@ def _oa_session_projects(connection: sqlite3.Connection) -> dict[tuple[str, str]
 
 
 def _read_oa_session_projects(connection: sqlite3.Connection) -> dict[tuple[str, str], set[str | None]]:
-    if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outcome_events'").fetchone() is None:
+    if not observatory.has_table(connection, "outcome_events"):
         return {}
     found: dict[tuple[str, str], set[str | None]] = {}
-    for row in connection.execute("SELECT DISTINCT vendor, native_session_id, project_id FROM outcome_events WHERE native_session_id IS NOT NULL AND vendor IS NOT NULL"):
+    if not observatory.in_read_scope(connection):
+        rows = connection.execute("SELECT DISTINCT vendor, native_session_id, project_id FROM outcome_events WHERE native_session_id IS NOT NULL AND vendor IS NOT NULL")
+    else:
+        # Inside a read: the events with an outcome come from the read's one ordered pass, and only the
+        # events without one (a keyed search) are read here.
+        native, project = (outcome_quality.COLUMN[name] for name in ("native_session_id", "project_id"))
+        rows = [(record["vendor"], row[native], row[project]) for row, record in outcome_quality._outcome_records(connection)
+                if row[native] is not None and record.get("vendor") is not None]
+        rows += connection.execute("SELECT DISTINCT vendor, native_session_id, project_id FROM outcome_events WHERE outcome_id IS NULL AND native_session_id IS NOT NULL AND vendor IS NOT NULL").fetchall()
+    for row in rows:
         found.setdefault((str(row[0]), str(row[1])), set()).add(str(row[2]) if row[2] else None)
     return found
 
@@ -490,6 +522,18 @@ def pricing_view(project_root: Path) -> dict[str, Any]:
     return view
 
 
+@contextlib.contextmanager
+def _collector_paused() -> Any:
+    """Pause Python's cyclic garbage collector for one read; reference counting still frees memory."""
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+
+
 def consumer_view(project_root: Path, state_root: Path, scope: dict[str, Any] | None = None, *, now: dt.datetime | None = None) -> dict[str, Any]:
     now = now or utc_now()
     scope = dict(scope or {})
@@ -502,8 +546,9 @@ def consumer_view(project_root: Path, state_root: Path, scope: dict[str, Any] | 
     connection = open_read_only(store)
     try:
         connection.execute("BEGIN")
-        # One read, one transaction: memoized store passes are shared by every block of the view.
-        with outcome_quality.read_scope(connection):
+        # One read, one transaction: memoized store passes are shared by every block of the view. The read
+        # builds large acyclic structures, so the cycle collector is paused for it rather than re-walking them.
+        with outcome_quality.read_scope(connection), _collector_paused():
             gen = generation(connection)
             pairs = [(str(v), str(s)) for v, s in (scope.get("sessions") or []) if isinstance((v, s), tuple) or True]
             view = {

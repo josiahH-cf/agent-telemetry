@@ -5,7 +5,6 @@ An exact session join is insufficient to divide a shared session's lifetime cost
 """
 from __future__ import annotations
 
-import contextlib
 import json
 import hashlib
 from collections import defaultdict
@@ -67,41 +66,55 @@ def _intervention_origins(rows):
     return {'by_origin':by_origin,'intents':intents,'observed':observed}
 
 
-RECEIPT_QUERY = 'SELECT vendor, native_session_id, record_json FROM outcome_events WHERE outcome_id IS NOT NULL ORDER BY at,ledger_seq,event_id'
-_READS = {}
+# The one ordered pass over outcome events a consumer read makes. Its parsed records serve every receipt
+# reader. It also reads the columns whose stored value can differ from the receipt's own field (the
+# normalised time, the derived status, text-affinity copies); event_id, kind, linkage and vendor are
+# validated receipt fields the collector stores verbatim in both places, so they come from the record.
+OUTCOME_COLUMNS = ('native_session_id', 'outcome_id', 'at', 'status', 'project_id')
+COLUMN = {name: index for index, name in enumerate(OUTCOME_COLUMNS)}
+RECEIPT_QUERY = f"SELECT {', '.join(OUTCOME_COLUMNS)}, record_json FROM outcome_events WHERE outcome_id IS NOT NULL ORDER BY at,ledger_seq,event_id"
+_READS = observatory._READS
+read_scope = observatory.read_scope
+read_memo = observatory.read_memo
+_RECORD_BATCH = 4096
 
 
-@contextlib.contextmanager
-def read_scope(connection):
-    """One consumer read, inside its one transaction: each memoized pass over the store runs once.
+def _parse_records(texts):
+    """``json.loads`` of each stored record, decoded a batch at a time; any surprise decodes one by one."""
+    records = []
+    for start in range(0, len(texts), _RECORD_BATCH):
+        chunk = texts[start:start + _RECORD_BATCH]
+        try:
+            parsed = json.loads('[' + ','.join(chunk) + ']')
+        except (TypeError, ValueError):
+            parsed = None
+        if parsed is None or len(parsed) != len(chunk) or not all(type(record) is dict for record in parsed):
+            parsed = [json.loads(text) for text in chunk]
+        records.extend(parsed)
+    return records
 
-    Outside a scope nothing is memoized, so the collector and any lone caller read the store as before.
-    """
-    _READS[id(connection)] = {}
-    try:
-        yield
-    finally:
-        _READS.pop(id(connection), None)
 
-
-def read_memo(connection, key, build):
-    memo = _READS.get(id(connection))
-    if memo is None:
-        return build()
-    if key not in memo:
-        memo[key] = build()
-    return memo[key]
+def _read_outcome_records(connection):
+    cursor = connection.cursor()
+    cursor.row_factory = None
+    rows = cursor.execute(RECEIPT_QUERY).fetchall()
+    records = _parse_records([row[-1] for row in rows])
+    return [(row[:-1], record) for row, record in zip(rows, records)]
 
 
 def _outcome_records(connection):
-    """(vendor column, native session column, parsed record) for each receipt, in ledger order."""
-    return read_memo(connection, 'outcome_records', lambda: [(row[0], row[1], json.loads(row[2])) for row in connection.execute(RECEIPT_QUERY)])
+    """(OUTCOME_COLUMNS values, parsed record) for each receipt with an outcome, in ledger order."""
+    return read_memo(connection, 'outcome_records', lambda: _read_outcome_records(connection))
 
 
 def _receipts(connection):
+    return read_memo(connection, 'receipts', lambda: _read_receipts(connection))
+
+
+def _read_receipts(connection):
     by_outcome=defaultdict(list)
     native_owners=defaultdict(set)
-    for _vendor, _native, r in _outcome_records(connection):
+    for _row, r in _outcome_records(connection):
         oid=r['outcome_id']
         by_outcome[oid].append(r)
         if r.get('native_session_id') and r.get('vendor'):
@@ -115,9 +128,29 @@ def quality_view(connection, *, project_id=None, days=None, now=None):
 No scan, provider call, prompt body or source path is returned. The receipt
 range bounds elapsed/wait evidence; it is not a human-attention measurement.
 """
-    by_outcome, native_owners = _receipts(connection)
-    items=_outcome_items(connection, by_outcome, native_owners, project_id=project_id, days=days, now=now)
-    return _quality(items)
+    return _quality(_selected_items(_all_outcome_items(connection), project_id=project_id, days=days, now=now))
+
+
+def _all_outcome_items(connection):
+    """Every outcome's item, built once per read; readers that add fields copy an item first."""
+    return read_memo(connection, 'outcome_items', lambda: _outcome_items(connection, *_receipts(connection)))
+
+
+def _selected_items(items, *, project_id=None, days=None, now=None):
+    """The items ``_outcome_items`` keeps for a project and days filter; the filter reads only the receipts."""
+    if not project_id and not days:
+        return items
+    import datetime as dt
+    selected = []
+    for item in items:
+        if project_id and project_id!=item['project_id']:
+            continue
+        if days:
+            last=usage.parse_timestamp(item['last_at'])
+            if last and last < (now or dt.datetime.now(dt.timezone.utc))-dt.timedelta(days=int(days)):
+                continue
+        selected.append(item)
+    return selected
 
 
 def _outcome_items(connection, by_outcome, native_owners, *, project_id=None, days=None, now=None):
@@ -133,11 +166,53 @@ def _outcome_items(connection, by_outcome, native_owners, *, project_id=None, da
             last=usage.parse_timestamp(rows[-1]['at'])
             if last and last < (now or dt.datetime.now(dt.timezone.utc))-dt.timedelta(days=int(days)):
                 continue
-        latest=lambda key: next((r.get(key) for r in reversed(rows) if r.get(key) is not None),None)
-        comparable=lambda key: next(iter(values)) if len(values := {r[key] for r in rows if r.get(key) is not None}) == 1 else 'mixed' if values else None
-        review=next((r for r in reversed(rows) if r['kind']=='review.recorded'),{})
-        tool={r['tool_call_digest']:r.get('tool_status') for r in rows if r['kind']=='tool.observed' and r.get('tool_call_digest')}
-        pairs={(r['vendor'],r['native_session_id']) for r in rows if r.get('vendor') and r.get('native_session_id')}
+        # One walk over the outcome's receipts gathers what each field below reads, in receipt order.
+        environments, policies, models, efforts = set(), set(), set(), set()
+        workflow=None
+        review={}
+        tool={}
+        pairs=set()
+        measurement=None
+        delivered=False
+        feedback, repairs, commands = set(), set(), set()
+        wait_rows, intervention_rows, origin_observed = [], [], False
+        for r in rows:
+            get=r.get
+            kind=r['kind']
+            if get('environment') is not None:
+                environments.add(r['environment'])
+            if get('policy_revision') is not None:
+                policies.add(r['policy_revision'])
+            if get('model') is not None:
+                models.add(r['model'])
+            if get('effort') is not None:
+                efforts.add(r['effort'])
+            if get('workflow_identity') is not None:
+                workflow=r['workflow_identity']
+            if get('vendor') and get('native_session_id'):
+                pairs.add((r['vendor'],r['native_session_id']))
+            if measurement is None and (get('measurement_version') == 2 or kind in ('review.recorded','feedback.recorded','human.intervention','tool.observed')):
+                measurement=r
+            if get('repair_of'):
+                repairs.add(r['repair_of'])
+            if get('actor_origin') is not None:
+                origin_observed=True
+            if kind=='tool.observed':
+                if get('tool_call_digest'):
+                    tool[r['tool_call_digest']]=get('tool_status')
+            elif kind=='review.recorded':
+                review=r
+            elif kind=='outcome.disposition':
+                delivered=delivered or get('disposition')=='satisfied'
+                wait_rows.append(r)
+            elif kind=='feedback.recorded':
+                feedback.add(get('feedback_id') or r['event_id'])
+            elif kind=='human.intervention':
+                commands.add(get('command_id') or r['event_id'])
+                intervention_rows.append(r)
+            elif kind in ('question.opened','question.answered'):
+                wait_rows.append(r)
+        comparable=lambda values: next(iter(values)) if len(values) == 1 else 'mixed' if values else None
         shared=any(len(native_owners[p])>1 for p in pairs)
         sessions=[]
         if not shared:
@@ -146,17 +221,17 @@ def _outcome_items(connection, by_outcome, native_owners, *, project_id=None, da
                 if s:
                     sessions.append(s)
         complete=bool(pairs) and not shared and len(sessions)==len(pairs)
-        waiting,open_waits=_waiting(rows)
-        origins=_intervention_origins(rows)
-        measurement = next((r for r in rows if r.get('measurement_version') == 2 or r['kind'] in ('review.recorded','feedback.recorded','human.intervention','tool.observed')), None)
+        # Only question and disposition receipts open or close a wait; only interventions name a command.
+        waiting,open_waits=_waiting(wait_rows)
+        origins={**_intervention_origins(intervention_rows), 'observed': origin_observed}
         item={'measurement_since':measurement['at'] if measurement else None, 'measurement_complete':bool(measurement and measurement['kind']=='outcome.started'), 'outcome_id':oid,'project_id':project,'outcome_kind':rows[0].get('outcome_kind'),
-            'environment':comparable('environment'), 'workflow_identity':latest('workflow_identity'),'policy_revision':comparable('policy_revision'),
-            'model':comparable('model'),'effort':comparable('effort'),'first_at':rows[0]['at'],'last_at':rows[-1]['at'],
-            'delivered':any(r['kind']=='outcome.disposition' and r.get('disposition')=='satisfied' for r in rows),
+            'environment':comparable(environments), 'workflow_identity':workflow,'policy_revision':comparable(policies),
+            'model':comparable(models),'effort':comparable(efforts),'first_at':rows[0]['at'],'last_at':rows[-1]['at'],
+            'delivered':delivered,
             'verdict':review.get('verdict'),'acceptance_basis':review.get('acceptance_basis'),
-            'feedback_count':len({r.get('feedback_id') or r['event_id'] for r in rows if r['kind']=='feedback.recorded'}) if measurement else None,
-            'repairs':len({r['repair_of'] for r in rows if r.get('repair_of')}) if measurement else None,
-            'human_interventions':len({r.get('command_id') or r['event_id'] for r in rows if r['kind']=='human.intervention'}) if measurement else None,
+            'feedback_count':len(feedback) if measurement else None,
+            'repairs':len(repairs) if measurement else None,
+            'human_interventions':len(commands) if measurement else None,
             'interventions_by_origin':origins['by_origin'] if measurement else None,
             'authenticated_human_intents':len(origins['intents']) if measurement and origins['observed'] else None,
             '_human_intents':origins['intents'],
@@ -338,8 +413,9 @@ def _session_latest(session):
 
 def _managed_sessions(connection):
     sessions = {}
-    for vendor_column, native_column, r in _outcome_records(connection):
-        if vendor_column is None or native_column is None:
+    native = COLUMN['native_session_id']
+    for row, r in _outcome_records(connection):
+        if r.get('vendor') is None or row[native] is None:  # the stored vendor and native session columns
             continue
         s = sessions.setdefault((r['vendor'], r['native_session_id']), {'outcomes': {}, 'usage': [], 'bound': []})
         if r.get('project_id') or r['outcome_id'] not in s['outcomes']:
@@ -474,7 +550,7 @@ def phase_usage_union(connection, outcome_ids, *, started_at=None, finished_at=N
         for r in rows:
             if r.get('native_session_id') and r.get('vendor'):
                 all_rows.setdefault((r['vendor'], r['native_session_id']), []).append(r)
-    identity_table = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_identities'").fetchone()
+    identity_table = observatory.has_table(connection, 'source_identities')
     components = {}
     for vendor, sid in sorted(pairs):
         s = sessions.get((vendor, sid)) or {}
@@ -568,6 +644,22 @@ def _in_range(session, from_day, to_day):
     tokens = usage.token_total(session['vendor'], observatory.vendor_classes(session['vendor'], classes))
     whole = inside == events
     return tokens, (session['api_equivalent_cost_usd'] if whole else None), (session['unpriced_tokens'] if whole else None)
+
+
+def _run_facts(connection):
+    """Each outcome's attempts, repaired outcome and bound native sessions, from its receipts alone."""
+    return read_memo(connection, 'run_facts', lambda: _read_run_facts(connection))
+
+
+def _read_run_facts(connection):
+    facts = {}
+    for oid, rows in _receipts(connection)[0].items():
+        attempt_ids = {r['attempt_id'] for r in rows if r.get('attempt_id')}
+        bindings = {r['event_id'] for r in rows if r['kind'] == 'session.bound'}
+        facts[oid] = (len(attempt_ids) if attempt_ids else (len(bindings) or None),
+                      next((r['repair_of'] for r in rows if r.get('repair_of')), None),
+                      sorted({(r['vendor'], r['native_session_id']) for r in rows if r.get('vendor') and r.get('native_session_id')}))
+    return facts
 
 
 def _owner(candidates, shared_basis):
@@ -751,15 +843,11 @@ def accounting_view(connection, *, reporting=None, days=None, now=None, registry
     lifetime_cells = period_cells if bounds['from_day'] is None else _cells(connection, 'all', now, sessions, repo_candidates, project_candidate)[0]
     # The preceding equal-length window, for change statements over the same definitions.
     previous_cells, previous_bounds = (None, None) if bounds['from_day'] is None else _cells(connection, days, now - dt.timedelta(days=bounds['days']), sessions, repo_candidates, project_candidate)
-    by_outcome, native_owners = _receipts(connection)
-    items = _outcome_items(connection, by_outcome, native_owners)
+    # Fresh copies: this view adds fields to each item, and the read shares the items themselves.
+    items = [dict(item) for item in _all_outcome_items(connection)]
+    facts = _run_facts(connection)
     for item in items:
-        rows = by_outcome[item['outcome_id']]
-        attempt_ids = {r['attempt_id'] for r in rows if r.get('attempt_id')}
-        bindings = {r['event_id'] for r in rows if r['kind'] == 'session.bound'}
-        item['attempts'] = len(attempt_ids) if attempt_ids else (len(bindings) or None)
-        item['repair_of'] = next((r['repair_of'] for r in rows if r.get('repair_of')), None)
-        pairs = sorted({(r['vendor'], r['native_session_id']) for r in rows if r.get('vendor') and r.get('native_session_id')})
+        item['attempts'], item['repair_of'], pairs = facts[item['outcome_id']]
         attributed, allocation = 0, 'exact' if pairs else 'not-bound'
         for pair in pairs:
             s = sessions.get(pair)

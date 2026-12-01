@@ -570,7 +570,47 @@ def managed_usage_days(rows: Iterable[sqlite3.Row]) -> list[dict[str, Any]]:
 
 
 def has_managed_rollup(connection: sqlite3.Connection) -> bool:
-    return connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_usage_sessions'").fetchone() is not None
+    return has_table(connection, "managed_usage_sessions")
+
+
+# One consumer read, inside its one read transaction, memoizes each pass over the store here so
+# every block of the view shares it. Outside a read scope nothing is memoized, so the collector and
+# any lone caller read the store exactly as before.
+_READS: dict[int, dict[str, Any]] = {}
+
+
+@contextlib.contextmanager
+def read_scope(connection: sqlite3.Connection) -> Iterator[None]:
+    """Memoize store passes on ``connection`` until the scope ends; an inner scope shares the outer one."""
+    key = id(connection)
+    if key in _READS:
+        yield
+        return
+    _READS[key] = {}
+    try:
+        yield
+    finally:
+        _READS.pop(key, None)
+
+
+def read_memo(connection: sqlite3.Connection, key: Any, build: Any) -> Any:
+    memo = _READS.get(id(connection))
+    if memo is None:
+        return build()
+    if key not in memo:
+        memo[key] = build()
+    return memo[key]
+
+
+def in_read_scope(connection: sqlite3.Connection) -> bool:
+    return id(connection) in _READS
+
+
+def has_table(connection: sqlite3.Connection, name: str) -> bool:
+    """Whether the store has table ``name``; inside a read, one catalog read answers every probe."""
+    if not in_read_scope(connection):
+        return connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+    return name in read_memo(connection, "tables", lambda: {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")})
 
 
 def refresh_managed_rollup(connection: sqlite3.Connection) -> dict[str, int]:
@@ -611,11 +651,19 @@ def session_row(connection: sqlite3.Connection, vendor: Any, session_id: Any, co
     """One stored session by its primary key, which the derived rebuild always writes as ``session_key``.
 
     The column comparison stays in the statement, so a match is exactly the earlier (vendor, session_id) match.
+    Inside a read scope each session's whole row is fetched once and serves every caller's columns.
     """
     if vendor is None or session_id is None:
         return None
-    return connection.execute(f"SELECT {columns} FROM sessions WHERE session_key=? AND vendor=? AND session_id=?",
-                              (session_key(str(vendor), str(session_id)), vendor, session_id)).fetchone()
+    if not in_read_scope(connection):
+        return connection.execute(f"SELECT {columns} FROM sessions WHERE session_key=? AND vendor=? AND session_id=?",
+                                  (session_key(str(vendor), str(session_id)), vendor, session_id)).fetchone()
+    rows = read_memo(connection, "session_rows", dict)
+    key = (vendor, session_id)
+    if key not in rows:
+        rows[key] = connection.execute("SELECT * FROM sessions WHERE session_key=? AND vendor=? AND session_id=?",
+                                       (session_key(str(vendor), str(session_id)), vendor, session_id)).fetchone()
+    return rows[key]
 
 
 def connect_store(path: Path) -> sqlite3.Connection:

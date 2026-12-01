@@ -208,7 +208,7 @@ def configured_imports(config: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
-    return connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+    return observatory.has_table(connection, name)
 
 
 # --------------------------------------------------------------------------- collection

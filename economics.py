@@ -62,7 +62,7 @@ def retain_configuration(connection, registry, config):
 def outcome_fields(connection):
     """Additive public fields, using the existing receipt/native-session union."""
     by_outcome, owners = outcome_quality._receipts(connection)
-    items = outcome_quality._outcome_items(connection, by_outcome, owners)
+    items = outcome_quality._all_outcome_items(connection)
     registered = _meta(connection, 'economics_projects', {})
     registered.update({r['project_code']: r['public_label'] or r['project_code']
                        for r in connection.execute('SELECT project_code,public_label FROM projects WHERE registered=1')})
@@ -71,7 +71,17 @@ def outcome_fields(connection):
         registered.pop(bucket, None)
     links = _meta(connection, 'economics_project_links', {})
     labels = {label: code for code, label in registered.items()}
-    has_code = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='code_observations'").fetchone()
+    has_code = observatory.has_table(connection, 'code_observations')
+    # Each revision's code projects from one read of the table (on first need), not one index scan per revision.
+    code_projects = {}
+
+    def revision_rows(revision):
+        if not code_projects:
+            code_projects[None] = None
+            for r in connection.execute('SELECT native_revision, project_id FROM code_observations'):
+                code_projects.setdefault(r['native_revision'], []).append(r['project_id'])
+        return code_projects.get(revision) or ()
+
     fields = {}
     for item in items:
         rows = by_outcome[item['outcome_id']]
@@ -81,9 +91,9 @@ def outcome_fields(connection):
         pairs = {(r['vendor'], r['native_session_id']) for r in rows if r.get('vendor') and r.get('native_session_id')}
         revisions = {str(r['commit']).lower() for r in rows if isinstance(r.get('commit'), str)
                      and re.fullmatch(r'[0-9a-fA-F]{40,64}', r['commit'])}
-        revision_projects = {r['project_id'] for revision in revisions if has_code
-                             for r in connection.execute('SELECT project_id FROM code_observations WHERE native_revision=?', (revision,))
-                             if r['project_id'] in registered}
+        revision_projects = {project_id for revision in revisions if has_code
+                             for project_id in revision_rows(revision)
+                             if project_id in registered}
         native = set()
         unknown = False
         for vendor, sid in pairs:

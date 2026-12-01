@@ -172,8 +172,58 @@ def write_receipts(base: Path) -> None:
     _write(base / "receipts" / "events.jsonl", rows)
 
 
-def build(base: Path) -> tuple[Path, Path]:
-    """Collect the fixture into ``base/state``; returns (project root, state root)."""
+def write_ordering_receipts(base: Path) -> None:
+    """More receipts whose answers depend on event order, appended to the fixture's own (TQ CPU repair).
+
+    Two events share one stored time with ledger order opposite to event-id order; fractional raw
+    times normalise to one stored second; dispositions, publications, checks, updates, questions,
+    interventions with origins, repeated tool calls, feedback, a review, mixed models and a commit
+    each change a printed field. One session-bound receipt names no outcome at all.
+    """
+    tie = "2026-09-15T13:00:00Z"
+    low, high = "0" * 31 + "1", "f" * 31 + "e"
+    common = {"session": None, "measurement_version": 2}
+    rows = [
+        _receipt(101, "outcome.started", "run-order", "project_alpha", at="2026-09-15T12:30:00Z", model="claude-opus-5", effort="high", workflow_identity="wf-a", policy_revision="p1", **common),
+        _receipt(102, "outcome.disposition", "run-order", "project_alpha", at=tie, disposition="waiting", event_id=high, **common),
+        _receipt(103, "outcome.disposition", "run-order", "project_alpha", at=tie, disposition="satisfied", event_id=low, **common),
+        _receipt(104, "publication.result", "run-order", "project_alpha", at="2026-09-15T13:05:00.900Z", status="published", event_id="e" * 32, **common),
+        _receipt(105, "publication.result", "run-order", "project_alpha", at="2026-09-15T13:05:00.100Z", status="failed", event_id="1" * 32, **common),
+        _receipt(106, "check.result", "run-order", "project_alpha", at="2026-09-15T13:06:00Z", status="passed", **common),
+        _receipt(107, "check.result", "run-order", "project_alpha", at="2026-09-15T13:06:01Z", status="red", **common),
+        _receipt(108, "check.result", "run-order", "project_alpha", at="2026-09-15T13:06:02Z", status="pending", **common),
+        _receipt(109, "update.result", "run-order", "project_alpha", at="2026-09-15T13:07:00Z", status="applied", linkage="correlated", **common),
+        _receipt(110, "update.result", "run-order", "project_alpha", at="2026-09-15T13:07:01Z", status="parked", **common),
+        _receipt(111, "question.opened", "run-order", "project_alpha", at="2026-09-15T13:10:00Z", question_id="q-1", **common),
+        _receipt(112, "question.answered", "run-order", "project_alpha", at="2026-09-15T13:20:00Z", question_id="q-1", **common),
+        _receipt(113, "question.opened", "run-order", "project_alpha", at="2026-09-15T13:25:00Z", question_id="q-2", **common),
+        _receipt(114, "human.intervention", "run-order", "project_alpha", at="2026-09-15T13:30:00Z", command_id="cmd-1", action="approve", actor_origin="human-authenticated", parent_intent_id="intent-1", **common),
+        _receipt(115, "human.intervention", "run-order", "project_alpha", at="2026-09-15T13:31:00Z", command_id="cmd-1", action="approve", actor_origin="watcher", **common),
+        _receipt(116, "human.intervention", "run-order", "project_alpha", at="2026-09-15T13:32:00Z", command_id="cmd-2", action="stop", **common),
+        _receipt(117, "tool.observed", "run-order", "project_alpha", at="2026-09-15T13:40:00Z", tool_call_digest="a" * 64, tool_status="started", model="claude-sonnet-5", **common),
+        _receipt(118, "tool.observed", "run-order", "project_alpha", at="2026-09-15T13:41:00Z", tool_call_digest="a" * 64, tool_status="failed", **common),
+        _receipt(119, "tool.observed", "run-order", "project_alpha", at="2026-09-15T13:42:00Z", tool_call_digest="b" * 64, tool_status="succeeded", workflow_identity="wf-b", **common),
+        _receipt(120, "feedback.recorded", "run-order", "project_alpha", at="2026-09-15T13:50:00Z", feedback_id="fb-1", **common),
+        _receipt(121, "feedback.recorded", "run-order", "project_alpha", at="2026-09-15T13:51:00Z", **common),
+        _receipt(122, "review.recorded", "run-order", "project_alpha", at="2026-09-15T13:55:00Z", verdict="needs-changes", acceptance_basis="review-recorded", **common),
+        _receipt(123, "result.produced", "run-order", "project_alpha", at="2026-09-15T13:56:00Z", commit="c" * 40, repair_of="run-two", **common),
+        _receipt(124, "outcome.started", "run-late", "project_beta", at="2026-09-16T09:00:00.700Z", environment="work", **common),
+        _receipt(125, "phase.changed", "run-late", "project_beta", at="2026-09-16T09:00:00.200Z", phase="implementation", event_id="2" * 32, **common),
+        _receipt(126, "outcome.disposition", "run-late", "project_beta", at="2026-09-16T09:30:00Z", disposition="abandoned", **common),
+    ]
+    unowned = _receipt(127, "session.bound", "", "project_gamma", session=S4, at="2026-09-16T08:30:00Z", adopted=True)
+    del unowned["outcome_id"]
+    rows.append(unowned)
+    path = base / "receipts" / "events.jsonl"
+    with path.open("ab") as handle:
+        handle.write(b"".join((json.dumps(row, separators=(",", ":")) + "\n").encode() for row in rows))
+
+
+def build(base: Path, *, ordering: bool = False) -> tuple[Path, Path]:
+    """Collect the fixture into ``base/state``; returns (project root, state root).
+
+    ``ordering`` adds ``write_ordering_receipts`` to the fixture's receipts before collection.
+    """
     import observatory
 
     project = project_root(base)
@@ -184,18 +234,36 @@ def build(base: Path) -> tuple[Path, Path]:
     (state / "publish-status.json").write_text(json.dumps({"status": "success", "last_success_at": "2026-09-16T11:50:00Z", "last_attempt_at": "2026-09-16T11:50:00Z"}), encoding="utf-8")
     write_sources(base)
     write_receipts(base)
+    if ordering:
+        write_ordering_receipts(base)
     with mock.patch.object(observatory, "utc_now", return_value=NOW):
         observatory.collect_observatory(settings, project, {}, NOW)
         observatory.finish_run(state, None, "success", "ok")
     return project, state
 
 
-def views(project: Path, state: Path) -> dict[str, str]:
+def views(project: Path, state: Path, scopes: dict[str, dict[str, object]] | None = None) -> dict[str, str]:
     """The consumer's printed bytes for each recorded scope, at the fixed clock."""
     import consumer
 
     return {name: json.dumps(consumer.consumer_view(project, state, scope, now=NOW), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-            for name, scope in SCOPES.items()}
+            for name, scope in (SCOPES if scopes is None else scopes).items()}
+
+
+# The scopes recorded on the ordering store, ``build(base, ordering=True)``.
+ORDERING_SCOPES = {name: SCOPES[name] for name in ("default", "sessions", "reporting")}
+
+
+def public_outcome_rows(state: Path) -> str:
+    """The collector's public and local outcome rows (``outcomes.public_rows``) as JSON bytes."""
+    import outcomes
+
+    connection = sqlite3.connect(f"file:{state / 'observatory.sqlite3'}?mode=ro", uri=True)
+    connection.row_factory = sqlite3.Row
+    try:
+        return json.dumps(outcomes.public_rows(connection), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    finally:
+        connection.close()
 
 
 # --- shared by the parity, rollup and read-path tests ---------------------------------------

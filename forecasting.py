@@ -182,7 +182,7 @@ def ingest_event(connection: sqlite3.Connection, root_id: str, record: dict[str,
 
 
 def _has_tables(connection: sqlite3.Connection) -> bool:
-    return bool(connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='forecast_events'").fetchone())
+    return observatory.has_table(connection, "forecast_events")
 
 
 def capacity_metadata(row: dict[str, Any]) -> dict[str, Any] | None:
