@@ -280,6 +280,13 @@ python3 -m unittest discover -s tests -v
   cache/store state; it is slower than an incremental run.
 - `python3 collect.py --audit-history` scans reachable blobs and commit identity
   without echoing matched values.
+- `python3 tools/consumer_profile.py run --base COMMIT [--candidate COMMIT]`
+  profiles one consumer read on a private online-backup copy of the store under
+  `consumer-profile/` in the state root, with a fixed clock and copied data files.
+  It migrates only the copy, compares the two versions' bytes, writes a
+  value-free receipt and removes its copies. `watch --pid PID` captures the first
+  consumer child carrying `--scope` under that process and keeps the scope
+  privately. It refuses when free space is under twice the store's size.
 
 The local log is
 `${XDG_STATE_HOME:-$HOME/.local/state}/agent-telemetry/collect.log`. The wrapper
@@ -354,6 +361,13 @@ Restricted receipt lineage, trusted intervention origin, `feature_history`,
 `freshness`, the `oa_attribution` overlay, `execution_env` and `experiment` are
 described in [docs/OUTCOME_ADAPTER.md](docs/OUTCOME_ADAPTER.md); the `signals`
 scope is described in [docs/SIGNALS.md](docs/SIGNALS.md).
+`consumer.py --json --generation` prints only the generation object the full view
+carries, from one read-only statement (`no-store` when there is no store); an older
+consumer refuses the flag with exit status 2 and no JSON. Managed-session usage comes
+from the collector's private per-day rollup (store version 6), rebuilt in the
+derived rebuild for each unbuilt or trigger-marked session; a missing or marked
+rollup falls back to the session's rows with one standard-error line and the same
+JSON. The doctor's store check reports built, marked and unbuilt counts.
 
 **Selected-phase forecasts.** `consumer.py` adds the restricted local
 `telemetry-forecasting-v1` capability described in [docs/FORECASTING.md](docs/FORECASTING.md).

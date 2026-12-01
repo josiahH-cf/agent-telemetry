@@ -119,6 +119,7 @@ STATIC_TRACKED_PATHS = {
     "tests/test_stability.py",
     "tests/test_usage.py",
     "tests/test_consumer_profile.py",
+    "tests/test_consumer_query.py",
     "tests/test_store_rollup.py",
     "tests/consumer_fixture.py",
     "tests/consumer_parity_expected.json",

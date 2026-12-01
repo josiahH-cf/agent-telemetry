@@ -607,6 +607,17 @@ def managed_rollup_counts(connection: sqlite3.Connection) -> dict[str, int] | No
             "unbuilt": sum(key not in state for key in managed)}
 
 
+def session_row(connection: sqlite3.Connection, vendor: Any, session_id: Any, columns: str = "*") -> sqlite3.Row | None:
+    """One stored session by its primary key, which the derived rebuild always writes as ``session_key``.
+
+    The column comparison stays in the statement, so a match is exactly the earlier (vendor, session_id) match.
+    """
+    if vendor is None or session_id is None:
+        return None
+    return connection.execute(f"SELECT {columns} FROM sessions WHERE session_key=? AND vendor=? AND session_id=?",
+                              (session_key(str(vendor), str(session_id)), vendor, session_id)).fetchone()
+
+
 def connect_store(path: Path) -> sqlite3.Connection:
     private_directory(path.parent)
     connection = sqlite3.connect(path, timeout=30)
@@ -1304,7 +1315,7 @@ def semantic_digest(connection: sqlite3.Connection) -> str:
     return hashlib.sha256(json_text(payload).encode()).hexdigest()
 
 
-def public_summary(connection: sqlite3.Connection) -> dict[str, Any]:
+def _summary_roots(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     roots = []
     for row in connection.execute("SELECT * FROM source_roots ORDER BY root_id"):
         roots.append(
@@ -1316,6 +1327,22 @@ def public_summary(connection: sqlite3.Connection) -> dict[str, Any]:
                 "scan_seconds": rounded(row["scan_seconds"]), "strategy": row["strategy"], "detail": row["detail_code"],
             }
         )
+    return roots
+
+
+def economics_summary(connection: sqlite3.Connection) -> dict[str, Any]:
+    """The public-summary fields the economics report reads (source roots and project identities).
+
+    A read-only consumer rebuilds economics from this subset; the full ``public_summary`` also
+    computes activity hours, store integrity and the semantic digest, which that report never reads.
+    """
+    return {"source_roots": _summary_roots(connection), "projects": [
+        {"project_id": row["public_label"] or row["project_code"], "project_code": row["project_code"], "public_label": row["public_label"], "category": row["category"]}
+        for row in connection.execute("SELECT project_code, public_label, category FROM projects ORDER BY cost_usd DESC,project_id")]}
+
+
+def public_summary(connection: sqlite3.Connection) -> dict[str, Any]:
+    roots = _summary_roots(connection)
     by_vendor: dict[str, Any] = {}
     for vendor in sorted(VENDORS):
         rows = connection.execute("SELECT * FROM sessions WHERE vendor=?", (vendor,)).fetchall()

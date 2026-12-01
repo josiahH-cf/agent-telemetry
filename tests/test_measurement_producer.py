@@ -64,7 +64,7 @@ class StoreCase(unittest.TestCase):
         classes["input_tokens"] = tokens
         self.store.execute(
             "INSERT INTO sessions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (f"openai:{sid}", sid, f"pub-{sid}", "openai", "wsl", "proj", "proj", None, "registered", None, None,
+            (observatory.session_key("openai", sid), sid, f"pub-{sid}", "openai", "wsl", "proj", "proj", None, "registered", None, None,
              "2026-09-25T00:00:00Z", "2026-09-25T01:00:00Z", "correlated", "registered", "[]", json.dumps(classes), cost, unpriced, 1, None, "2026-09-25T02:00:00Z"),
         )
         self.store.commit()

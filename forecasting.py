@@ -296,11 +296,11 @@ def _allowance(connection: sqlite3.Connection, observation: dict[str, Any], actu
     return {**result, "status": "estimated", "value": round(after["used_percent"] - before["used_percent"], 6)}
 
 
-def _samples(connection: sqlite3.Connection, observations: list[dict[str, Any]], now: dt.datetime) -> tuple[list[dict[str, Any]], Counter]:
+def _samples(connection: sqlite3.Connection, observations: list[dict[str, Any]], now: dt.datetime, managed: Any = None) -> tuple[list[dict[str, Any]], Counter]:
     if not observations:
         return [], Counter()
     receipts = outcome_quality._receipts(connection)
-    managed = outcome_quality._managed_sessions(connection)
+    managed = managed.get() if managed is not None else outcome_quality._managed_sessions(connection)
     samples, reasons = [], Counter()
     for observation in observations:
         actual = outcome_quality.phase_usage_union(connection, observation["outcome_ids"], started_at=observation["started_at"], finished_at=observation["finished_at"], managed=managed, receipts=receipts)
@@ -472,7 +472,7 @@ def _calibration(comparisons: list[dict[str, Any]]) -> list[dict[str, Any]]:
         "mean_signed_error": round(statistics.mean(e["signed_error"] for e in v), 6), "mean_absolute_error": round(statistics.mean(e["absolute_error"] for e in v), 6)} for k, v in sorted(buckets.items(), key=lambda item: str(item[0]))]
 
 
-def view(connection: sqlite3.Connection | None, scope: dict[str, Any], *, capacity: list[dict[str, Any]], generation: dict[str, Any], now: dt.datetime) -> dict[str, Any]:
+def view(connection: sqlite3.Connection | None, scope: dict[str, Any], *, capacity: list[dict[str, Any]], generation: dict[str, Any], now: dt.datetime, managed: Any = None) -> dict[str, Any]:
     base = {"contract": CONTRACT, "estimator": ESTIMATOR, "status": "available", "forecast": None, "request_status": "not-requested", "request_reason": None,
         "comparisons": [], "calibration": [], "earlier_spent": None, "coverage": {"observations": 0, "eligible_samples": 0, "excluded": {}},
         "basis": "completed phase unions; empirical ranges are not confidence intervals; account-wide allowance movement remains estimated"}
@@ -490,7 +490,7 @@ def view(connection: sqlite3.Connection | None, scope: dict[str, Any], *, capaci
     if latest is not None and latest[0] != "success":
         return {**base, "status": "unavailable", "request_reason": "collection_generation_incomplete",
             "comparisons": [{"forecast_id": key, "forecast": value["forecast"], "status": "unavailable", "reason": "collection_generation_incomplete", "errors": []} for key, value in admissions.items() if key in (scope.get("forecast_comparisons") or [])]}
-    samples, excluded = _samples(connection, observations, now)
+    samples, excluded = _samples(connection, observations, now, managed)
     for sample in samples:
         admission = admissions.get(sample["observation"]["forecast_id"])
         if admission and sample["eligible"] and sample["observation"]["request"] != admission["forecast"]["request"]:

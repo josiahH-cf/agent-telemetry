@@ -87,7 +87,7 @@ def outcome_fields(connection):
         native = set()
         unknown = False
         for vendor, sid in pairs:
-            session = connection.execute('SELECT project_code FROM sessions WHERE vendor=? AND session_id=?', (vendor, sid)).fetchone()
+            session = observatory.session_row(connection, vendor, sid, 'project_code')
             if session and session['project_code'] in registered:
                 native.add(session['project_code'])
             else:
@@ -556,7 +556,7 @@ def collect_facts(project_root, state_root, config, snapshot):
     return facts
 
 
-def consumer_view(connection, project_root, state_root, scope, now, gen, accounting, registry, intervals):
+def consumer_view(connection, project_root, state_root, scope, now, gen, accounting, registry, intervals, managed=None):
     """Additive read-only local capability; the reporting map retains authority."""
     import observatory
     import outcomes
@@ -567,7 +567,7 @@ def consumer_view(connection, project_root, state_root, scope, now, gen, account
     if key not in ('7', '30', '90', 'all'):
         return {'contract': CONTRACT, 'status': 'unsupported-window', 'report': None, 'context': None}
     snapshot = _consumer_snapshot(connection, project_root, state_root, now)
-    return _consumer_economics(connection, project_root, state_root, scope, now, gen, registry, intervals, snapshot, key)
+    return _consumer_economics(connection, project_root, state_root, scope, now, gen, registry, intervals, snapshot, key, managed)
 
 
 def _consumer_snapshot(connection, project_root, state_root, now):
@@ -576,7 +576,7 @@ def _consumer_snapshot(connection, project_root, state_root, now):
     import outcomes
     import code_evidence
     snapshot = {'generated_at': iso(now), 'collection': {'date': now.astimezone(dt.timezone.utc).date().isoformat()},
-                'metrics': {'observatory': observatory.public_summary(connection), 'economics': {
+                'metrics': {'observatory': observatory.economics_summary(connection), 'economics': {
                     'outcomes': outcomes.public_rows(connection)[0], 'code_changes': code_evidence.public_rows(connection),
                     'code_coverage': code_evidence.coverage(connection)}}}
     import portfolio
@@ -599,7 +599,7 @@ def _consumer_snapshot(connection, project_root, state_root, now):
     return snapshot
 
 
-def _consumer_economics(connection, project_root, state_root, scope, now, gen, registry, intervals, snapshot, key):
+def _consumer_economics(connection, project_root, state_root, scope, now, gen, registry, intervals, snapshot, key, managed=None):
     bounds = _bounds(snapshot, key)
     snapshot['metrics']['economics']['subscriptions'] = {key: subscription_view(project_root, bounds)}
     view = report(snapshot, key)
@@ -620,7 +620,7 @@ def _consumer_economics(connection, project_root, state_root, scope, now, gen, r
     # its earlier inclusive-current-day view.
     workspace = outcome_quality.accounting_view(connection, reporting=scope.get('reporting'), days=key if key == 'all' else int(key),
                 now=now-dt.timedelta(days=1), registry=registry, attention=intervals,
-                detail=scope.get('accounting_detail')) if scope.get('reporting') else None
+                detail=scope.get('accounting_detail'), managed=managed) if scope.get('reporting') else None
     weekly = weekly_account(connection, state_root, now, snapshot) if scope.get('weekly_account') is True else None
     return {'contract': CONTRACT, 'status': 'observed', 'generation': gen, 'report': view,
             'projects': all_projects, 'context': local, 'workspace': workspace, 'weekly_account': weekly,

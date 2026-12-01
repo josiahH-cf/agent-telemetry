@@ -5,6 +5,7 @@ An exact session join is insufficient to divide a shared session's lifetime cost
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import hashlib
 from collections import defaultdict
@@ -66,11 +67,41 @@ def _intervention_origins(rows):
     return {'by_origin':by_origin,'intents':intents,'observed':observed}
 
 
+RECEIPT_QUERY = 'SELECT vendor, native_session_id, record_json FROM outcome_events WHERE outcome_id IS NOT NULL ORDER BY at,ledger_seq,event_id'
+_READS = {}
+
+
+@contextlib.contextmanager
+def read_scope(connection):
+    """One consumer read, inside its one transaction: each memoized pass over the store runs once.
+
+    Outside a scope nothing is memoized, so the collector and any lone caller read the store as before.
+    """
+    _READS[id(connection)] = {}
+    try:
+        yield
+    finally:
+        _READS.pop(id(connection), None)
+
+
+def read_memo(connection, key, build):
+    memo = _READS.get(id(connection))
+    if memo is None:
+        return build()
+    if key not in memo:
+        memo[key] = build()
+    return memo[key]
+
+
+def _outcome_records(connection):
+    """(vendor column, native session column, parsed record) for each receipt, in ledger order."""
+    return read_memo(connection, 'outcome_records', lambda: [(row[0], row[1], json.loads(row[2])) for row in connection.execute(RECEIPT_QUERY)])
+
+
 def _receipts(connection):
     by_outcome=defaultdict(list)
     native_owners=defaultdict(set)
-    for row in connection.execute('SELECT record_json FROM outcome_events WHERE outcome_id IS NOT NULL ORDER BY at,ledger_seq,event_id'):
-        r=json.loads(row['record_json'])
+    for _vendor, _native, r in _outcome_records(connection):
         oid=r['outcome_id']
         by_outcome[oid].append(r)
         if r.get('native_session_id') and r.get('vendor'):
@@ -111,7 +142,7 @@ def _outcome_items(connection, by_outcome, native_owners, *, project_id=None, da
         sessions=[]
         if not shared:
             for vendor,sid in pairs:
-                s=connection.execute('SELECT vendor,tokens_json,cost_usd,unpriced_tokens FROM sessions WHERE vendor=? AND session_id=?',(vendor,sid)).fetchone()
+                s=observatory.session_row(connection,vendor,sid,'vendor,tokens_json,cost_usd,unpriced_tokens')
                 if s:
                     sessions.append(s)
         complete=bool(pairs) and not shared and len(sessions)==len(pairs)
@@ -260,10 +291,56 @@ def _portions(vendor, record):
     return {'status': status, 'by_outcome': dict(by_outcome), 'dated': dated, 'basis': 'exact-turn' if scope == 'turn' else 'exact-interval'}
 
 
+class ManagedMap(dict):
+    """Managed sessions keyed by (vendor, session_id); ``row_reads`` counts sessions read from raw rows."""
+    row_reads = 0
+
+
+class ManagedSessions:
+    """The managed-session map built at most once per read and shared by every reader of that read."""
+
+    def __init__(self, connection):
+        self.connection = connection
+        self.value = None
+
+    def get(self):
+        if self.value is None:
+            self.value = _managed_sessions(self.connection)
+        return self.value
+
+    @property
+    def row_reads(self):
+        return 0 if self.value is None else self.value.row_reads
+
+
+def _rollup_usage(connection):
+    """Per-day usage of each managed session whose collector rollup is built and not marked stale."""
+    if not observatory.has_managed_rollup(connection):
+        return {}
+    usable = {(row[0], row[1]): [] for row in connection.execute('SELECT vendor, session_id FROM managed_usage_sessions WHERE stale=0')}
+    for row in connection.execute('SELECT * FROM managed_usage_days'):
+        days = usable.get((row['vendor'], row['session_id']))
+        if days is not None:
+            days.append({'day': row['day_utc'], 'events': row['events'], 'latest': row['latest_timestamp_utc'], **{key: row[key] for key in observatory.TOKEN_COLUMNS}})
+    return usable
+
+
+def _session_classes(session):
+    total = {key: 0 for key in observatory.TOKEN_COLUMNS}
+    for day in session['_usage_days']:
+        observatory.add_classes(total, day)
+    return observatory.vendor_classes(session['vendor'], total)
+
+
+def _session_latest(session):
+    return str(max((day['latest'] for day in session['_usage_days']), default=''))
+
+
 def _managed_sessions(connection):
     sessions = {}
-    for row in connection.execute('SELECT record_json FROM outcome_events WHERE vendor IS NOT NULL AND native_session_id IS NOT NULL AND outcome_id IS NOT NULL ORDER BY at,ledger_seq,event_id'):
-        r = json.loads(row['record_json'])
+    for vendor_column, native_column, r in _outcome_records(connection):
+        if vendor_column is None or native_column is None:
+            continue
         s = sessions.setdefault((r['vendor'], r['native_session_id']), {'outcomes': {}, 'usage': [], 'bound': []})
         if r.get('project_id') or r['outcome_id'] not in s['outcomes']:
             s['outcomes'][r['outcome_id']] = r.get('project_id') or s['outcomes'].get(r['outcome_id'])
@@ -271,17 +348,19 @@ def _managed_sessions(connection):
             s['usage'].append(r)
         elif r['kind'] == 'session.bound':
             s['bound'].append((r['at'], r.get('adopted')))
-    out = {}
+    out = ManagedMap()
+    rollup = _rollup_usage(connection) if sessions else {}
     for (vendor, sid), s in sessions.items():
-        stored = connection.execute('SELECT * FROM sessions WHERE vendor=? AND session_id=?', (vendor, sid)).fetchone()
+        stored = observatory.session_row(connection, vendor, sid)
         item = {'vendor': vendor, 'session_id': sid, 'outcomes': s['outcomes'], 'status': 'observed' if stored else 'not-observed', 'repository': None, 'registry_id': None,
-                'tokens': None, 'api_equivalent_cost_usd': None, 'unpriced_tokens': None, 'allocation': 'unknown', 'portions': [], 'shared_tokens': None, 'unallocated_tokens': None, 'rows': []}
+                'tokens': None, 'api_equivalent_cost_usd': None, 'unpriced_tokens': None, 'allocation': 'unknown', 'portions': [], 'shared_tokens': None, 'unallocated_tokens': None, '_usage_days': []}
         if stored:
-            seen = set()
-            for obs in connection.execute('SELECT * FROM usage_observations WHERE vendor=? AND session_id=? ORDER BY event_id, file_id', (vendor, sid)):
-                if obs['event_id'] not in seen:
-                    seen.add(obs['event_id'])
-                    item['rows'].append(obs)
+            # The collector's per-day rollup when current; otherwise the session's own rows, as before.
+            days = rollup.get((vendor, sid))
+            if days is None:
+                days = observatory.managed_usage_days(connection.execute(observatory.MANAGED_ROWS_QUERY, (vendor, sid)))
+                out.row_reads += 1
+            item['_usage_days'] = days
             item.update(repository=stored['public_label'] or stored['project_code'], registry_id=stored['project_id'], api_equivalent_cost_usd=float(stored['cost_usd']), unpriced_tokens=int(stored['unpriced_tokens']),
                         tokens=usage.token_total(vendor, observatory.vendor_classes(vendor, json.loads(stored['tokens_json']))))
         split = _portions(vendor, s)
@@ -444,7 +523,7 @@ def phase_usage_union(connection, outcome_ids, *, started_at=None, finished_at=N
             continue
         # No trustworthy explicit split: only a fully contained whole session whose
         # complete set of owners is selected can contribute a whole-session amount.
-        stored = connection.execute('SELECT first_ts,last_ts,models_json FROM sessions WHERE vendor=? AND session_id=?', (vendor, sid)).fetchone()
+        stored = observatory.session_row(connection, vendor, sid, 'first_ts,last_ts,models_json')
         lo, hi = usage.parse_timestamp(stored['first_ts']), usage.parse_timestamp(stored['last_ts'])
         start, end = usage.parse_timestamp(started_at), usage.parse_timestamp(finished_at)
         bounded = (started_at is None or (lo is not None and start is not None and lo >= start)) and (finished_at is None or (hi is not None and end is not None and hi <= end))
@@ -479,13 +558,15 @@ def _in_range(session, from_day, to_day):
     """Tokens (and the producer-priced dollars when the whole session lies inside) for one date range."""
     classes = {key: 0 for key in observatory.TOKEN_COLUMNS}
     inside = 0
-    for row in session['rows']:
-        day = row['day_utc']
+    events = 0
+    for row in session['_usage_days']:
+        day = row['day']
+        events += row['events']
         if day and (from_day is None or day >= from_day) and day <= to_day:
-            inside += 1
+            inside += row['events']
             observatory.add_classes(classes, row)
     tokens = usage.token_total(session['vendor'], observatory.vendor_classes(session['vendor'], classes))
-    whole = inside == len(session['rows'])
+    whole = inside == events
     return tokens, (session['api_equivalent_cost_usd'] if whole else None), (session['unpriced_tokens'] if whole else None)
 
 
@@ -619,12 +700,8 @@ def _run_usage(items, sessions, requested):
         if item['allocation'] == 'exact' and observed and all(s.get('allocation') == 'exclusive-session' for s in bound):
             classes = defaultdict(int)
             for s in bound:
-                for rows in (s['rows'],):
-                    total = {key: 0 for key in observatory.TOKEN_COLUMNS}
-                    for row in rows:
-                        observatory.add_classes(total, row)
-                    for key, value in observatory.vendor_classes(s['vendor'], total).items():
-                        classes[key] += value
+                for key, value in _session_classes(s).items():
+                    classes[key] += value
             unpriced = sum(s['unpriced_tokens'] for s in bound)
             entry.update(api_equivalent_cost_usd=round(sum(s['api_equivalent_cost_usd'] for s in bound), 6), unpriced_tokens=unpriced, token_classes=dict(classes),
                          pricing='unpriced' if entry['tokens'] and unpriced >= entry['tokens'] else 'partly-priced' if unpriced else 'priced')
@@ -634,7 +711,7 @@ def _run_usage(items, sessions, requested):
     return out
 
 
-def accounting_view(connection, *, reporting=None, days=None, now=None, registry=None, attention=(), coverage=None, detail=None, run_outcomes=None):
+def accounting_view(connection, *, reporting=None, days=None, now=None, registry=None, attention=(), coverage=None, detail=None, run_outcomes=None, managed=None):
     import datetime as dt
     import portfolio
     now = now or dt.datetime.now(dt.timezone.utc)
@@ -669,7 +746,7 @@ def accounting_view(connection, *, reporting=None, days=None, now=None, registry
         group = (reporting or {}).get('projects', {}).get(project_id)
         return ('group', group) if group else ('unassigned', 'run-without-workspace')
 
-    sessions = _managed_sessions(connection)
+    sessions = managed.get() if managed is not None else _managed_sessions(connection)
     period_cells, bounds = _cells(connection, days, now, sessions, repo_candidates, project_candidate)
     lifetime_cells = period_cells if bounds['from_day'] is None else _cells(connection, 'all', now, sessions, repo_candidates, project_candidate)[0]
     # The preceding equal-length window, for change statements over the same definitions.
@@ -777,8 +854,8 @@ def accounting_view(connection, *, reporting=None, days=None, now=None, registry
     selected = detail.get('group') if isinstance(detail.get('group'), str) else None
     chosen = sorted((i for i in items if selected is None or i['group'] == selected), key=lambda i: (i['last_at'], i['outcome_id']), reverse=True)
     related = [s for s in sessions.values() if selected is None or any(project_candidate(pid) == ('group', selected) for pid in s['outcomes'].values()) or (s['registry_id'] and repo_candidates(s['registry_id']) == [('group', selected)])]
-    related.sort(key=lambda s: (str(max((r['timestamp_utc'] or '' for r in s['rows']), default='')), s['session_id']), reverse=True)
-    public_session = lambda s: {k: v for k, v in s.items() if k not in ('rows', '_split', 'registry_id')}
+    related.sort(key=lambda s: (_session_latest(s), s['session_id']), reverse=True)
+    public_session = lambda s: {k: v for k, v in s.items() if k not in ('_usage_days', '_split', 'registry_id')}
     coverage = coverage or {}
     gaps = [{'source': 'import', 'import_id': i['import_id'], 'status': i['status'], 'detail_code': i['detail_code']} for i in coverage.get('imports', []) if i.get('status') != 'current']
     gaps += [{'source': 'usage-source', 'source_key': s['source_key'], 'status': s['status'], 'detail_code': s['detail_code']} for s in coverage.get('sources', []) if s.get('status') in ('unavailable', 'stale', 'partial', 'never-observed')]
@@ -828,7 +905,7 @@ def _session_usage(connection, pairs):
     tokens = cost = unpriced = 0
     observed = 0
     for vendor, sid in sorted(pairs):
-        s = connection.execute('SELECT vendor,tokens_json,cost_usd,unpriced_tokens FROM sessions WHERE vendor=? AND session_id=?', (vendor, sid)).fetchone()
+        s = observatory.session_row(connection, vendor, sid, 'vendor,tokens_json,cost_usd,unpriced_tokens')
         if s is None:
             continue
         observed += 1

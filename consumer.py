@@ -211,6 +211,10 @@ def _oa_project_codes(connection: sqlite3.Connection) -> tuple[dict[str, str], d
 
 
 def _oa_session_projects(connection: sqlite3.Connection) -> dict[tuple[str, str], set[str | None]]:
+    return outcome_quality.read_memo(connection, "oa_session_projects", lambda: _read_oa_session_projects(connection))
+
+
+def _read_oa_session_projects(connection: sqlite3.Connection) -> dict[tuple[str, str], set[str | None]]:
     if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outcome_events'").fetchone() is None:
         return {}
     found: dict[tuple[str, str], set[str | None]] = {}
@@ -243,7 +247,7 @@ def oa_attribution_view(connection: sqlite3.Connection) -> dict[str, Any]:
     projects: dict[str, dict[str, Any]] = {}
     observed = 0
     for (vendor, session_id), named in sorted(receipts.items()):
-        row = connection.execute("SELECT project_code, public_label, tokens_json, cost_usd FROM sessions WHERE vendor=? AND session_id=?", (vendor, session_id)).fetchone()
+        row = observatory.session_row(connection, vendor, session_id, "project_code, public_label, tokens_json, cost_usd")
         if row is None:
             continue
         observed += 1
@@ -267,7 +271,7 @@ def sessions_view(connection: sqlite3.Connection, pairs: list[tuple[str, str]]) 
     receipts = _oa_session_projects(connection)
     links, public = _oa_project_codes(connection)
     for vendor, session_id in list(dict.fromkeys(pairs))[:MAX_SESSIONS]:
-        row = connection.execute("SELECT * FROM sessions WHERE vendor=? AND session_id=?", (vendor, session_id)).fetchone()
+        row = observatory.session_row(connection, vendor, session_id)
         if row is None:
             out.append({"vendor": vendor, "session_id": session_id, "status": "not-observed", "attribution": "unattributed"})
             continue
@@ -498,49 +502,71 @@ def consumer_view(project_root: Path, state_root: Path, scope: dict[str, Any] | 
     connection = open_read_only(store)
     try:
         connection.execute("BEGIN")
-        gen = generation(connection)
-        pairs = [(str(v), str(s)) for v, s in (scope.get("sessions") or []) if isinstance((v, s), tuple) or True]
-        view = {
-            **base,
-            "status": _age_status(gen.get("finished_at"), now) if gen.get("status") == "ok" else "unavailable",
-            "generation": gen,
-            "projects": projects_view(connection, days=scope.get("days"), project_id=scope.get("project_id"), now=now),
-            "period": portfolio.period_view(connection, scope.get("days", portfolio.DEFAULT_PERIOD_DAYS), now),
-            "sources": portfolio.sources_view(connection, now),
-            "conflicts": portfolio.conflicts_view(connection),
-            "sessions": sessions_view(connection, [(v, s) for v, s in pairs]) if pairs else [],
-            "capacity": forecasting.capacity_references(connection, capacity_view(state_root, connection, now)),
-            "coverage": coverage_view(connection, now),
-            "attention": attention_view(project_root, state_root, now),
-            "units": {"tokens": "provider-reported tokens (vendor-specific classes)", "api_equivalent_cost_usd": "recorded token classes priced against prices.json; not an invoice", "used_percent": "account window utilisation as the provider reported it"},
-            "publication": publication_view(state_root),
-            "collection": collection_view(connection),
-            "quality": outcome_quality.quality_view(connection, project_id=scope.get("outcome_project_id"), days=scope.get("days") if isinstance(scope.get("days"), int) else None, now=now),
-            "oa_attribution": oa_attribution_view(connection),
-        }
-        view["forecasting"] = forecasting.view(connection, scope, capacity=view["capacity"], generation=gen, now=now)
-        view["accounting"] = outcome_quality.accounting_view(
-            connection, reporting=scope.get("reporting"), days=scope.get("days", portfolio.DEFAULT_PERIOD_DAYS), now=now,
-            registry=observatory.read_registry(project_root, state_root), attention=_attention_intervals(project_root, state_root, now),
-            coverage={"imports": view["coverage"].get("imports", []), "sources": view["sources"]}, detail=scope.get("accounting_detail"),
-            run_outcomes=scope.get("accounting_outcomes") if isinstance(scope.get("accounting_outcomes"), list) else None)
-        view['economics'] = economics.consumer_view(connection, project_root, state_root, scope, now, gen, view['accounting'],
-            observatory.read_registry(project_root, state_root), _attention_intervals(project_root, state_root, now))
-        if "history" in scope:
-            view["history"] = portfolio.history_view(connection, scope.get("history"), now)
-        if "feature_history" in scope:
-            view["feature_history"] = outcome_quality.feature_history_view(connection, scope.get("feature_history"))
-        if "experiment" in scope:
-            view["experiment"] = outcome_quality.experiment_view(connection, scope.get("experiment"))
-        if "signals" in scope:
-            try:
-                view["signals"] = signals.baseline_view(connection, scope.get("signals") if isinstance(scope.get("signals"), dict) else {}, now)
-            except ValueError as error:
-                view["signals"] = {"status": "error", "error": str(error)}
-        view["freshness"] = freshness_view(project_root, state_root, view["capacity"], view["collection"], view["publication"], now)
+        # One read, one transaction: memoized store passes are shared by every block of the view.
+        with outcome_quality.read_scope(connection):
+            gen = generation(connection)
+            pairs = [(str(v), str(s)) for v, s in (scope.get("sessions") or []) if isinstance((v, s), tuple) or True]
+            view = {
+                **base,
+                "status": _age_status(gen.get("finished_at"), now) if gen.get("status") == "ok" else "unavailable",
+                "generation": gen,
+                "projects": projects_view(connection, days=scope.get("days"), project_id=scope.get("project_id"), now=now),
+                "period": portfolio.period_view(connection, scope.get("days", portfolio.DEFAULT_PERIOD_DAYS), now),
+                "sources": portfolio.sources_view(connection, now),
+                "conflicts": portfolio.conflicts_view(connection),
+                "sessions": sessions_view(connection, [(v, s) for v, s in pairs]) if pairs else [],
+                "capacity": forecasting.capacity_references(connection, capacity_view(state_root, connection, now)),
+                "coverage": coverage_view(connection, now),
+                "attention": attention_view(project_root, state_root, now),
+                "units": {"tokens": "provider-reported tokens (vendor-specific classes)", "api_equivalent_cost_usd": "recorded token classes priced against prices.json; not an invoice", "used_percent": "account window utilisation as the provider reported it"},
+                "publication": publication_view(state_root),
+                "collection": collection_view(connection),
+                "quality": outcome_quality.quality_view(connection, project_id=scope.get("outcome_project_id"), days=scope.get("days") if isinstance(scope.get("days"), int) else None, now=now),
+                "oa_attribution": oa_attribution_view(connection),
+            }
+            # One managed-session map per read, built on first use and shared by forecasting and both accounting calls.
+            managed = outcome_quality.ManagedSessions(connection)
+            view["forecasting"] = forecasting.view(connection, scope, capacity=view["capacity"], generation=gen, now=now, managed=managed)
+            view["accounting"] = outcome_quality.accounting_view(
+                connection, reporting=scope.get("reporting"), days=scope.get("days", portfolio.DEFAULT_PERIOD_DAYS), now=now,
+                registry=observatory.read_registry(project_root, state_root), attention=_attention_intervals(project_root, state_root, now),
+                coverage={"imports": view["coverage"].get("imports", []), "sources": view["sources"]}, detail=scope.get("accounting_detail"),
+                run_outcomes=scope.get("accounting_outcomes") if isinstance(scope.get("accounting_outcomes"), list) else None, managed=managed)
+            view['economics'] = economics.consumer_view(connection, project_root, state_root, scope, now, gen, view['accounting'],
+                observatory.read_registry(project_root, state_root), _attention_intervals(project_root, state_root, now), managed=managed)
+            if managed.row_reads:
+                print(f"agent-telemetry consumer: {managed.row_reads} managed sessions read from observation rows (usage rollup missing or stale)", file=sys.stderr)
+            if "history" in scope:
+                view["history"] = portfolio.history_view(connection, scope.get("history"), now)
+            if "feature_history" in scope:
+                view["feature_history"] = outcome_quality.feature_history_view(connection, scope.get("feature_history"))
+            if "experiment" in scope:
+                view["experiment"] = outcome_quality.experiment_view(connection, scope.get("experiment"))
+            if "signals" in scope:
+                try:
+                    view["signals"] = signals.baseline_view(connection, scope.get("signals") if isinstance(scope.get("signals"), dict) else {}, now)
+                except ValueError as error:
+                    view["signals"] = {"status": "error", "error": str(error)}
+            view["freshness"] = freshness_view(project_root, state_root, view["capacity"], view["collection"], view["publication"], now)
     finally:
         connection.close()
     return view
+
+
+def generation_probe(state_root: Path) -> tuple[int, dict[str, Any]]:
+    """The view's generation object from one read-only statement, without building the view."""
+    store = state_root / observatory.STORE_NAME
+    if not store.is_file():
+        return 0, {"contract": CONTRACT, "probe": "generation", "generation": {"status": "no-store"}}
+    try:
+        connection = open_read_only(store)
+        try:
+            gen = generation(connection)
+        finally:
+            connection.close()
+    except sqlite3.Error as error:
+        return 70, {"contract": CONTRACT, "status": "error", "error": f"store unreadable: {type(error).__name__}"}
+    return 0, {"contract": CONTRACT, "probe": "generation", "generation": gen}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -549,7 +575,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state-root", type=Path, default=None)
     parser.add_argument("--scope", default="{}", help="JSON object: project_id, days, sessions [[vendor, id], ...]")
     parser.add_argument("--json", action="store_true", help="print the view as JSON (the only output form)")
+    parser.add_argument("--generation", action="store_true", help="print only the generation the full view would carry, from one statement")
     args = parser.parse_args(argv)
+    if args.generation:
+        status, value = generation_probe(args.state_root or attention_ledger.default_state_root())
+        print(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
+        return status
     try:
         scope = json.loads(args.scope)
         if not isinstance(scope, dict):
