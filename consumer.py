@@ -693,7 +693,9 @@ def consumer_view(project_root: Path, state_root: Path, scope: dict[str, Any] | 
         connection.execute("BEGIN")
         # One read, one transaction: memoized store passes are shared by every block of the view. The read
         # builds large acyclic structures, so the cycle collector is paused for it rather than re-walking them.
-        with outcome_quality.read_scope(connection), _collector_paused():
+        # The memo is released before the collector resumes: the collector counts every container the read
+        # allocated, and its first walk after the read then covers only what is still alive.
+        with _collector_paused(), outcome_quality.read_scope(connection):
             gen = generation(connection)
             pairs = [(str(v), str(s)) for v, s in (scope.get("sessions") or []) if isinstance((v, s), tuple) or True]
             view = {

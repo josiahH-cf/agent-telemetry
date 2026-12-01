@@ -126,6 +126,7 @@ STATIC_TRACKED_PATHS = {
     "tests/test_consumer_top_sessions_rule.py",
     "tests/test_consumer_receipt_pass.py",
     "tests/test_consumer_managed_walk.py",
+    "tests/test_consumer_collector_resume.py",
     "tests/consumer_fixture.py",
     "tests/consumer_parity_expected.json",
     "tools/retention.py",
