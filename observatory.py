@@ -33,7 +33,7 @@ import cadence
 from tools import attention as attention_ledger
 
 
-STORE_SCHEMA_VERSION = 5
+STORE_SCHEMA_VERSION = 6
 PUBLIC_SCHEMA_VERSION = 1
 STORE_NAME = "observatory.sqlite3"
 SALT_NAME = "project-salt-v1"
@@ -513,6 +513,100 @@ CREATE TABLE IF NOT EXISTS runs (
 """
 
 
+# Private per-day usage of each managed (receipt-bound) session, kept by the derived rebuild so the
+# consumer need not fetch and sort a session's observation rows. De-duplication is the consumer's
+# rule: the first row per event_id in file_id order among that session's own rows. A day of ''
+# holds rows without a day. Triggers mark a session stale in the same transaction that adds,
+# changes or removes one of its observation rows; it is not part of the semantic digest.
+MANAGED_TOKEN_COLUMNS = ",\n".join(f"  {column} INTEGER NOT NULL" for column in (
+    "input_tokens", "cached_input_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens",
+    "cache_read_tokens", "cache_write_tokens", "output_tokens", "reasoning_output_tokens"))
+MIGRATION_6 = f"""
+CREATE TABLE IF NOT EXISTS managed_usage_sessions (
+  vendor TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  stale INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(vendor, session_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS managed_usage_days (
+  vendor TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  day_utc TEXT NOT NULL,
+  events INTEGER NOT NULL,
+{MANAGED_TOKEN_COLUMNS},
+  latest_timestamp_utc TEXT NOT NULL,
+  PRIMARY KEY(vendor, session_id, day_utc)
+) WITHOUT ROWID;
+-- The ordered receipt read walks this partial index instead of sorting every outcome event.
+CREATE INDEX IF NOT EXISTS outcome_events_order ON outcome_events(at, ledger_seq, event_id) WHERE outcome_id IS NOT NULL;
+CREATE TRIGGER IF NOT EXISTS managed_usage_mark_insert AFTER INSERT ON usage_observations BEGIN
+  UPDATE managed_usage_sessions SET stale=1 WHERE vendor=NEW.vendor AND session_id=NEW.session_id;
+END;
+CREATE TRIGGER IF NOT EXISTS managed_usage_mark_update AFTER UPDATE ON usage_observations BEGIN
+  UPDATE managed_usage_sessions SET stale=1 WHERE (vendor=OLD.vendor AND session_id=OLD.session_id) OR (vendor=NEW.vendor AND session_id=NEW.session_id);
+END;
+CREATE TRIGGER IF NOT EXISTS managed_usage_mark_delete AFTER DELETE ON usage_observations BEGIN
+  UPDATE managed_usage_sessions SET stale=1 WHERE vendor=OLD.vendor AND session_id=OLD.session_id;
+END;
+"""
+MANAGED_SESSIONS_QUERY = "SELECT DISTINCT vendor, native_session_id FROM outcome_events WHERE vendor IS NOT NULL AND native_session_id IS NOT NULL AND outcome_id IS NOT NULL"
+MANAGED_ROWS_QUERY = (f"SELECT event_id, day_utc, timestamp_utc, {', '.join(TOKEN_COLUMNS)} FROM usage_observations "
+                      "WHERE vendor=? AND session_id=? ORDER BY event_id, file_id")
+
+
+def managed_usage_days(rows: Iterable[sqlite3.Row]) -> list[dict[str, Any]]:
+    """One session's per-day usage from its rows in (event_id, file_id) order: first row per event_id."""
+    seen: set[Any] = set()
+    days: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if row["event_id"] in seen:
+            continue
+        seen.add(row["event_id"])
+        day = days.setdefault(str(row["day_utc"] or ""), {"day": str(row["day_utc"] or ""), "events": 0, "latest": "", **zero_classes()})
+        day["events"] += 1
+        day["latest"] = max(day["latest"], row["timestamp_utc"] or "")
+        add_classes(day, row)
+    return [days[key] for key in sorted(days)]
+
+
+def has_managed_rollup(connection: sqlite3.Connection) -> bool:
+    return connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_usage_sessions'").fetchone() is not None
+
+
+def refresh_managed_rollup(connection: sqlite3.Connection) -> dict[str, int]:
+    """Recompute every unbuilt or marked managed session and clear its mark; the caller owns the transaction."""
+    if not has_managed_rollup(connection):
+        return {"built": 0, "removed": 0}
+    managed = {(str(row[0]), str(row[1])) for row in connection.execute(MANAGED_SESSIONS_QUERY)}
+    state = {(str(row[0]), str(row[1])): int(row[2]) for row in connection.execute("SELECT vendor, session_id, stale FROM managed_usage_sessions")}
+    removed = sorted(set(state) - managed)
+    for vendor, sid in removed:
+        connection.execute("DELETE FROM managed_usage_days WHERE vendor=? AND session_id=?", (vendor, sid))
+        connection.execute("DELETE FROM managed_usage_sessions WHERE vendor=? AND session_id=?", (vendor, sid))
+    built = 0
+    for vendor, sid in sorted(managed):
+        if state.get((vendor, sid)) == 0:
+            continue
+        connection.execute("DELETE FROM managed_usage_days WHERE vendor=? AND session_id=?", (vendor, sid))
+        for day in managed_usage_days(connection.execute(MANAGED_ROWS_QUERY, (vendor, sid))):
+            connection.execute(
+                f"INSERT INTO managed_usage_days(vendor,session_id,day_utc,events,{','.join(TOKEN_COLUMNS)},latest_timestamp_utc) VALUES({','.join('?' * (len(TOKEN_COLUMNS) + 5))})",
+                (vendor, sid, day["day"], day["events"], *[day[key] for key in TOKEN_COLUMNS], day["latest"]))
+        connection.execute("INSERT INTO managed_usage_sessions(vendor,session_id,stale) VALUES(?,?,0) ON CONFLICT(vendor,session_id) DO UPDATE SET stale=0", (vendor, sid))
+        built += 1
+    return {"built": built, "removed": len(removed)}
+
+
+def managed_rollup_counts(connection: sqlite3.Connection) -> dict[str, int] | None:
+    """Doctor view: managed sessions whose rollup is built, marked stale, or not built yet."""
+    if not has_managed_rollup(connection):
+        return None
+    managed = {(str(row[0]), str(row[1])) for row in connection.execute(MANAGED_SESSIONS_QUERY)}
+    state = {(str(row[0]), str(row[1])): int(row[2]) for row in connection.execute("SELECT vendor, session_id, stale FROM managed_usage_sessions")}
+    return {"built": sum(state.get(key) == 0 for key in managed), "marked": sum(state.get(key) == 1 for key in managed),
+            "unbuilt": sum(key not in state for key in managed)}
+
+
 def connect_store(path: Path) -> sqlite3.Connection:
     private_directory(path.parent)
     connection = sqlite3.connect(path, timeout=30)
@@ -562,6 +656,11 @@ def migrate(connection: sqlite3.Connection) -> None:
             connection.executescript(code_evidence.MIGRATION_5)
             connection.execute("PRAGMA user_version=5")
             connection.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version','5')")
+    if current < 6:
+        with connection:
+            connection.executescript(MIGRATION_6)
+            connection.execute("PRAGMA user_version=6")
+            connection.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version','6')")
 
 
 def store_integrity(connection: sqlite3.Connection) -> str:
@@ -1124,6 +1223,7 @@ def regenerate_derived(
                     *[classes[key] for key in TOKEN_COLUMNS], cost, unpriced,
                 ),
             )
+        refresh_managed_rollup(connection)
     return rows, session_resolutions
 
 

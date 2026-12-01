@@ -39,7 +39,7 @@ DISK_FILE = "disk-snapshot.json"
 PAGES_FILE = "pages-status.json"
 CLAUDE_USAGE_CAPTURE_FILE = "claude-usage-capture.json"
 OBSERVATORY_STORE = "observatory.sqlite3"
-OBSERVATORY_STORE_SCHEMA_VERSION = 5  # additive bounded code evidence; forecasts unchanged
+OBSERVATORY_STORE_SCHEMA_VERSION = 6  # additive private managed-session usage rollup
 WINDOWS_TASK_NAMES = ("agent-telemetry-logon", "agent-telemetry-continuity")
 WINDOWS_SCHTASKS = Path("/") / "mnt" / "c" / "Windows" / "System32" / "schtasks.exe"
 
@@ -119,6 +119,9 @@ STATIC_TRACKED_PATHS = {
     "tests/test_stability.py",
     "tests/test_usage.py",
     "tests/test_consumer_profile.py",
+    "tests/test_store_rollup.py",
+    "tests/consumer_fixture.py",
+    "tests/consumer_parity_expected.json",
     "tools/retention.py",
     "tools/consumer_profile.py",
     "tools/__init__.py",
@@ -727,6 +730,9 @@ def _observatory_status(config: dict[str, Any], state_root: Path) -> tuple[tuple
             version = safe_int(connection.execute("PRAGMA user_version").fetchone()[0], -1)
             rows = connection.execute("SELECT root_id,status,error_files FROM source_roots").fetchall()
             parser_rows = connection.execute("SELECT parser_state_json FROM source_files").fetchall()
+            import observatory
+
+            rollup = observatory.managed_rollup_counts(connection)
         finally:
             connection.close()
     except (OSError, sqlite3.Error):
@@ -742,6 +748,8 @@ def _observatory_status(config: dict[str, Any], state_root: Path) -> tuple[tuple
     root_errors = sum(stored[root_id][1] for root_id in expected_ids if root_id in stored)
     store_ok = integrity == "ok" and version == OBSERVATORY_STORE_SCHEMA_VERSION and parser_invalid == 0
     store_detail = f"integrity_{integrity}_schema_{version}_invalid_cursors_{parser_invalid}"
+    if rollup is not None:  # report-only: a scan committed before its rebuild leaves marks until the next one
+        store_detail += f"_rollup_built_{rollup['built']}_marked_{rollup['marked']}_unbuilt_{rollup['unbuilt']}"
     roots_ok = bool(expected_ids) and reachable == len(expected_ids) and healthy == len(expected_ids) and root_errors == 0
     roots_detail = f"reachable_{reachable}_healthy_{healthy}_expected_{len(expected_ids)}_file_errors_{root_errors}"
     return ("ok" if store_ok else "fail", store_detail), ("ok" if roots_ok else "warn", roots_detail)
