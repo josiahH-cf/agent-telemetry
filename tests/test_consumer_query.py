@@ -37,6 +37,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LONE_CALLERS = {
     "consumer.oa_attribution_view": consumer.oa_attribution_view,
     "consumer.sessions_view": lambda connection: consumer.sessions_view(connection, [("anthropic", fixture.S1), ("anthropic", fixture.S4), ("openai", fixture.C1)]),
+    "consumer.top_sessions_view": lambda connection: consumer.top_sessions_view(connection, {"day": "2026-09-15"}),
     "outcome_quality.quality_view": outcome_quality.quality_view,
     "outcome_quality.phase_usage_union": lambda connection: outcome_quality.phase_usage_union(connection, ["run-four"]),
     "outcome_quality.feature_history_view": lambda connection: outcome_quality.feature_history_view(connection, {"feature_ids": ["feat-a"], "milestone_outcome_ids": ["ms-1"]}),

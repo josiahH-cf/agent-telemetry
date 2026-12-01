@@ -767,6 +767,17 @@ CATALOG: tuple[dict[str, Any], ...] = (
         "machine-only",
     ),
     _metric(
+        "top_sessions_day",
+        "Heaviest sessions of a UTC day",
+        "The sessions with the most tokens on one requested UTC day, each as rank, vendor, session_ref (the one-way public session id), project (the approved public label, else the project code), tokens that day and, only when the whole session lies inside that day, api_equivalent_cost_usd and unpriced_tokens.",
+        "Usage rows WHERE day_utc = day, keeping a row only when no row with the same event_id has a lower file_id (the collector's duplicate rule); SUM token classes per vendor and provider session; rank by the vendor token total descending, then vendor, then session_ref; keep limit rows (default 3, at most 10). api_equivalent_cost_usd and unpriced_tokens are the session's recorded totals when its recorded first and last observation fall on that day and its recorded classes equal the day's; otherwise both are null with reason session-spans-days or session-total-differs.",
+        ["restricted observatory.sqlite3 usage_observations", "sessions", "prices.json"],
+        "Private consumer measurement (the top_sessions scope); nothing is stored or published. The store prices whole sessions, so a session crossing midnight has tokens on each day and no daily dollars; the provider session id and working directory are never returned.",
+        "tokens",
+        "machine-only",
+        "derived",
+    ),
+    _metric(
         "best_effort_unpriced_cost",
         "Best-effort unpriced range",
         "Separate low, midpoint, and high dollar estimates for observed unpriced tokens.",

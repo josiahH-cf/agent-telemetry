@@ -331,3 +331,43 @@ The producer runs an experiment by fixing each feature's settings before its
 first start (OA's per-feature `milestone-program-destination` override with a
 reason naming the arm). Telemetry never assigns arms.
 
+## Heaviest sessions of one UTC day (2026-12-01, MC-R09)
+
+`telemetry-consumer-v1` adds, without changing earlier fields:
+
+- `top_sessions` when scope contains
+  `{"top_sessions": {"day": "YYYY-MM-DD", "limit": 3}}`: contract
+  `telemetry-top-sessions-v1`, one UTC day's sessions with the most tokens.
+  `day` is required and must be a UTC calendar date; `limit` defaults to 3 and
+  accepts an integer from 1 to 10. Any other value answers
+  `{"status": "error", "error": "top_sessions.limit must be an integer from 1 to 10"}`
+  (or the matching `top_sessions.day` message), as `signals` does, and the
+  rest of the view is unchanged. Without a store the view has no
+  `top_sessions` block.
+- The block gives `metric_id` (`top_sessions_day` in the metric catalog),
+  `day`, `limit`, `sessions_on_day` (sessions with counted usage that day),
+  `basis` and `sessions`, ranked by `tokens`, highest first, ties by `vendor`
+  and then `session_ref`. Each row has exactly `rank`, `vendor`,
+  `session_ref` (the one-way identifier the public `sessions` dataset
+  publishes as `session_id`, never the provider's id), `project` (the
+  project's approved public label, else its project code: the value
+  `sessions[].project_id` gives), `tokens`, `api_equivalent_cost_usd`,
+  `unpriced_tokens` and `reason`. These are the keys Obsidian Agent's Usage
+  & cost source reads; a test pins them and the types it accepts.
+- Tokens are the session's usage rows dated that day under the collector's
+  duplicate rule: one row per event id, the lowest file id. An event copied
+  into two files counts once, and an event id under two sessions counts only
+  under the session that holds its lowest file id. The read takes the day's
+  rows through the day index, checks each for a duplicate by a keyed search
+  of the event index and reads no table in full; each listed session is one
+  keyed lookup.
+- The store prices whole sessions, not days. Dollars and unpriced tokens are
+  the session's recorded totals, given only when the whole session lies
+  inside that day: its recorded first and last observation fall on the day
+  and its recorded token classes equal its usage that day. Otherwise both are
+  null and `reason` names why: `session-spans-days` when the recorded
+  first or last observation falls on another day, `session-total-differs`
+  when the session's record is missing or holds other usage than that day's
+  (usage without a date, or rows a collection added before its derived
+  rebuild). `reason` is null when dollars are given. A session the store has
+  not recorded yet also has a null `project`.

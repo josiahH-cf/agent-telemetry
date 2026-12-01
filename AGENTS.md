@@ -358,9 +358,10 @@ public tier, the page, or closed history. `consumer.py` exposes them additively 
 `period`, `sources`, `conflicts`, `history`, and account-scoped `capacity`; `pricing`
 names each exact model id `prices.json` prices and its row's vendor, never a price.
 Restricted receipt lineage, trusted intervention origin, `feature_history`,
-`freshness`, the `oa_attribution` overlay, `execution_env` and `experiment` are
-described in [docs/OUTCOME_ADAPTER.md](docs/OUTCOME_ADAPTER.md); the `signals`
-scope is described in [docs/SIGNALS.md](docs/SIGNALS.md).
+`freshness`, the `oa_attribution` overlay, `execution_env`, `experiment` and the
+`top_sessions` scope (one UTC day's heaviest sessions) are described in
+[docs/OUTCOME_ADAPTER.md](docs/OUTCOME_ADAPTER.md); the `signals` scope is
+described in [docs/SIGNALS.md](docs/SIGNALS.md).
 `consumer.py --json --generation` prints only the generation object the full view
 carries, from one read-only statement (`no-store` when there is no store); an older
 consumer refuses the flag with exit status 2 and no JSON. Managed-session usage comes

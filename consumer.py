@@ -16,6 +16,7 @@ Usage (from the repository root, read-only):
     python3 consumer.py --json --scope '{"days": "all", "history": {"from": "2026-09-01", "to": "2026-09-16"}}'
     python3 consumer.py --json --scope '{"signals": {"days": 30, "timezone": "America/Chicago"}}'
     python3 consumer.py --json --scope '{"experiment": {"milestone_outcome_ids": ["oc-..."], "arms": {"A": {"effort": "high"}, "B": {"effort": "xhigh"}}}}'
+    python3 consumer.py --json --scope '{"top_sessions": {"day": "2026-11-30", "limit": 3}}'
 
 Additive private fields (OA-USAGE-001): ``period`` (inclusive UTC 7/30/90-day or all-history
 usage from per-source daily events, by environment, account and source, with the current day
@@ -355,6 +356,94 @@ def sessions_view(connection: sqlite3.Connection, pairs: list[tuple[str, str]]) 
     return out
 
 
+TOP_SESSIONS_CONTRACT = "telemetry-top-sessions-v1"
+TOP_SESSIONS_METRIC = "top_sessions_day"  # its definition and derivation live in metric_catalog.py
+TOP_SESSIONS_DEFAULT = 3
+TOP_SESSIONS_MAX = 10
+_UTC_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+# The day's usage rows through the day index. A row counts only when no row of the same event id has a lower file id:
+# the collector's duplicate rule (observatory.DEDUP_QUERY), answered by a keyed search of the event index per row.
+TOP_SESSIONS_QUERY = ("SELECT o.vendor, o.session_id, " + ", ".join(f"o.{column}" for column in observatory.TOKEN_COLUMNS)
+                      + " FROM usage_observations AS o WHERE o.day_utc=? AND NOT EXISTS"
+                      " (SELECT 1 FROM usage_observations AS d WHERE d.event_id=o.event_id AND d.file_id<o.file_id)")
+TOP_SESSION_COLUMNS = "project_code, public_label, first_ts, last_ts, tokens_json, cost_usd, unpriced_tokens"
+TOP_SESSIONS_BASIS = ("tokens are the session's usage rows dated that UTC day, one row per event id (the lowest file id, the collector's "
+                      "duplicate rule); dollars and unpriced tokens are the session's recorded totals, given only when the whole "
+                      "session lies inside that day")
+
+
+def _top_sessions_request(request: Any) -> tuple[str, int]:
+    """The scope's UTC day and limit; a ValueError names the argument, as the signals scope does."""
+    request = request if isinstance(request, dict) else {}
+    day = request.get("day")
+    try:
+        valid = isinstance(day, str) and bool(_UTC_DAY.fullmatch(day)) and dt.date.fromisoformat(day).isoformat() == day
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError("top_sessions.day must be a UTC date (YYYY-MM-DD)")
+    limit = request.get("limit", TOP_SESSIONS_DEFAULT)
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= TOP_SESSIONS_MAX:
+        raise ValueError(f"top_sessions.limit must be an integer from 1 to {TOP_SESSIONS_MAX}")
+    return day, limit
+
+
+def _whole_day_reason(row: sqlite3.Row | None, day: str, classes: dict[str, int]) -> str | None:
+    """None when the session's recorded dollars are exactly its usage on ``day``; otherwise why they are not.
+
+    The store prices whole sessions. Its record covers that day alone when the recorded first and last observation
+    fall on the day and the recorded token classes equal the day's: no usage without a date, no rows newer than it.
+    """
+    if row is None:
+        return "session-total-differs"
+    first, last = usage.parse_timestamp(row["first_ts"]), usage.parse_timestamp(row["last_ts"])
+    if first is None or last is None:
+        return "session-total-differs"
+    if first.date().isoformat() != day or last.date().isoformat() != day:
+        return "session-spans-days"
+    try:
+        recorded = json.loads(row["tokens_json"])
+    except (TypeError, ValueError):
+        return "session-total-differs"
+    if not isinstance(recorded, dict) or any(usage.safe_int(recorded.get(key)) != classes[key] for key in observatory.TOKEN_COLUMNS):
+        return "session-total-differs"
+    return None
+
+
+def top_sessions_view(connection: sqlite3.Connection, request: Any) -> dict[str, Any]:
+    """One UTC day's sessions with the most tokens (MC-R09): one indexed read of the day and a keyed lookup per listed session.
+
+    A session is named by its one-way public id and its public project, never by its provider id or working directory.
+    """
+    day, limit = _top_sessions_request(request)
+    cursor = connection.cursor()
+    cursor.row_factory = None
+    used: dict[tuple[str, str], dict[str, int]] = {}
+    for vendor, session_id, *values in cursor.execute(TOP_SESSIONS_QUERY, (day,)):
+        classes = used.setdefault((str(vendor), str(session_id)), observatory.zero_classes())
+        for key, value in zip(observatory.TOKEN_COLUMNS, values):
+            classes[key] += usage.safe_int(value)
+    ranked = sorted(((usage.token_total(vendor, observatory.vendor_classes(vendor, classes)), vendor, observatory.public_session_id(vendor, session_id), session_id, classes)
+                     for (vendor, session_id), classes in used.items()), key=lambda item: (-item[0], item[1], item[2]))
+    sessions = []
+    for rank, (tokens, vendor, public_id, session_id, classes) in enumerate(ranked[:limit], 1):
+        row = observatory.session_row(connection, vendor, session_id, TOP_SESSION_COLUMNS)
+        reason = _whole_day_reason(row, day, classes)
+        # Row keys are the ones Obsidian Agent's published adapter reads (console_sources/usage.py ``_top_sessions``).
+        sessions.append({
+            "rank": rank,
+            "vendor": vendor,
+            "session_ref": public_id,
+            "project": None if row is None else row["public_label"] or row["project_code"],
+            "tokens": tokens,
+            "api_equivalent_cost_usd": None if reason else float(row["cost_usd"]),
+            "unpriced_tokens": None if reason else int(row["unpriced_tokens"]),
+            "reason": reason,
+        })
+    return {"contract": TOP_SESSIONS_CONTRACT, "metric_id": TOP_SESSIONS_METRIC, "status": "current", "day": day, "limit": limit,
+            "sessions_on_day": len(used), "sessions": sessions, "basis": TOP_SESSIONS_BASIS}
+
+
 def _reset_passed(window: dict[str, Any], now: dt.datetime) -> dict[str, Any]:
     """A passed reset is not a renewal: keep the observed values and mark them stale until observed again."""
 
@@ -618,6 +707,11 @@ def consumer_view(project_root: Path, state_root: Path, scope: dict[str, Any] | 
                     view["signals"] = signals.baseline_view(connection, scope.get("signals") if isinstance(scope.get("signals"), dict) else {}, now)
                 except ValueError as error:
                     view["signals"] = {"status": "error", "error": str(error)}
+            if "top_sessions" in scope:
+                try:
+                    view["top_sessions"] = top_sessions_view(connection, scope.get("top_sessions"))
+                except ValueError as error:
+                    view["top_sessions"] = {"status": "error", "error": str(error)}
             view["freshness"] = freshness_view(project_root, state_root, view["capacity"], view["collection"], view["publication"], now)
     finally:
         connection.close()

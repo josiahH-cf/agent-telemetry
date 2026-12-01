@@ -54,7 +54,7 @@ METRICS = IO_FIELDS + ("cpu_seconds", "wall_seconds")
 # Blocks of the view, wrapped when the module under test defines them. A missing name is skipped.
 BLOCKS = {
     "consumer": ("generation", "projects_view", "sessions_view", "capacity_view", "coverage_view", "attention_view", "_attention_intervals",
-                 "publication_view", "collection_view", "oa_attribution_view", "freshness_view", "pricing_view"),
+                 "publication_view", "collection_view", "oa_attribution_view", "freshness_view", "pricing_view", "top_sessions_view"),
     "portfolio": ("period_view", "sources_view", "conflicts_view", "history_view"),
     "forecasting": ("view", "capacity_references", "_samples", "_allowance"),
     "outcome_quality": ("quality_view", "accounting_view", "feature_history_view", "experiment_view", "_managed_sessions"),
@@ -385,7 +385,7 @@ VIEW_BLOCKS = frozenset({
     "contract", "producer", "generated_at", "scope", "pricing", "forecasting", "economics", "status", "generation",
     "projects", "period", "sources", "conflicts", "sessions", "capacity", "coverage", "attention", "units",
     "publication", "collection", "quality", "oa_attribution", "accounting", "history", "feature_history",
-    "experiment", "signals", "freshness",
+    "experiment", "signals", "freshness", "top_sessions",
 })
 
 
