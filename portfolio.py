@@ -643,19 +643,35 @@ def _window_rows(connection: sqlite3.Connection, table: str, from_day: str | Non
 
 def _collect_buckets(connection: sqlite3.Connection, from_day: str | None, to_day: str, key_of: Any) -> dict[Any, dict[str, Any]]:
     buckets: dict[Any, dict[str, Any]] = {}
-    for row in _window_rows(connection, "portfolio_daily", from_day, to_day):
-        for key in key_of(row):
+    daily = _window_rows(connection, "portfolio_daily", from_day, to_day)
+    if daily:
+        # Each row's values once, by column position: the same values added to each of its buckets in row order.
+        names = daily[0].keys()
+        vendor_at, cost_at, unpriced_at, sessions_at = (names.index(name) for name in ("vendor", "cost_usd", "unpriced_tokens", "sessions"))
+        token_at = [names.index(column) for column in TOKEN_COLUMNS]
+    for row in daily:
+        keys = key_of(row)
+        if not keys:
+            continue
+        tokens = [int(row[at]) for at in token_at]
+        vendor, cost, unpriced, sessions = row[vendor_at], float(row[cost_at]), int(row[unpriced_at]), int(row[sessions_at])
+        for key in keys:
             bucket = buckets.setdefault(key, _blank())
-            for column in TOKEN_COLUMNS:
-                bucket["classes"][row["vendor"]][column] += int(row[column])
-            bucket["cost"] += float(row["cost_usd"])
-            bucket["unpriced"] += int(row["unpriced_tokens"])
-            bucket["session_days"] += int(row["sessions"])
+            classes = bucket["classes"][vendor]
+            for column, value in zip(TOKEN_COLUMNS, tokens):
+                classes[column] += value
+            bucket["cost"] += cost
+            bucket["unpriced"] += unpriced
+            bucket["session_days"] += sessions
             bucket["rows"] += 1
-    for row in _window_rows(connection, "portfolio_session_days", from_day, to_day):
+    session_days = _window_rows(connection, "portfolio_session_days", from_day, to_day)
+    if session_days:
+        names = session_days[0].keys()
+        vendor_at, session_at = names.index("vendor"), names.index("session_id")
+    for row in session_days:
         for key in key_of(row):
             if key in buckets:
-                buckets[key]["sessions"].add((row["vendor"], row["session_id"]))
+                buckets[key]["sessions"].add((row[vendor_at], row[session_at]))
     return buckets
 
 

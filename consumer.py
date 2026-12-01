@@ -186,10 +186,18 @@ def projects_view(connection: sqlite3.Connection, *, days: Any, project_id: str 
     return rows
 
 
-def _session_scan(connection: sqlite3.Connection) -> list[sqlite3.Row]:
-    """Every session's folder, directory, window columns and tokens; a consumer read reads the table once."""
-    return observatory.read_memo(connection, "session_scan", lambda: connection.execute(
-        "SELECT host_os, raw_cwd, last_ts, project_id, vendor, session_id, cost_usd, unpriced_tokens, tokens_json FROM sessions").fetchall())
+SESSION_SCAN = ("host_os", "raw_cwd", "last_ts", "project_id", "vendor", "session_id", "cost_usd", "unpriced_tokens", "tokens_json")
+
+
+def _session_scan(connection: sqlite3.Connection) -> list[tuple[Any, ...]]:
+    """Every session's SESSION_SCAN columns, in table order; a consumer read reads the table once."""
+
+    def read() -> list[tuple[Any, ...]]:
+        cursor = connection.cursor()
+        cursor.row_factory = None
+        return cursor.execute(f"SELECT {', '.join(SESSION_SCAN)} FROM sessions").fetchall()
+
+    return observatory.read_memo(connection, "session_scan", read)
 
 
 def _project_windows(connection: sqlite3.Connection, since: str) -> dict[Any, dict[str, Any]]:
@@ -199,16 +207,16 @@ def _project_windows(connection: sqlite3.Connection, since: str) -> dict[Any, di
     distinct ``vendor:session_id`` keys, the dollars in that order, unpriced tokens and session tokens.
     """
     windows: dict[Any, dict[str, Any]] = {}
-    for s in _session_scan(connection):
-        if s["last_ts"] is None or not s["last_ts"] >= since:
+    for _host_os, _raw_cwd, last_ts, project, vendor, session_id, cost, unpriced, tokens_json in _session_scan(connection):
+        if last_ts is None or not last_ts >= since:
             continue
-        window = windows.setdefault(s["project_id"], {"sessions": set(), "cost": [], "unpriced": 0, "tokens": 0})
-        if s["vendor"] is not None and s["session_id"] is not None:
-            window["sessions"].add(f"{s['vendor']}:{s['session_id']}")
-        if s["cost_usd"] is not None:
-            window["cost"].append(float(s["cost_usd"]))
-        window["unpriced"] += int(s["unpriced_tokens"] or 0)
-        window["tokens"] += _tokens(str(s["vendor"]), str(s["tokens_json"]))
+        window = windows.setdefault(project, {"sessions": set(), "cost": [], "unpriced": 0, "tokens": 0})
+        if vendor is not None and session_id is not None:
+            window["sessions"].add(f"{vendor}:{session_id}")
+        if cost is not None:
+            window["cost"].append(float(cost))
+        window["unpriced"] += int(unpriced or 0)
+        window["tokens"] += _tokens(str(vendor), str(tokens_json))
     return windows
 
 
@@ -431,7 +439,7 @@ def coverage_view(connection: sqlite3.Connection, now: dt.datetime) -> dict[str,
         missing.append({"source": "work-host", "status": "never-observed", "detail": "a Work metadata import is configured but no snapshot has been accepted"})
     environments: dict[str, int] = {}
     for row in _session_scan(connection):
-        key = f"{row['host_os']}:{execution_env(row['raw_cwd'])}"
+        key = f"{row[0]}:{execution_env(row[1])}"  # host_os, raw_cwd
         environments[key] = environments.get(key, 0) + 1
     return {"roots": roots, "missing": missing, **additions, "unpriced_note": "unpriced_tokens are volumes whose model/price is unknown; they are never folded into dollars",
             "execution_env": {"basis": EXECUTION_BASIS, "sessions_by_folder_and_execution": dict(sorted(environments.items()))}}
