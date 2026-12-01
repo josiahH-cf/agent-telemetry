@@ -545,13 +545,18 @@ def pricing_view(project_root: Path) -> dict[str, Any]:
 
 @contextlib.contextmanager
 def _collector_paused() -> Any:
-    """Pause Python's cyclic garbage collector for one read; reference counting still frees memory."""
-    enabled = gc.isenabled()
-    gc.disable()
+    """Pause Python's cyclic garbage collector for one read; reference counting still frees memory.
+
+    A read turns the collector off only when it finds it on, and turns back on only what it turned off,
+    so an overlapping read that finds it already off never leaves it off for the rest of the process.
+    """
+    paused = gc.isenabled()
+    if paused:
+        gc.disable()
     try:
         yield
     finally:
-        if enabled:
+        if paused:
             gc.enable()
 
 

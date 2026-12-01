@@ -226,15 +226,31 @@ class ParseAndCollectorTests(unittest.TestCase):
     def test_batched_decoding_equals_one_by_one_and_falls_back_on_any_surprise(self) -> None:
         texts = [json.dumps({"n": index, "s": "x" * (index % 7), "nested": {"a": [index, None, True]}}) for index in range(9000)]
         self.assertEqual(outcome_quality._parse_records(texts), [json.loads(text) for text in texts])
-        for odd in (['{"a":1}', '1,2', '{"b":2}'], ['{"a":1}', '"x"'], ['{"a":1}', '{"b":']):
+        for odd in (['{"a":1}', '1,2', '{"b":2}'], ['{"a":1}', '"x"'], ['{"a":1}', '{"b":'], [' {"a":1}\n', '\t{"b":2} '],
+                    ['\x0c{"a":1}', '{"b":2}'], ['{"a":1}', b'{"b":2}'], ['{"a":1}', None], ['{"a":[' * 5 + ']' * 5 + '}']):
             with self.subTest(odd=odd):
                 try:
                     expected = [json.loads(text) for text in odd]
-                except ValueError as error:
-                    with self.assertRaises(type(error)):
+                except (TypeError, ValueError) as error:
+                    with self.assertRaises(type(error)) as raised:
                         outcome_quality._parse_records(odd)
+                    self.assertEqual(str(raised.exception), str(error))
                 else:
                     self.assertEqual(outcome_quality._parse_records(odd), expected)
+
+    def test_a_batch_never_accepts_records_that_one_by_one_decoding_rejects(self) -> None:
+        for odd in (
+            # The review's example: two texts that join into two objects though neither is one object.
+            ['{"a":1},{"b":"', '"}'],
+            # Brace-delimited texts whose string would run across the join into a third text's extra object.
+            ['{"a":"}', '{"}', '{"c":1},{"d":2}'],
+        ):
+            with self.subTest(odd=odd):
+                with self.assertRaises(json.JSONDecodeError) as start:
+                    [json.loads(text) for text in odd]  # the start commit decodes each stored record alone
+                with self.assertRaises(json.JSONDecodeError) as batched:
+                    outcome_quality._parse_records(odd)
+                self.assertEqual(str(batched.exception), str(start.exception))
 
     def test_the_cycle_collector_is_paused_only_for_the_read(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -257,6 +273,28 @@ class ParseAndCollectorTests(unittest.TestCase):
                 self.assertFalse(gc.isenabled())
             finally:
                 gc.enable()
+
+    def test_an_overlapping_read_that_finds_the_collector_off_never_leaves_it_off(self) -> None:
+        # Read A turns the collector off; read B finds it off; A ends and turns it back on; then B goes on.
+        self.assertTrue(gc.isenabled())
+        first, second = consumer._collector_paused(), consumer._collector_paused()
+        isenabled = gc.isenabled
+
+        def found_then_first_read_ends() -> bool:
+            found = isenabled()
+            first.__exit__(None, None, None)
+            return found
+
+        try:
+            first.__enter__()
+            self.assertFalse(gc.isenabled())
+            with mock.patch.object(gc, "isenabled", found_then_first_read_ends):
+                second.__enter__()
+            self.assertTrue(gc.isenabled(), "a read that found the cycle collector off turned it off")
+            second.__exit__(None, None, None)
+            self.assertTrue(gc.isenabled(), "an overlapping read left the cycle collector off")
+        finally:
+            gc.enable()
 
     def test_a_table_probe_inside_a_read_reads_the_catalog_once(self) -> None:
         connection = sqlite3.connect(":memory:")

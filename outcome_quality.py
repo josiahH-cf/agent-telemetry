@@ -80,15 +80,28 @@ read_memo = observatory.read_memo
 _RECORD_BATCH = 4096
 
 
+def _brace_delimited(text):
+    stripped = text.strip()
+    return stripped[:1] == '{' and stripped[-1:] == '}'
+
+
 def _parse_records(texts):
-    """``json.loads`` of each stored record, decoded a batch at a time; any surprise decodes one by one."""
+    """``json.loads`` of each stored record, decoded a batch at a time where that cannot differ.
+
+    A batch decodes as one JSON array only when every record text is a string that, stripped, starts
+    with ``{`` and ends with ``}``. Records are joined by a comma and a newline, and a JSON string may
+    not hold a raw newline, so no string can run across two records. The array must then hold exactly
+    one object per record. Anything else decodes one record at a time, raising as ``json.loads`` does.
+    """
     records = []
     for start in range(0, len(texts), _RECORD_BATCH):
         chunk = texts[start:start + _RECORD_BATCH]
-        try:
-            parsed = json.loads('[' + ','.join(chunk) + ']')
-        except (TypeError, ValueError):
-            parsed = None
+        parsed = None
+        if all(type(text) is str and _brace_delimited(text) for text in chunk):
+            try:
+                parsed = json.loads('[' + ',\n'.join(chunk) + ']')
+            except (ValueError, RecursionError):
+                parsed = None
         if parsed is None or len(parsed) != len(chunk) or not all(type(record) is dict for record in parsed):
             parsed = [json.loads(text) for text in chunk]
         records.extend(parsed)
