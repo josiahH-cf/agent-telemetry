@@ -32,7 +32,9 @@ import argparse
 import contextlib
 import datetime as dt
 import gc
+import itertools
 import json
+import operator
 import re
 import sqlite3
 import sys
@@ -362,10 +364,15 @@ TOP_SESSIONS_DEFAULT = 3
 TOP_SESSIONS_MAX = 10
 _UTC_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 # The day's usage rows through the day index. A row counts only when no row of the same event id has a lower file id:
-# the collector's duplicate rule (observatory.DEDUP_QUERY), answered by a keyed search of the event index per row.
+# the collector's duplicate rule (observatory.DEDUP_QUERY), over every file and every day, answered by a keyed search of
+# the event index per row. The search drops the row's own index entry by rowid, which the index entry holds, so only
+# another copy of the event reads its table row to compare file ids; a row is never below its own file id, so the
+# answer is unchanged.
 TOP_SESSIONS_QUERY = ("SELECT o.vendor, o.session_id, " + ", ".join(f"o.{column}" for column in observatory.TOKEN_COLUMNS)
                       + " FROM usage_observations AS o WHERE o.day_utc=? AND NOT EXISTS"
-                      " (SELECT 1 FROM usage_observations AS d WHERE d.event_id=o.event_id AND d.file_id<o.file_id)")
+                      " (SELECT 1 FROM usage_observations AS d WHERE d.event_id=o.event_id AND d.rowid<>o.rowid AND d.file_id<o.file_id)")
+_SESSION_OF = operator.itemgetter(0, 1)
+_TOKEN_VALUES = tuple(operator.itemgetter(index) for index in range(2, 2 + len(observatory.TOKEN_COLUMNS)))
 TOP_SESSION_COLUMNS = "project_code, public_label, first_ts, last_ts, tokens_json, cost_usd, unpriced_tokens"
 TOP_SESSIONS_BASIS = ("tokens are the session's usage rows dated that UTC day, one row per event id (the lowest file id, the collector's "
                       "duplicate rule); dollars and unpriced tokens are the session's recorded totals, given only when the whole "
@@ -410,6 +417,21 @@ def _whole_day_reason(row: sqlite3.Row | None, day: str, classes: dict[str, int]
     return None
 
 
+def _token_sum(values: list[Any]) -> int:
+    """``sum(map(usage.safe_int, values))``, added directly when every value is a non-negative int, as a stored count is.
+
+    A float makes the sum a float, and a text, blob or null value makes it raise, so an int sum with a non-negative
+    minimum means every value is a non-negative int, which ``usage.safe_int`` returns unchanged.
+    """
+    try:
+        total, low = sum(values), min(values)
+    except (TypeError, ValueError):
+        total = low = None
+    if type(total) is int and low >= 0:
+        return total
+    return sum(map(usage.safe_int, values))
+
+
 def top_sessions_view(connection: sqlite3.Connection, request: Any) -> dict[str, Any]:
     """One UTC day's sessions with the most tokens (MC-R09): one indexed read of the day and a keyed lookup per listed session.
 
@@ -418,11 +440,12 @@ def top_sessions_view(connection: sqlite3.Connection, request: Any) -> dict[str,
     day, limit = _top_sessions_request(request)
     cursor = connection.cursor()
     cursor.row_factory = None
-    used: dict[tuple[str, str], dict[str, int]] = {}
-    for vendor, session_id, *values in cursor.execute(TOP_SESSIONS_QUERY, (day,)):
-        classes = used.setdefault((str(vendor), str(session_id)), observatory.zero_classes())
-        for key, value in zip(observatory.TOKEN_COLUMNS, values):
-            classes[key] += usage.safe_int(value)
+    # The day's rows per session, in read order: a session's rows arrive in runs, so each run is filed once.
+    rows: dict[tuple[str, str], list[tuple[Any, ...]]] = {}
+    for (vendor, session_id), run in itertools.groupby(cursor.execute(TOP_SESSIONS_QUERY, (day,)), _SESSION_OF):
+        rows.setdefault((str(vendor), str(session_id)), []).extend(run)
+    used = {key: {column: _token_sum(list(map(value, items))) for column, value in zip(observatory.TOKEN_COLUMNS, _TOKEN_VALUES)}
+            for key, items in rows.items()}
     ranked = sorted(((usage.token_total(vendor, observatory.vendor_classes(vendor, classes)), vendor, observatory.public_session_id(vendor, session_id), session_id, classes)
                      for (vendor, session_id), classes in used.items()), key=lambda item: (-item[0], item[1], item[2]))
     sessions = []
