@@ -10,7 +10,7 @@
       "rows": 16,
       "schema": "data/schema/projects.schema.json",
       "semantics": "One public project identity or bulk bucket with lifetime totals and per-OS coverage.",
-      "sha256": "ae949304e5a8bd702af54eb8a2a8117783c1f87f0f9ec724b3d7db93898a0e83"
+      "sha256": "758d08646089ea16f7be7929ad6e803be0b57d9c6a788bf5619705a9a5227aa3"
     },
     {
       "coverage": {
@@ -22,7 +22,7 @@
       "rows": 16127,
       "schema": "data/schema/sessions.schema.json",
       "semantics": "One provider session after cross-source event deduplication; working directories are excluded.",
-      "sha256": "56f0a6a553ad848e079e8ec60169324777492a75b3cd64d28446362c82aa8989"
+      "sha256": "68eabb53e19166a9ad34dd6918185b69bfb2ddfee4e97305e1170fdda6a2f970"
     },
     {
       "coverage": {
@@ -31,10 +31,10 @@
       },
       "dataset": "days",
       "path": "data/machine/days.jsonl",
-      "rows": 801,
+      "rows": 802,
       "schema": "data/schema/days.schema.json",
       "semantics": "UTC daily usage by public project identity, vendor, and host operating system.",
-      "sha256": "13ecefe01593d53b3af878f4acc5665c8e672bd9386e15c4f1bd64e156e2e7e2"
+      "sha256": "c2e0c1e2a4b682f65a2f000bb401a9bb51561f61636e9c749d536254d51cf8a3"
     },
     {
       "coverage": {
@@ -122,8 +122,8 @@
       "source_coverage": {
         "by_project": {
           "obsidian-agent": {
-            "from": null,
-            "status": "partial"
+            "from": "1970-01-01",
+            "status": "current"
           },
           "proj-02a9b771": {
             "from": "1970-01-01",
@@ -156,15 +156,14 @@
         },
         "from": null,
         "reasons": [
-          "bounded_backfill_pending",
           "code_root_unavailable"
         ],
         "rewrites_resumed": 20,
         "sources": 9,
         "states": {
-          "current": 7,
+          "current": 8,
           "disabled": 0,
-          "partial": 1,
+          "partial": 0,
           "retained-last-good": 0,
           "unavailable": 1
         },
@@ -197,6 +196,6 @@
       "sha256": "58c0f83cbe59718e25f84ca1faafc336a18c974bf7bffd3a1f86ca6a277bbfe6"
     }
   ],
-  "generated_at": "2026-12-05T09:15:04+00:00",
+  "generated_at": "2026-12-05T09:30:05+00:00",
   "schema_version": 1
 }
