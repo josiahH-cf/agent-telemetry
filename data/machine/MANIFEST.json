@@ -3,26 +3,26 @@
     {
       "coverage": {
         "from": "2026-02-28T12:19:02+00:00",
-        "to": "2026-12-05T02:08:54+00:00"
+        "to": "2026-12-05T09:00:10+00:00"
       },
       "dataset": "projects",
       "path": "data/machine/projects.jsonl",
       "rows": 16,
       "schema": "data/schema/projects.schema.json",
       "semantics": "One public project identity or bulk bucket with lifetime totals and per-OS coverage.",
-      "sha256": "841eedd25a472331f02f5ad4333934349adefb9d5661eb7d38247ed56735d22c"
+      "sha256": "997e870ac5ff715098e91c1e2a2c781aabe5f0bfab1c533cfdea09ab799cf325"
     },
     {
       "coverage": {
         "from": "2026-02-28T12:19:02+00:00",
-        "to": "2026-12-05T02:08:54+00:00"
+        "to": "2026-12-05T09:00:10+00:00"
       },
       "dataset": "sessions",
       "path": "data/machine/sessions.jsonl",
-      "rows": 16125,
+      "rows": 16127,
       "schema": "data/schema/sessions.schema.json",
       "semantics": "One provider session after cross-source event deduplication; working directories are excluded.",
-      "sha256": "0d3cf9a802e125f4bf2c181f0598c69f66e5a94f00cf409c4e5fafb679d1a6cf"
+      "sha256": "878ecafbcda14a2c26a374710d45e12dd7f0e4cc17dc2153f6cc1ace7831e03d"
     },
     {
       "coverage": {
@@ -34,7 +34,7 @@
       "rows": 801,
       "schema": "data/schema/days.schema.json",
       "semantics": "UTC daily usage by public project identity, vendor, and host operating system.",
-      "sha256": "07c82ab9ff8122b4797e4c6dd3c7baf3246228e4bd316da89ce7858b9c49171c"
+      "sha256": "c64fc2b67d3816f92f8785222ade1f4cb554ddf677e13b4c4283ab806f890918"
     },
     {
       "coverage": {
@@ -99,14 +99,14 @@
     {
       "coverage": {
         "from": "2026-09-09T03:18:25+00:00",
-        "to": "2026-12-05T08:31:49+00:00"
+        "to": "2026-12-05T08:52:34+00:00"
       },
       "dataset": "outcomes",
       "path": "data/machine/outcomes.jsonl",
-      "rows": 5531,
+      "rows": 5532,
       "schema": "data/schema/outcomes.schema.json",
       "semantics": "Successor outcome receipts (Obsidian Agent console rebuild): per-outcome counts, dispositions, check/publication/update statuses and native linkage strength; no titles, prompts or paths.",
-      "sha256": "1c92be19f8ceb9034adbdc3f817c1b0c4619d58468afe8db10c416860b3834e1"
+      "sha256": "9927ea8528d0b6459a5721c40299b78b9bc68757038616bbe73ae85fdda9a722"
     },
     {
       "coverage": {
@@ -122,8 +122,8 @@
       "source_coverage": {
         "by_project": {
           "obsidian-agent": {
-            "from": "1970-01-01",
-            "status": "current"
+            "from": null,
+            "status": "partial"
           },
           "proj-02a9b771": {
             "from": "1970-01-01",
@@ -156,14 +156,15 @@
         },
         "from": null,
         "reasons": [
+          "bounded_backfill_pending",
           "code_root_unavailable"
         ],
         "rewrites_resumed": 20,
         "sources": 9,
         "states": {
-          "current": 8,
+          "current": 7,
           "disabled": 0,
-          "partial": 0,
+          "partial": 1,
           "retained-last-good": 0,
           "unavailable": 1
         },
@@ -196,6 +197,6 @@
       "sha256": "58c0f83cbe59718e25f84ca1faafc336a18c974bf7bffd3a1f86ca6a277bbfe6"
     }
   ],
-  "generated_at": "2026-12-05T08:45:05+00:00",
+  "generated_at": "2026-12-05T09:00:06+00:00",
   "schema_version": 1
 }
