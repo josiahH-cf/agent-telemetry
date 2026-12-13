@@ -234,8 +234,90 @@ def _read_receipt_groups(connection: sqlite3.Connection, as_of: dt.datetime):
     return grouped
 
 
+def _implementation(rows, as_of):
+    """Recover an OA Run from its producer's own single-attempt delivery proof."""
+    relevant = {"outcome.started", "session.bound", "result.produced", "check.result",
+                "publication.result", "outcome.disposition"}
+    lifecycle = []
+    for row in rows:
+        if row["kind"] in relevant:
+            at = instant(row["at"])
+            if at is None:
+                return None
+            if at <= as_of:
+                lifecycle.append(row)
+    if not lifecycle or lifecycle[0].get("outcome_kind") != "implementation":
+        return None
+    if any(r.get("producer") != "obsidian-agent" or r.get("outcome_kind") != "implementation"
+           or r.get("measurement_version") != 2 or type(r.get("ledger_seq")) is not int for r in lifecycle):
+        return None
+    lifecycle.sort(key=lambda r: r["ledger_seq"])
+    admissions = [r for r in lifecycle if r["kind"] == "outcome.started"]
+    bindings = [r for r in lifecycle if r["kind"] == "session.bound"]
+    terminal = [r for r in lifecycle if r["kind"] == "outcome.disposition"
+                and r.get("disposition") in ("satisfied", "stopped", "retired", "cancelled")]
+    if (len(admissions) != 1 or lifecycle[0] is not admissions[0] or not bindings
+            or len(terminal) != 1 or lifecycle[-1] is not terminal[0]):
+        return None
+    end = terminal[0]
+    attempt = end.get("attempt_id")
+    native = end.get("native_session_id")
+    if (not isinstance(attempt, str) or not IDENTIFIER.fullmatch(attempt)
+            or not isinstance(native, str) or not native or end.get("linkage") != "exact" or any(r.get("attempt_id") != attempt for r in bindings)
+            or any(r.get("attempt_id") not in (None, attempt) for r in lifecycle)):
+        return None
+    start_at, end_at = instant(admissions[0]["at"]), instant(end["at"])
+    if start_at is None or end_at is None or start_at > end_at:
+        return None
+    last = {r["kind"]: r for r in lifecycle}
+    if end["disposition"] == "satisfied":
+        result = last.get("result.produced", {})
+        commit = result.get("commit")
+        if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
+            return None
+        proof = [result, last.get("check.result", {})]
+        if "publication.result" in last:
+            proof.append(last["publication.result"])
+        for r in proof:
+            at = instant(r.get("at"))
+            if (r.get("status") != "succeeded" or r.get("linkage") != "exact" or r.get("commit") != commit
+                    or r.get("attempt_id") != attempt or r.get("native_session_id") != native
+                    or at is None or not start_at <= at <= end_at
+                    or not bindings[0]["ledger_seq"] <= result["ledger_seq"] <= r["ledger_seq"] <= end["ledger_seq"]):
+                return None
+        state = "verified"
+    elif end["disposition"] == "stopped":
+        state = "stopped"
+    else:
+        return None
+    return {"start": start_at, "end": end_at, "state": state, "issue": None, "attempts": 1,
+            "failed_attempts": 0, "attempt": attempt,
+            "dimensions": {"runner": "obsidian-agent", "client": safe_dimension(end.get("client")),
+                           "workflow": safe_dimension(end.get("workflow_identity")),
+                           "model": _one_dimension(safe_dimension(r.get("model")) for r in lifecycle)}}
+
+
+def _implementations(connection, as_of):
+    import observatory
+    import outcome_quality
+
+    def read():
+        if not observatory.has_table(connection, "outcome_events"):
+            return {}
+        result = {}
+        for oid, rows in outcome_quality._receipts(connection)[0].items():
+            if not any(r.get("outcome_kind") == "implementation" for r in rows):
+                continue
+            if evidence := _implementation(rows, as_of):
+                result["obsidian-agent", oid] = evidence
+        owners = Counter(item["attempt"] for item in result.values())
+        return {k: v for k, v in result.items() if owners[v["attempt"]] == 1}
+
+    return observatory.read_memo(connection, ("oa_implementations", as_of), read)
+
+
 def owner_outcomes(connection: sqlite3.Connection, as_of: dt.datetime) -> dict:
-    """Private task-owner links with the same checked boundaries as the timing report."""
+    """Explicit linked task timing takes precedence over OA Run evidence, even on a conflict."""
     grouped = _receipt_groups(connection, as_of)
     attempts = defaultdict(list)
     linked = defaultdict(list)
@@ -252,7 +334,7 @@ def owner_outcomes(connection: sqlite3.Connection, as_of: dt.datetime) -> dict:
         identities = {row["outcome_id"] for row, _ in events if "outcome_id" in row}
         for outcome_id in identities:
             linked[producer, outcome_id].append((task, start, end, state, issue, len(identities) > 1))
-    result = {}
+    result = _implementations(connection, as_of).copy()
     for key, tasks in linked.items():
         if len(tasks) != 1 or tasks[0][-1]:
             result[key] = {"issue": "conflicting_delivery_link"}
@@ -268,6 +350,14 @@ def owner_outcomes(connection: sqlite3.Connection, as_of: dt.datetime) -> dict:
 
 def _receipt_observations(connection: sqlite3.Connection, as_of: dt.datetime):
     grouped = _receipt_groups(connection, as_of)
+    declared_runs = {(p, attempt) for p, _, attempt, kind, _ in grouped if kind == "run"}
+    for (producer, _), item in owner_outcomes(connection, as_of).items():
+        if "attempt" not in item or (producer, item["attempt"]) in declared_runs:
+            continue
+        stopped = item["state"] == "stopped"
+        yield observation(METRICS["run_failure" if stopped else "run"], "runner_receipts",
+                          [(item["start"], item["end"])], state="stopped" if stopped else "succeeded",
+                          dimensions=item["dimensions"])
     components = defaultdict(list)
     for (producer, task, attempt, kind, _), events in grouped.items():
         start, end, state, issue, dimensions = _resolve_parts(events)

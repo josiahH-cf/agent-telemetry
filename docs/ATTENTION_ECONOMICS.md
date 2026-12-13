@@ -65,7 +65,7 @@ Implement in this order:
 ## Interpretation
 
 Investment and recorded results are descriptive. Active performance uses the
-task owner's exact timing boundary and reports its own UTC outcome date.
+owner’s exact task timing or OA implementation proof and reports the UTC terminal date.
 Operational review records and the original last-receipt cohorts remain
 accessible in the machine and consumer interfaces.
 Passing check evidence does not establish all tests, correctness or goal value.

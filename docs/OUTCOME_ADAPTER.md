@@ -174,7 +174,24 @@ the same `task_id`. Use the owner’s verified resolution boundary and evidence
 digest. Identical delivery intervals count once. The collector never guesses an
 outcome by matching task and outcome text, a session, a revision, a satisfied
 disposition, a check or a review. Previously retained timing receipts without a
-link remain usable for timing and leave delivery unknown.
+link remain usable for timing and supply no delivery evidence.
+
+When no explicit task link exists, OA already records some implementation
+deliveries under one outcome and one attempt. For that producer, measurement
+version 2 must show one admission, a bound session, and a single terminal
+disposition that remains final. The last successful result and check must
+name the same full commit. Any publication record must also end successfully
+on that commit. Result, check, publication when present, and the satisfied
+terminal must all carry the same exact native session and attempt. Earlier
+failures cannot replace a later missing or failed check. A stopped terminal
+is incomplete. Multiple attempts, conflicting ownership or a reopened
+outcome leave this path unavailable. Explicit linked task timing always wins.
+
+These Runs span admission through the verified outcome or stop. Count one
+runner duration per attempt unless the runner already supplied explicit
+timing. This span includes waiting. The original task request and its
+resolution require separate evidence. A local-only implementation ends at
+verified local delivery. Publication and installation retain their own proofs.
 
 The optional `performance` object on each public outcome row contains only the
 classification, UTC date, gap reason, attempt counts and the approved public
