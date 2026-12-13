@@ -1982,7 +1982,7 @@ def write_machine_layers(
         "incidents": "Sanitized quality/incident aggregate observations.",
         "attention_days": "Explicitly opted-in UTC operator-timer aggregates by stable projects.project_code; completeness depends on operator timer use, and absent rows are not observed zero attention.",
         "metrics": "Definitions, exact derivations, sources, caveats, units, and page-versus-machine surface decisions.",
-        "outcomes": "Successor outcome receipts: original counts, dispositions, review and check fields, and optional performance classified by the task owner's exact timing boundary. No native task identities or receipt content.",
+        "outcomes": "Successor outcome receipts: original counts, dispositions, review and check fields, and optional performance classified by exact task timing or single-attempt OA delivery evidence. No native task identities or receipt content.",
         "code_changes": "Deduplicated explicitly configured read-only Git first-parent revisions and numeric shortstat, joined by projects.project_code. No filenames, code, author, message or native revision; never a quality or productivity score.",
         "execution_timing": "One deidentified sample per stable measurement subject and metric. Date is the UTC cohort date. Interval microseconds are relative to the first boundary; union them to reproduce duration. Identical rows can represent distinct subjects. Incomplete and invalid samples have no duration.",
     }

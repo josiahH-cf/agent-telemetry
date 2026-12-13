@@ -32,7 +32,7 @@
     "acceptance_basis": {"type": ["string", "null"], "enum": ["human", "review-recorded", null], "description": "Historical and operational basis of the latest explicit review."},
     "performance": {
       "type": "object",
-      "description": "Owner-declared task outcome. Repaired is a verified delivery and requires an exact link to an earlier failed task. Absence indicates an older row or no non-review observation.",
+      "description": "Outcome established by the owner’s linked task interval or the checked OA implementation and terminal receipt. Repaired is a verified delivery and requires an exact link to an earlier failed task. Absence indicates an older row or no non-review observation.",
       "additionalProperties": false,
       "required": ["status", "reason", "date", "attempts", "failed_attempts", "repair_gap", "project_id", "project_attribution"],
       "properties": {
