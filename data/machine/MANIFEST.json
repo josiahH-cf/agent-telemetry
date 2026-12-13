@@ -207,7 +207,7 @@
       "dataset": "execution_timing",
       "path": "data/machine/execution_timing.jsonl",
       "report": {
-        "as_of": "2026-12-13T19:30:06.000000Z",
+        "as_of": "2026-12-13T19:45:06.000000Z",
         "windows": {
           "30": {
             "contract": "telemetry-execution-timing-v1",
@@ -791,17 +791,17 @@
                 "observed_to": "2026-12-12"
               },
               "timing_codex_turn": {
-                "eligible": 984,
+                "eligible": 3462,
                 "exclusions": {
                   "conflicting_boundary": 23,
-                  "missing_boundary": 4
+                  "missing_boundary": 8
                 },
-                "incomplete": 4,
+                "incomplete": 8,
                 "invalid": 23,
-                "mean_seconds": 875.4200626959248,
-                "median_seconds": 277.0,
-                "n": 957,
-                "observed_from": "2026-09-08",
+                "mean_seconds": 484.66365491110463,
+                "median_seconds": 353.0,
+                "n": 3431,
+                "observed_from": "2026-08-04",
                 "observed_to": "2026-12-13"
               },
               "timing_context": {
@@ -875,7 +875,7 @@
                 "exclusions": {},
                 "incomplete": 0,
                 "invalid": 0,
-                "mean_seconds": 4694.561255188594,
+                "mean_seconds": 4694.561257173796,
                 "median_seconds": 250.142,
                 "n": 5541,
                 "observed_from": "2026-02-28",
@@ -912,7 +912,7 @@
                 "status": "observed"
               },
               "codex_signals": {
-                "observations": 5192,
+                "observations": 7670,
                 "observed_from": "2026-02-28",
                 "observed_to": "2026-12-13",
                 "status": "observed"
@@ -951,12 +951,12 @@
           }
         }
       },
-      "rows": 6803,
+      "rows": 9281,
       "schema": "data/schema/execution_timing.schema.json",
       "semantics": "One deidentified sample per stable measurement subject and metric. Date is the UTC cohort date. Interval microseconds are relative to the first boundary; union them to reproduce duration. Identical rows can represent distinct subjects. Incomplete and invalid samples have no duration.",
-      "sha256": "11005d767d7d550bebf18ee700655306897b4caaabc24cfff6a52e3d0db556b1"
+      "sha256": "56640d532a18f230b960e8e2d7cc54d912d7653454acf3c9ebbdb99d5fbd42ca"
     }
   ],
-  "generated_at": "2026-12-13T19:30:06+00:00",
+  "generated_at": "2026-12-13T19:45:06+00:00",
   "schema_version": 1
 }
