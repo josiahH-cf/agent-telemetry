@@ -698,7 +698,9 @@ def consumer_view(project_root: Path, state_root: Path, scope: dict[str, Any] | 
     base['economics'] = economics.consumer_view(None, project_root, state_root, scope, now, {}, None, None, [])
     if not store.is_file():
         _add_execution_timing(base, None, scope, now)
-        return {**base, "status": "not-configured", "generation": {"status": "no-store"}, "projects": [], "sessions": [], "capacity": [], "coverage": {"roots": [], "missing": [{"source": "observatory", "status": "not-configured"}]}, "attention": attention_view(project_root, state_root, now), "publication": publication_view(state_root), "collection": dict(UNKNOWN_COLLECTION), "quality":{"status":"not-observed","groups":[],"outcomes":[],"outcomes_total":0}, "oa_attribution": {"status": "not-configured"}, "accounting": {"status": "not-configured", "run_usage": {}, "previous_period": None, "groups": [], "shared": None, "totals": None, "repositories": [], "sessions": [], "sessions_total": 0, "outcomes": [], "outcomes_total": 0, "coverage_gaps": [{"source": "observatory", "status": "not-configured"}]}}
+        quality = {"status": "not-observed", "groups": [], "outcomes": [], "outcomes_total": 0,
+                   "performance": outcome_quality.performance_summary(()), "performance_outcomes": []}
+        return {**base, "status": "not-configured", "generation": {"status": "no-store"}, "projects": [], "sessions": [], "capacity": [], "coverage": {"roots": [], "missing": [{"source": "observatory", "status": "not-configured"}]}, "attention": attention_view(project_root, state_root, now), "publication": publication_view(state_root), "collection": dict(UNKNOWN_COLLECTION), "quality": quality, "oa_attribution": {"status": "not-configured"}, "accounting": {"status": "not-configured", "run_usage": {}, "previous_period": None, "groups": [], "shared": None, "totals": None, "repositories": [], "sessions": [], "sessions_total": 0, "outcomes": [], "outcomes_total": 0, "coverage_gaps": [{"source": "observatory", "status": "not-configured"}]}}
     connection = open_read_only(store)
     try:
         connection.execute("BEGIN")
@@ -742,7 +744,7 @@ def consumer_view(project_root: Path, state_root: Path, scope: dict[str, Any] | 
             if "history" in scope:
                 view["history"] = portfolio.history_view(connection, scope.get("history"), now)
             if "feature_history" in scope:
-                view["feature_history"] = outcome_quality.feature_history_view(connection, scope.get("feature_history"))
+                view["feature_history"] = outcome_quality.feature_history_view(connection, scope.get("feature_history"), performance_at=now)
             if "experiment" in scope:
                 view["experiment"] = outcome_quality.experiment_view(connection, scope.get("experiment"))
             if "signals" in scope:

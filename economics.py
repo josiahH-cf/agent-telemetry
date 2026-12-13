@@ -22,12 +22,13 @@ from pathlib import Path
 import code_evidence
 import observatory
 import outcome_quality
+import execution_timing
 from tools import attention
 
 CONTRACT = 'attention-economics-v1'
 LEDGER = 'economics-ledger.jsonl'
 MODES = attention.MODES
-GOAL_METRICS = {'delivered', 'human_accepted', 'verified_delivered'}
+GOAL_METRICS = {'delivered', 'human_accepted', 'verified_delivered', 'owner_verified_delivery'}
 # Operator-recorded classification of a project's purpose. Maintenance is configuring, prompting,
 # debugging and maintaining OA/Telemetry; the other classes are goal execution. Never inferred.
 INVESTMENT_CLASSES = ('maintenance', 'client', 'personal', 'other')
@@ -67,11 +68,13 @@ RECEIPT_REVISION = re.compile(r'[0-9a-fA-F]{7,64}')
 KIND = itemgetter('kind')
 
 
-def outcome_fields(connection):
+def outcome_fields(connection, *, as_of=None):
     """Additive public fields, using the existing receipt/native-session union."""
     by_outcome, owners = outcome_quality._receipts(connection)
     items = outcome_quality._all_outcome_items(connection)
     facts = outcome_quality._run_facts(connection)
+    as_of = as_of or dt.datetime.now(dt.timezone.utc)
+    performance = outcome_quality.performance_rows(connection, as_of)
     registered = _meta(connection, 'economics_projects', {})
     registered.update({r['project_code']: r['public_label'] or r['project_code']
                        for r in observatory.project_rows(connection) if r['registered'] == 1})
@@ -92,15 +95,11 @@ def outcome_fields(connection):
                 code_projects.setdefault(r['native_revision'], []).append(r['project_id'])
         return code_projects.get(revision) or ()
 
-    fields = {}
-    for item in items:
-        rows = by_outcome[item['outcome_id']]
+    def association(rows, commits, pairs):
         # Each receipt's explicit project depends only on its project_id, so each distinct value is resolved once.
         explicit = {links.get(project_id) or labels.get(project_id) or (project_id if project_id in registered else None)
                     for project_id in set(map(dict.get, rows, repeat('project_id')))}
         explicit.discard(None)
-        attempt_count, binding_count, _repair_of, pairs = facts[item['outcome_id']]
-        commits = [commit for commit in map(dict.get, rows, repeat('commit')) if isinstance(commit, str)]
         revisions = {commit.lower() for commit in commits if FULL_REVISION.fullmatch(commit)}
         revision_projects = {project_id for revision in revisions if has_code
                              for project_id in revision_rows(revision)
@@ -115,15 +114,22 @@ def outcome_fields(connection):
                 unknown = True
         candidates = explicit | native | revision_projects
         if len(candidates) > 1:
-            project, strength = None, 'shared'
-        elif len(explicit | revision_projects) == 1:
-            project, strength = next(iter(explicit | revision_projects)), 'exact'
-        elif len(native) == 1 and not unknown:
-            project, strength = next(iter(native)), 'correlated'
-        else:
-            project, strength = None, 'unattributed'
+            return None, 'shared'
+        if len(explicit | revision_projects) == 1:
+            return next(iter(explicit | revision_projects)), 'exact'
+        if len(native) == 1 and not unknown:
+            return next(iter(native)), 'correlated'
+        return None, 'unattributed'
+
+    fields = {}
+    for item in items:
+        oid = item['outcome_id']
+        rows = by_outcome[oid]
+        attempt_count, binding_count, _repair_of, pairs = facts[oid]
+        commits = [commit for commit in map(dict.get, rows, repeat('commit')) if isinstance(commit, str)]
+        project, strength = association(rows, commits, pairs)
         receipt_revisions = {commit.lower() for commit in commits if RECEIPT_REVISION.fullmatch(commit)}
-        fields[item['outcome_id']] = {
+        fields[oid] = {
             'project_id': project, 'project_attribution': strength,
             'delivered': item['delivered'], 'review_verdict': item['verdict'], 'acceptance_basis': item['acceptance_basis'],
             'attempts': attempt_count if attempt_count else binding_count if binding_count else 0 if item['measurement_complete'] else None,
@@ -136,6 +142,17 @@ def outcome_fields(connection):
             'unpriced_tokens': item['unpriced_tokens'], 'elapsed_seconds': item['elapsed_seconds'],
             'closed_waiting_seconds': item['closed_waiting_seconds'], 'open_waits': item['open_waits'],
         }
+        if oid in performance:
+            active = [r for r in rows if outcome_quality._performance_receipt_at(r, as_of) is not None]
+            if len(active) == len(rows):
+                active_project, active_strength = project, strength
+            else:
+                active_project, active_strength = association(
+                    active, [r['commit'] for r in active if isinstance(r.get('commit'), str)],
+                    {(r['vendor'], r['native_session_id']) for r in active if r.get('vendor') and r.get('native_session_id')},
+                )
+            fields[oid]['performance'] = {**performance[oid], 'project_id': active_project,
+                                          'project_attribution': active_strength}
     return fields
 
 
@@ -151,7 +168,8 @@ def ensure_evidence_projects(connection, registry, snapshot):
     must never masquerade as provider observation timestamps.
     """
     codes = {r[0] for r in connection.execute('SELECT DISTINCT project_id FROM code_observations')}
-    codes |= {r['project_id'] for r in outcome_fields(connection).values() if r['project_id'] is not None}
+    for row in outcome_fields(connection).values():
+        codes.update((row['project_id'], row.get('performance', {}).get('project_id')))
     codes |= {r['project_id'] for r in snapshot.get('metrics', {}).get('attention', {}).get('days', [])}
     with connection:
         for code in codes & set(registry['public']):
@@ -161,10 +179,11 @@ def ensure_evidence_projects(connection, registry, snapshot):
                                 1, None, None, None, None, None, None, 0, 0, 0.0, 0))
 
 
-def results(rows, observed):
+def results(rows, observed, *, performance=None):
     """Receipt counts with explicit denominators and unknown refinement capture."""
+    active = outcome_quality.performance_summary(r.get('performance') for r in rows) if performance is None else performance
     if not observed:
-        return dict.fromkeys(RESULT_FIELDS)
+        return {**dict.fromkeys(RESULT_FIELDS), 'performance': active}
     verdict = lambda r: r.get('review_verdict')
     return {
         'outcomes': len(rows), 'delivered': sum(bool(r.get('delivered')) for r in rows),
@@ -183,6 +202,7 @@ def results(rows, observed):
         'receipt_code_revisions': _sum_known(rows, 'receipt_code_revisions'),
         'elapsed_seconds': _sum_known(rows, 'elapsed_seconds'),
         'closed_waiting_seconds': _sum_known(rows, 'closed_waiting_seconds'), 'open_waits': _sum_known(rows, 'open_waits'),
+        'performance': active,
     }
 
 
@@ -223,7 +243,7 @@ def _coverage(snapshot, bounds):
     }
 
 
-def _aggregate(snapshot, bounds, coverage, include_projects=()):
+def _aggregate(snapshot, bounds, coverage, include_projects=(), limit_outcomes_to=None):
     metrics, facts = snapshot.get('metrics', {}), snapshot.get('metrics', {}).get('economics', {})
     projects = metrics.get('observatory', {}).get('projects', [])
     public_to_code = {r['project_id']: r.get('project_code', r['project_id']) for r in projects}
@@ -232,17 +252,24 @@ def _aggregate(snapshot, bounds, coverage, include_projects=()):
     usage_rows = [r for r in metrics.get('observatory', {}).get('daily', []) if selected(r['date'])]
     attention_rows = [r for r in metrics.get('attention', {}).get('days', []) if selected(r['date'])]
     outcome_rows = [r for r in facts.get('outcomes', []) if selected((r.get('last_at') or '')[:10])]
+    performance_rows = [r['performance'] for r in facts.get('outcomes', [])
+                        if 'performance' in r and selected(r['performance']['date'])]
     code_rows = [r for r in facts.get('code_changes', []) if selected(r['date'])]
     outcome_observed = bool(coverage['outcomes'].get('from') and coverage['outcomes']['from'] <= bounds['to'])
     code_observed = coverage['code']['status'] in ('current', 'partial')
     owned = lambda code: code if code in labels and code not in ('ad-hoc', 'remote') else 'Shared/Unassigned'
-    parts = defaultdict(lambda: {'usage': [], 'attention': [], 'outcomes': [], 'code': []})
+    if limit_outcomes_to is not None:
+        outcome_rows = [r for r in outcome_rows if owned(r.get('project_id')) in limit_outcomes_to]
+        performance_rows = [r for r in performance_rows if owned(r.get('project_id')) in limit_outcomes_to]
+    parts = defaultdict(lambda: {'usage': [], 'attention': [], 'outcomes': [], 'performance': [], 'code': []})
     for row in usage_rows:
         parts[owned(public_to_code.get(row['project_id']))]['usage'].append(row)
     for row in attention_rows:
         parts[owned(row['project_id'])]['attention'].append(row)
     for row in outcome_rows:
         parts[owned(row.get('project_id'))]['outcomes'].append(row)
+    for row in performance_rows:
+        parts[owned(row.get('project_id'))]['performance'].append(row)
     for row in code_rows:
         parts[owned(row.get('project_id'))]['code'].append(row)
     for code in include_projects:
@@ -265,8 +292,10 @@ def _aggregate(snapshot, bounds, coverage, include_projects=()):
             'mode_seconds': {m: sum(r['mode_seconds'][m] for r in timed) if timed else None for m in MODES},
             'api_equivalent_cost_usd': round(sum(r.get('cost_usd', r.get('api_equivalent_cost_usd', 0)) for r in part['usage']), 6) if usage_known else None,
             'unpriced_tokens': sum(r.get('unpriced_tokens', 0) for r in part['usage']) if usage_known else None,
-            'results': results(part['outcomes'], result_known),
+            'results': results(part['outcomes'], result_known,
+                               performance=outcome_quality.performance_summary(part['performance'])),
             'attribution': dict(Counter(r.get('project_attribution', 'unattributed') for r in part['outcomes'])),
+            'performance_attribution': dict(Counter(r['project_attribution'] for r in part['performance'])),
             'code': {'revisions': len(code) if code_known else None,
                      'files_changed': _sum_known(code, 'files_changed') if code else 0 if code_known else None,
                      'insertions': _sum_known(code, 'insertions') if code else 0 if code_known else None,
@@ -274,7 +303,8 @@ def _aggregate(snapshot, bounds, coverage, include_projects=()):
                      'stats_observed': sum(r.get('files_changed') is not None for r in code)},
         }
     rows = [{'project_code': code, 'project_id': labels.get(code, code), **measure(part, code)} for code, part in parts.items()]
-    total = measure({'usage': usage_rows, 'attention': attention_rows, 'outcomes': outcome_rows, 'code': code_rows})
+    total = measure({'usage': usage_rows, 'attention': attention_rows, 'outcomes': outcome_rows,
+                     'performance': performance_rows, 'code': code_rows})
     return rows, total
 
 
@@ -330,11 +360,10 @@ def report(snapshot, key):
         allowed_public = {r['project_id'] for r in tm['observatory'].get('projects', []) if r.get('project_code', r['project_id']) in codes}
         tm['observatory']['daily'] = [r for r in tm['observatory'].get('daily', []) if r['project_id'] in allowed_public]
         tm.setdefault('attention', {})['days'] = [r for r in tm.get('attention', {}).get('days', []) if r['project_id'] in codes]
-        tm.setdefault('economics', {})['outcomes'] = [r for r in tm.get('economics', {}).get('outcomes', []) if r.get('project_id') in codes]
-        tm['economics']['code_changes'] = [r for r in tm['economics'].get('code_changes', []) if r.get('project_id') in codes]
-        _, tail = _aggregate(tail_snapshot, bounds, coverage)
+        tm.setdefault('economics', {})['code_changes'] = [r for r in tm.get('economics', {}).get('code_changes', []) if r.get('project_id') in codes]
+        _, tail = _aggregate(tail_snapshot, bounds, coverage, limit_outcomes_to=codes)
         if prior_bounds:
-            _, old_tail = _aggregate(tail_snapshot, prior_bounds, coverage)
+            _, old_tail = _aggregate(tail_snapshot, prior_bounds, coverage, limit_outcomes_to=codes)
             tail.update(previous=old_tail, change=_deltas(tail, old_tail, coverage, prior_bounds))
         preview.append({'project_code': 'other', 'project_id': 'other', 'other_count': len(codes), **tail})
     trend = []
@@ -346,7 +375,9 @@ def report(snapshot, key):
         _, bucket = _aggregate(snapshot, {'from': start.isoformat(), 'to': end.isoformat()}, coverage)
         trend.append({'from': start.isoformat(), 'to': end.isoformat(), 'attention_hours': bucket['recorded_attention_hours'],
                       'api_equivalent_cost_usd': bucket['api_equivalent_cost_usd'], 'delivered': bucket['results']['delivered'],
-                      'human_accepted': bucket['results']['human_accepted'], 'code_revisions': bucket['code']['revisions']})
+                      'human_accepted': bucket['results']['human_accepted'], 'code_revisions': bucket['code']['revisions'],
+                      **{field: bucket['results']['performance'][field]
+                         for field in ('verified_delivered', 'incomplete', 'failed', 'repaired', 'unknown')}})
     return {'contract': CONTRACT, 'period': bounds, 'previous_period': prior_bounds,
             'totals': total, 'previous': previous, 'change': _deltas(total, previous, coverage, prior_bounds) if previous else None,
             'projects': preview, 'project_count': len(ranked), 'shared': shared, 'trend': trend, 'coverage': coverage,
@@ -517,10 +548,17 @@ def local_context(state_root, bounds, as_of, rows):
     measured = {r['project_code']: r for r in rows}
     for pid, context in contexts.items():
         metric = context.get('goal_metric')
-        actual = (measured.get(pid) or {}).get('results', {}).get(metric)
+        results_ = (measured.get(pid) or {}).get('results', {})
+        actual = results_.get(metric)
+        met = actual >= context['goal_target'] if metric and actual is not None else None
+        if metric == 'owner_verified_delivery':
+            performance = results_.get('performance', {})
+            actual = performance['verified_delivered'] if performance.get('outcomes') else None
+            if actual is not None:
+                met = True if actual >= context['goal_target'] else None if performance['unknown'] else False
         context = dict(context)
         context['goal_assessment'] = {'metric': metric, 'target': context.get('goal_target'), 'observed': actual,
-                                      'met': actual >= context['goal_target'] if metric and actual is not None else None,
+                                      'met': met,
                                       'basis': 'Explicit operator target for this reporting period; no general worth assessment.'}
         contexts[pid] = context
     cash = [r for r in latest.values() if r['kind'] == 'cash' and bounds['from'] <= r['date'] <= bounds['to']]
@@ -550,7 +588,7 @@ def collect_facts(project_root, state_root, config, snapshot):
         con.row_factory = sqlite3.Row
         try:
             con.execute('BEGIN')
-            facts['outcomes'] = outcomes.public_rows(con)[0]
+            facts['outcomes'] = outcomes.public_rows(con, as_of=execution_timing.instant(snapshot.get('generated_at')))[0]
             facts['code_changes'] = code_evidence.public_rows(con)
             facts['code_coverage'] = code_evidence.coverage(con)
             roots = list(con.execute('SELECT status FROM receipt_roots'))
@@ -595,7 +633,7 @@ def _consumer_snapshot(connection, project_root, state_root, now):
     import code_evidence
     snapshot = {'generated_at': iso(now), 'collection': {'date': now.astimezone(dt.timezone.utc).date().isoformat()},
                 'metrics': {'observatory': observatory.economics_summary(connection), 'economics': {
-                    'outcomes': outcomes.public_rows(connection)[0], 'code_changes': code_evidence.public_rows(connection),
+                    'outcomes': outcomes.public_rows(connection, as_of=now)[0], 'code_changes': code_evidence.public_rows(connection),
                     'code_coverage': code_evidence.coverage(connection)}}}
     import portfolio
 
@@ -638,7 +676,7 @@ def _consumer_economics(connection, project_root, state_root, scope, now, gen, r
     # its earlier inclusive-current-day view.
     workspace = outcome_quality.accounting_view(connection, reporting=scope.get('reporting'), days=key if key == 'all' else int(key),
                 now=now-dt.timedelta(days=1), registry=registry, attention=intervals,
-                detail=scope.get('accounting_detail'), managed=managed) if scope.get('reporting') else None
+                detail=scope.get('accounting_detail'), managed=managed, performance_as_of=now) if scope.get('reporting') else None
     weekly = weekly_account(connection, state_root, now, snapshot) if scope.get('weekly_account') is True else None
     return {'contract': CONTRACT, 'status': 'observed', 'generation': gen, 'report': view,
             'projects': all_projects, 'context': local, 'workspace': workspace, 'weekly_account': weekly,
@@ -658,7 +696,7 @@ def weekly_account(connection, state_root, now, snapshot):
 
     Maintenance versus goal execution follows the operator's ``investment_class`` context entries;
     an unclassified project stays unclassified. Recorded attention comes only from the timer. No
-    productivity score, inferred minutes, acceptance rate without reviews, value or ROI is produced.
+    productivity score, inferred minutes, value or ROI is produced.
     The suggested adjustment is a deterministic reading of this evidence for the operator to judge.
     """
     bounds = _bounds(snapshot, '7')
@@ -686,6 +724,16 @@ def weekly_account(connection, state_root, now, snapshot):
         for key in target['results']:
             if row['results'].get(key) is not None:
                 target['results'][key] = (target['results'][key] or 0) + row['results'][key]
+    class_by_project = {project: name for name, group in classes.items() for project in group['projects']}
+    performance_by_class = defaultdict(list)
+    for row in snapshot['metrics']['economics'].get('outcomes', []):
+        fact = row.get('performance')
+        if fact and selected(fact['date']):
+            performance_by_class[class_by_project.get(fact['project_id'], 'Shared/Unassigned')].append(fact)
+    for name, group in classes.items():
+        group['performance'] = outcome_quality.performance_summary(performance_by_class[name])
+    goal_performance = outcome_quality.performance_summary(
+        fact for name in GOAL_CLASSES for fact in performance_by_class[name])
     total_tokens = sum(c['tokens'] for c in classes.values())
     goal = {key: sum(classes[c]['results'][key] or 0 for c in GOAL_CLASSES) for key in ('delivered', 'human_accepted')}
     goal_tokens = sum(classes[c]['tokens'] for c in GOAL_CLASSES)
@@ -706,16 +754,18 @@ def weekly_account(connection, state_root, now, snapshot):
     unavailable = ['return_on_investment', 'human_value']
     if attention_seconds is None:
         unavailable.append('human_attention_minutes')
-    if not results_total.get('reviewed'):
-        unavailable.append('acceptance_rate')
+    performance = results_total['performance']
+    if performance['status'] == 'not-observed':
+        unavailable.append('outcome_performance')
     if not origin_observed:
         unavailable.append('authenticated_human_intents')
     adjustments = []
     classified_maintenance = classes['maintenance']['tokens']
-    if classified_maintenance and goal_tokens + classified_maintenance and classified_maintenance > goal_tokens and not goal['human_accepted']:
+    if classified_maintenance > goal_tokens and goal_performance['outcomes'] and not (
+            goal_performance['verified_delivered'] or goal_performance['unknown']):
         adjustments.append(_adjustment('rebalance-maintenance',
-            'Maintenance used most classified measured tokens and no goal outcome was human-accepted; choose one goal outcome for next week or record why the maintenance is intended.',
-            maintenance_tokens=classified_maintenance, goal_tokens=goal_tokens, goal_human_accepted=goal['human_accepted']))
+            'Maintenance used most classified measured tokens and no recorded goal outcome reached verified delivery. Choose one goal outcome for next week or record why the maintenance is intended.',
+            maintenance_tokens=classified_maintenance, goal_tokens=goal_tokens, goal_verified_delivered=0))
     if classes['unclassified']['tokens']:
         adjustments.append(_adjustment('classify-projects',
             'Record an investment_class context revision for measured unclassified projects so maintenance and goal work separate.',
@@ -724,13 +774,10 @@ def weekly_account(connection, state_root, now, snapshot):
         adjustments.append(_adjustment('producer-actor-origin',
             'Intervention commands carry no trusted origin; the execution producer should send actor_origin and parent_intent_id so genuine human intent is countable.',
             unknown_origin_commands=by_origin['unknown']))
-    if results_total.get('delivered_unreviewed'):
-        adjustments.append(_adjustment('record-reviews',
-            'Delivered outcomes have no review verdict, so acceptance is unknown; record the human verdict where one was actually given.',
-            delivered_unreviewed=results_total['delivered_unreviewed']))
-    if results_total.get('repairs'):
-        adjustments.append(_adjustment('review-rework',
-            'Repairs were recorded; whether each was necessary or avoidable is unknown until reviewed.', repairs=results_total['repairs']))
+    if performance['unknown'] or performance['unverified_repairs']:
+        adjustments.append(_adjustment('delivery-evidence',
+            'Some recorded outcomes lack a usable owner delivery boundary or a verifiable repair link.',
+            unknown=performance['unknown'], unverified_repairs=performance['unverified_repairs']))
     if total.get('unpriced_tokens'):
         adjustments.append(_adjustment('pricing-coverage',
             'Some measured tokens have no exact official rate; API-equivalent dollars exclude them.', unpriced_tokens=total['unpriced_tokens']))
@@ -741,6 +788,7 @@ def weekly_account(connection, state_root, now, snapshot):
         'delivery': {'goal_delivered': goal['delivered'], 'goal_human_accepted': goal['human_accepted'],
                      'maintenance_delivered': classes['maintenance']['results']['delivered'],
                      'maintenance_human_accepted': classes['maintenance']['results']['human_accepted']},
+        'performance': {'total': performance, 'goal': goal_performance, 'maintenance': classes['maintenance']['performance']},
         'rework': {'repairs': results_total.get('repairs'), 'needs_changes': results_total.get('needs_changes'), 'avoidable': None,
                    'basis': 'Necessary versus avoidable rework needs a human review; recorded repairs and needs-changes verdicts are counts only.'},
         'effort': {'recorded_attention_seconds': attention_seconds, 'status': 'recorded' if attention_seconds is not None else 'unknown',
@@ -811,43 +859,62 @@ def local_report_html(value):
         cash = context['actual_cash']
         rows = []
         for row in item['projects']:
-            facts = row['results']
+            facts = row['results'].get('performance', {})
             cells = [row['project_id'], number(row['recorded_attention_hours']), number(row['api_equivalent_cost_usd']),
-                     number(cash['by_project_usd'].get(row['project_code'])), number(facts['delivered']),
-                     number(facts['human_accepted']), number(facts['verified_delivered']), number(row['code']['revisions'])]
+                     number(cash['by_project_usd'].get(row['project_code'])),
+                     *(number(facts.get(field)) for field in ('verified_delivered', 'incomplete', 'failed', 'repaired', 'unknown')),
+                     number(row['code']['revisions'])]
             rows.append('<tr>' + ''.join(f'<td>{esc(c)}</td>' for c in cells) + '</tr>')
         contexts = []
         for pid, record in sorted(item['current_context'].items()):
             historical = context['contexts'].get(pid)
             note = 'Effective during the displayed period' if historical and historical['event_id'] == record['event_id'] else 'Current context; not applied to this earlier period'
             assessment = (historical or {}).get('goal_assessment') or {}
+            goal_metric = assessment.get('metric')
+            goal_label = ('Owner-verified delivery' if goal_metric == 'owner_verified_delivery'
+                          else f'Historical measure ({goal_metric})' if goal_metric else 'none')
             earlier_goal = f'<p><strong>Period-effective goal:</strong> {esc(historical.get("goal") or "No operator goal recorded")}; revision {historical["revision"]}.</p>' if historical and historical['event_id'] != record['event_id'] else ''
             contexts.append(f'<details><summary>{esc(pid)} · status {esc(record["status"])}</summary>'
                             f'<p>{esc(note)}. Effective {esc(record["effective_at"])}; recorded {esc(record["recorded_at"])}; revision {record["revision"]}.</p>'
                             f'<p><strong>Goal:</strong> {esc(record.get("goal") or "No operator goal recorded")}</p>'
                             f'<p>{esc(record.get("context") or "")}</p><p><strong>Provenance:</strong> {esc(record["provenance"])}</p>'
-                            + earlier_goal + f'<p>Period-effective goal metric: {esc(assessment.get("metric") or "none")}; target {number(assessment.get("target"))}; '
+                            + earlier_goal + f'<p>Period-effective goal metric: {esc(goal_label)}; target {number(assessment.get("target"))}; '
                             f'observed {number(assessment.get("observed"))}; met {esc(assessment.get("met") if assessment.get("met") is not None else "unknown")}.</p></details>')
         coverage = ' · '.join(f'{family}: {v["status"]}, {v.get("from") or "unknown start"} → {v.get("to") or "unknown end"}' for family, v in view['coverage'].items())
         changes = []
         if view['change']:
             for field, observed in view['change']['observed_values'].items():
+                if field in ('delivered', 'human_accepted', 'verified_delivered'):
+                    continue
                 complete = view['change']['values'][field]
                 changes.append(f'{field}: {number(observed)}' + (' (retained observations; partial coverage)' if complete is None and observed is not None else ''))
         modes = ' · '.join(f'{mode}: {number(totals["mode_seconds"][mode] / 3600 if totals["mode_seconds"][mode] is not None else None)} h' for mode in MODES)
+        performance = results.get('performance', {})
+        evidence = ' · '.join(f'{number(performance.get(field))} {label}' for field, label in (
+            ('verified_delivered', 'verified deliveries'), ('incomplete', 'incomplete'), ('failed', 'failed'),
+            ('repaired', 'verified repairs'), ('unknown', 'unknown')))
+        gaps = ', '.join(f'{count} {reason.replace("_", " ")}' for reason, count in performance.get('gaps', {}).items())
+        if performance.get('unverified_repairs'):
+            gaps = ', '.join(filter(None, (gaps, f'{performance["unverified_repairs"]} unverified repair links')))
+        gap_details = f'<p>Outcome gaps · {esc(gaps)}</p>' if gaps else ''
+        attempt_details = ''
+        if performance.get('outcomes'):
+            attempt_details = (
+                f'<p>Observed attempts {number(performance["attempts"])} across {number(performance["attempts_observed"])} '
+                f'of {number(performance["outcomes"])} outcomes. Failed attempts {number(performance["failed_attempts"])} '
+                f'across {number(performance["failed_attempts_observed"])} outcomes with terminal attempts.</p>'
+            )
         sections.append(f'<details class="window" id="window-{key}" {"open" if key == "30" else ""}><summary>{esc(key)} · {esc(bounds["from"])} → {esc(bounds["to"])} closed UTC</summary>'
                         f'<div class="figures"><p><strong>{number(totals["recorded_attention_hours"])}</strong> recorded human hours</p>'
                         f'<p><strong>{number(totals["api_equivalent_cost_usd"])}</strong> API-equivalent USD</p>'
                         f'<p><strong>{number(cash["amount_usd"])}</strong> actual recorded USD</p>'
-                        f'<p><strong>{number(results["delivered"])}</strong> delivered; {number(results["human_accepted"])} human accepted</p></div>'
+                        f'<p>{esc(evidence) if performance.get("outcomes") else "No owner outcome observations in this window"}</p></div>'
                         f'<p>Recorded closed-period modes: {esc(modes)}.</p><p>{esc(coverage)}</p><p>Dated subscription estimate: {number(view["subscription"].get("estimate_usd"))} USD; '
                         f'current configured rate {number(view["subscription"].get("current_monthly_usd"))} USD/month. These are separate from cash and API-equivalent cost.</p>'
                         f'<p>{esc(" · ".join(changes) or "All-history has no previous period")}</p>'
-                        f'<p>Checks observed for {number(results["verification_observed"])} outcomes; recorded pass/fail {number(results["checks_passed"])} / {number(results["checks_failed"])}. '
-                        f'Attempts {number(results["attempts"])}; repairs {number(results["repairs"])}; interventions {number(results["human_interventions"])}. '
-                        f'Complete refinement capture {number(results["refinement_complete"])} / {number(results["outcomes"])} outcomes.</p>'
+                        f'{gap_details}{attempt_details}'
                         '<div role="region" aria-label="Project investment and recorded results" tabindex="0"><table><thead><tr>'
-                        '<th>Project</th><th>Recorded hours</th><th>API-equivalent USD</th><th>Actual cash USD</th><th>Delivered</th><th>Human accepted</th><th>Passing checks</th><th>Code revisions</th>'
+                        '<th>Project</th><th>Recorded hours</th><th>API-equivalent USD</th><th>Actual cash USD</th><th>Verified delivery</th><th>Incomplete</th><th>Failed</th><th>Verified repairs</th><th>Unknown</th><th>Code revisions</th>'
                         '</tr></thead><tbody>' + ''.join(rows) + '</tbody></table></div>'
                         '<h2>Dated project context</h2>' + (''.join(contexts) or '<p>No operator context recorded.</p>') + '</details>')
     return '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Attention Economics · restricted report</title>' \

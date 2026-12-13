@@ -417,7 +417,7 @@ def ingest_receipt_roots(connection: sqlite3.Connection, config: dict[str, Any],
     return [ingest_receipt_root(connection, root, now) for root in configured_receipt_roots(config)]
 
 
-def public_rows(connection: sqlite3.Connection) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def public_rows(connection: sqlite3.Connection, *, as_of=None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """One public row per outcome: counts, enums, times and linkage only."""
 
     import economics
@@ -426,7 +426,7 @@ def public_rows(connection: sqlite3.Connection) -> tuple[list[dict[str, Any]], l
 
     # One ordered pass over the events serves these rows and the economic fields alike.
     with observatory.read_scope(connection):
-        return _public_rows(connection, economics, outcome_quality)
+        return _public_rows(connection, economics, outcome_quality, as_of=as_of)
 
 
 # The columns public rows read from each outcome's first event only, fetched by that event's key.
@@ -459,7 +459,7 @@ def _ends(events: list[Any], at: int) -> tuple[Any, Any]:
             max(itertools.takewhile(lambda event: event[0][at] == last_at, reversed(events)), key=event_id))
 
 
-def _public_rows(connection: sqlite3.Connection, economics: Any, outcome_quality: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _public_rows(connection: sqlite3.Connection, economics: Any, outcome_quality: Any, *, as_of=None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     public: list[dict[str, Any]] = []
     local: list[dict[str, Any]] = []
     root_environments = {str(row["root_id"]): normalize_environment(row["environment"]) for row in connection.execute("SELECT root_id, environment FROM receipt_roots")}
@@ -475,7 +475,7 @@ def _public_rows(connection: sqlite3.Connection, economics: Any, outcome_quality
     # smaller event_id. ``_later`` picks the stored order's last of two events without sorting them all.
     ends = [_ends(events, AT) for _outcome_id, events in outcomes]
     first_events = _first_events(connection, [first[1]["event_id"] for first, _last in ends])
-    economic_fields = economics.outcome_fields(connection)
+    economic_fields = economics.outcome_fields(connection, as_of=as_of)
     for (outcome_id, events), (first, last) in zip(outcomes, ends):
         environment, root_id, producer, outcome_kind, project_id = first_events[first[1]["event_id"]]
         questions = answers = checks_passed = checks_failed = updates_applied = updates_failed = 0

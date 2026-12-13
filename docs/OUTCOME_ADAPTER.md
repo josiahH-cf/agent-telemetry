@@ -134,7 +134,8 @@ and all retained history:
   unknown or partial allocation;
 - outcome measures per group: delivered, reviewed, accepted, needs changes,
   delivered-but-unreviewed, attempts, repairs, interventions, run waits and a
-  cost cohort;
+  cost cohort for compatibility. Use the additive `performance` counts for
+  current outcome reporting;
 - recorded attention joined at group level;
 - measured repositories with their association (grouped, shared, conflict,
   unclaimed, bucket) and coverage gaps.
@@ -163,6 +164,59 @@ Usage, Now and Project views:
   own inclusive UTC bounds and add up to the period total.
 
 Opening a view never triggers collection.
+
+## Verified outcome reporting
+
+An owner can supply the optional `outcome_id` on an exact `timing.interval`
+receipt with `timing_type: task`. It names an existing outcome under that same
+producer. One bound can carry the link and the other can arrive separately with
+the same `task_id`. Use the owner’s verified resolution boundary and evidence
+digest. Identical delivery intervals count once. The collector never guesses an
+outcome by matching task and outcome text, a session, a revision, a satisfied
+disposition, a check or a review. Previously retained timing receipts without a
+link remain usable for timing and leave delivery unknown.
+
+The optional `performance` object on each public outcome row contains only the
+classification, UTC date, gap reason, attempt counts and the approved public
+project association. A complete exact task reported as `verified` counts as
+delivered. A complete `failed` task counts as failed. A linked missing boundary
+or valid `stopped` terminal counts as incomplete. Missing links, ambiguous
+links, conflicting boundaries and reversed clocks stay unknown. Open and
+terminal outcomes use the task end date where present, else the task start.
+Unknowns use the last non-review receipt date. Review-only records do not enter
+this cohort. Attempt totals count distinct run intervals under the same task
+with observed admission. Failed-attempt totals count complete failed runner
+intervals. Null indicates absent qualifying evidence, and observed counts can
+remain partial.
+
+A verified task counts as a repair only when its outcome carries an exact
+`repair_of` reference to a different outcome under the same owner whose linked
+task ended in a valid failure at or before the repair started. The failed task
+stays in its original cohort. A verified repair is included in verified
+delivery. If the repair reference cannot be proven, the verified delivery
+still counts and the repair gap is reported separately. None of these facts
+establishes personal benefit or human acceptance.
+
+For example, a failed owner task on December 8 and its independently verified
+repair on December 9 yield one failure and one verified delivery, including one
+verified repair, in a window covering both dates. An open task in that window
+adds one incomplete outcome. A satisfied disposition with a passing check but
+without an owner link adds one unknown. Adding an accepted or needs-changes
+review to the repair changes only its review record.
+
+Machine clients can continue to resolve `data/machine/outcomes.jsonl`, its v1
+schema and the existing metric IDs. The manifest adds `performance_coverage`
+for the observed dates in the new cohort. `delivered` still means any satisfied
+disposition. `review_verdict` and `acceptance_basis` still describe the latest
+explicit review. The previous `verified_delivered` report field still means
+satisfied with a passing check and zero recorded failures. Legacy review
+counts and rates remain resolvable using their original last-receipt periods
+and denominators. The current counts live under `quality.performance`,
+`accounting.*.performance` in outcome measure objects, and
+`economics.report.totals.results.performance`. `quality.performance_outcomes`
+gives up to 100 restricted examples ordered by outcome date and identity.
+Feature history carries the owner classifications alongside operational history.
+The existing effort experiment keeps its own definitions.
 
 ## Explicit execution timing
 

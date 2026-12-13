@@ -40,6 +40,7 @@ class OrderingStore(unittest.TestCase):
         self.temporary.cleanup()
 
     def assertBytes(self, expected: str, text: str, name: str) -> None:
+        text = fixture.compatibility_bytes(expected, text)
         if text != expected:
             self.fail(f"{name}: first differing key path {first_difference(json.loads(expected), json.loads(text))}")
 

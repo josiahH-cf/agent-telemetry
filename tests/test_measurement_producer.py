@@ -336,17 +336,22 @@ class WeeklyAccountTests(StoreCase):
     def test_meta_versus_goal_effort_unknown_and_concrete_adjustment(self) -> None:
         write(self.receipts / "a.jsonl", TrustedIntentTests.rows(self))
         self.ingest()
-        account = economics.weekly_account(self.store, self.state, NOW, economics_snapshot())
+        value = economics_snapshot()
+        goal_outcome = value["metrics"]["economics"]["outcomes"][0]["performance"]
+        goal_outcome.update(status="incomplete", reason="missing_boundary")
+        account = economics.weekly_account(self.store, self.state, NOW, value)
         self.assertEqual(account["period"], {"from": "2026-09-24", "to": "2026-09-30", "closed_utc": True})
         self.assertEqual(account["investment"], {"enabling_maintenance_tokens": 140, "goal_execution_tokens": 70,
                                                  "unclassified_tokens": 17 * 70, "shared_unassigned_tokens": 9})
         self.assertEqual(account["total_tokens"], 20 * 70 + 9)
         self.assertEqual(account["delivery"]["goal_human_accepted"], 0)
         self.assertEqual(account["delivery"]["maintenance_human_accepted"], 1)
+        self.assertEqual(account["performance"]["goal"]["incomplete"], 1)
+        self.assertEqual(account["performance"]["maintenance"]["verified_delivered"], 2)
         self.assertEqual(account["next_adjustment"]["kind"], "rebalance-maintenance")
         kinds = [a["kind"] for a in account["other_adjustments"]]
         self.assertIn("classify-projects", kinds)
-        self.assertIn("review-rework", kinds)
+        self.assertFalse({"review-rework", "record-reviews"}.intersection(kinds))
         self.assertEqual(account["interventions"]["authenticated_human_intents"], 2)
         self.assertIsNone(account["rework"]["avoidable"])
         self.assertEqual(account["effort"]["status"], "recorded")

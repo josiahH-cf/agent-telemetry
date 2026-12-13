@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -57,6 +58,157 @@ class OutcomeReceiptTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.store.close()
         self.temporary.cleanup()
+
+    def test_owner_delivery_is_independent_of_review_and_generic_checks(self):
+        from economics import results
+
+        rows = []
+        for index, verdict in enumerate((None, "accepted", "needs-changes"), 1):
+            oid = f"fixture-outcome-{index}"
+            seq = index * 10
+            rows.extend([
+                receipt(seq, "outcome.started", oid),
+                receipt(seq + 1, "outcome.disposition", oid, disposition="satisfied"),
+                receipt(seq + 2, "timing.interval", oid, timing_type="task", task_id=f"fixture-task-{index}",
+                        start_at=f"2026-09-09T00:{seq}:00Z", end_at=f"2026-09-09T00:{seq + 1}:00Z",
+                        terminal_state="verified"),
+            ])
+            if verdict:
+                rows.append(receipt(seq + 3, "review.recorded", oid, verdict=verdict, acceptance_basis="human",
+                                    at="2026-09-10T00:00:00Z", note="CONTENT_SENTINEL"))
+        rows.extend([receipt(41, "outcome.disposition", "legacy", disposition="satisfied"),
+                     receipt(42, "check.result", "legacy", status="passed")])
+        write(self.receipts / "performance.jsonl", rows)
+        outcomes.ingest_receipt_roots(self.store, self.config, NOW)
+        public, local = outcomes.public_rows(self.store, as_of=NOW + dt.timedelta(days=2))
+        totals = results(public, True)
+        self.assertEqual(totals["performance"]["verified_delivered"], 3)
+        self.assertEqual(totals["performance"]["unknown"], 1)
+        self.assertEqual(totals["verified_delivered"], 1)  # original passing-check cohort
+        self.assertEqual(totals["human_accepted"], 1)
+        self.assertEqual({r["performance"]["date"] for r in public}, {"2026-09-09"})
+        self.assertEqual([r["performance"] for r in local if r["internal_outcome_id"] != "legacy"],
+                         [local[0]["performance"]] * 3)
+        self.assertNotIn("CONTENT_SENTINEL", json.dumps(public))
+
+    def test_owner_outcome_cohorts_reconcile_across_machine_reader_and_page(self):
+        import consumer
+        import economics
+        import metric_catalog
+        from tests.test_attention_ui import render_results
+
+        def boundary(seq, oid, start, end, state=None, **extra):
+            return receipt(seq, "timing.interval", oid, timing_type="task", task_id=f"private-task-{oid}",
+                           start_at=start, end_at=end, terminal_state=state, **extra)
+
+        day = "2026-09-09"
+        at = lambda minute: f"{day}T00:{minute:02d}:00Z"
+        rows = [
+            receipt(1, "outcome.started", "failed"),
+            boundary(2, "failed", at(1), at(2), "failed"),
+            receipt(3, "outcome.started", "repair", repair_of="failed"),
+            receipt(4, "check.result", "repair", status="failed"),
+            boundary(5, "repair", at(3), None),
+            receipt(6, "timing.interval", timing_type="run", task_id="private-task-repair",
+                    attempt_id="private-attempt-a", start_at=at(3), end_at=at(4), terminal_state="failed"),
+            receipt(7, "timing.interval", timing_type="run", task_id="private-task-repair",
+                    attempt_id="private-attempt-b", start_at=at(4), end_at=at(5), terminal_state="succeeded"),
+            boundary(8, "repair", None, at(5), "verified"),
+            receipt(9, "outcome.started", "open"),
+            boundary(10, "open", at(9), None),
+            receipt(11, "outcome.started", "stopped"),
+            boundary(12, "stopped", at(11), at(12), "stopped"),
+            receipt(13, "outcome.started", "conflicting"),
+            boundary(14, "conflicting", at(13), at(14), "verified"),
+            boundary(15, "conflicting", at(13), at(15), "verified"),
+            receipt(16, "outcome.started", "unlinked"),
+            {**boundary(17, "unlinked", at(16), at(17), "verified"), "outcome_id": None},
+            receipt(18, "outcome.started", "unconfirmed", repair_of="missing-outcome"),
+            boundary(19, "unconfirmed", at(18), at(19), "verified"),
+            receipt(20, "review.recorded", "review-only", verdict="accepted", acceptance_basis="human"),
+            receipt(21, "outcome.started", "reversed"),
+            boundary(22, "reversed", at(22), at(21), "verified"),
+            receipt(23, "outcome.started", "ambiguous"),
+            boundary(24, "ambiguous", at(23), at(24), "verified"),
+            {**boundary(25, "ambiguous", at(23), at(24), "verified"), "task_id": "other-task"},
+        ]
+        write(self.receipts / "performance.jsonl", rows)
+        self.assertEqual(outcomes.ingest_receipt_roots(self.store, self.config, NOW)[0]["status"], "ok")
+        next_day = NOW + dt.timedelta(days=1)
+        project = Path(__file__).resolve().parents[1]
+        public, _ = outcomes.public_rows(self.store, as_of=next_day)
+        schema = json.loads((project / "data/schema/outcomes.schema.json").read_text())
+        for row in public:
+            self.assertEqual(observatory.validate_record(row, schema), [])
+        serialized = json.dumps(public)
+        self.assertNotIn("private-task", serialized)
+        self.assertNotIn("private-attempt", serialized)
+        expected = {
+            "status": "observed", "outcomes": 9, "verified_delivered": 2, "incomplete": 2, "failed": 1,
+            "repaired": 1, "unknown": 4, "attempts": 2, "failed_attempts": 1,
+            "attempts_observed": 1, "failed_attempts_observed": 1, "unverified_repairs": 1,
+            "gaps": {"clock_reversal": 1, "conflicting_boundary": 1, "conflicting_delivery_link": 1,
+                     "missing_delivery_link": 1, "missing_boundary": 1, "stopped": 1},
+        }
+        # Review the repair on a later day, after its closed outcome cohort.
+        write(self.receipts / "review.jsonl", [receipt(26, "review.recorded", "repair", verdict="needs-changes",
+                                                       acceptance_basis="human", at="2026-09-10T00:10:00Z")])
+        outcomes.ingest_receipt_roots(self.store, self.config, next_day)
+        from tests.test_economics import PROJECT_ROOT
+
+        shutil.copytree(PROJECT_ROOT / "data/schema", self.root / "data/schema")
+        history = self.root / "data/history"
+        history.mkdir()
+        closed = history / f"global-{day}.json"
+        closed.write_bytes(b'{"rollups": []}\n')
+        state = self.root / "state"
+        snapshot = economics._consumer_snapshot(self.store, self.root, state, next_day)
+        observatory.write_machine_layers(self.root, state, snapshot, metric_catalog.catalog_rows())
+        self.assertEqual(closed.read_bytes(), b'{"rollups": []}\n')
+        manifest = json.loads((self.root / "data/machine/MANIFEST.json").read_text())
+        entry = next(row for row in manifest["datasets"] if row["dataset"] == "outcomes")
+        self.assertEqual(entry["path"], "data/machine/outcomes.jsonl")
+        self.assertEqual(entry["schema"], "data/schema/outcomes.schema.json")
+        self.assertEqual(entry["performance_coverage"], {"from": day, "to": day})
+        machine = (self.root / entry["path"]).read_bytes()
+        self.assertEqual(hashlib.sha256(machine).hexdigest(), entry["sha256"])
+        self.assertNotIn(b"private-task", machine)
+        self.assertNotIn(b"private-attempt", machine)
+        self.assertEqual(snapshot["metrics"]["observatory"]["reconciliation"]["status"], "ok")
+        inconsistent = json.loads(json.dumps(snapshot))
+        inconsistent["metrics"]["economics"]["outcomes"].pop()
+        with self.assertRaisesRegex(observatory.ObservatoryError, "store_envelope_machine_reconciliation_failed"):
+            observatory.write_machine_layers(self.root, state, inconsistent, metric_catalog.catalog_rows())
+        self.assertEqual((self.root / entry["path"]).read_bytes(), machine)
+        page = metric_catalog.build_page_envelope(snapshot)
+        report = page["windows"]["7"]["investment_results"]
+        view = consumer.consumer_view(self.root, self.root / "state", {"days": 7}, now=next_day)
+        for performance in (economics.results([json.loads(line) for line in machine.splitlines()], True)["performance"],
+                            economics.results(public, True)["performance"], report["totals"]["results"]["performance"],
+                            view["quality"]["performance"], view["economics"]["report"]["totals"]["results"]["performance"],
+                            view["accounting"]["totals"]["outcomes"]["period"]["performance"]):
+            self.assertEqual(performance, expected)
+        self.assertEqual(sum(bucket["verified_delivered"] for bucket in report["trend"]), 2)
+        rendered = render_results(page, "7")
+        self.assertFalse(rendered["hidden"])
+        for label, count in (("Verified delivery", "2"), ("Incomplete outcomes", "2"),
+                             ("Failed outcomes", "1"), ("Verified repairs", "1"),
+                             ("Unknown outcomes", "4"), ("Observed attempts", "2")):
+            self.assertIn(f'class="label">{label}</span>', rendered["cards"])
+            self.assertRegex(rendered["cards"], rf"Explain {label}[^<]*>i</button></div><span class=\"value\">{count}<")
+        self.assertNotIn("Human accepted", rendered["cards"])
+        self.assertIn("1 no owner link", rendered["cards"])
+        self.assertTrue(rendered["helpOpened"])
+        self.assertIn("complete exact task interval", rendered["definition"])
+        empty = consumer.consumer_view(self.root, self.root / "state", {"days": 7}, now=next_day + dt.timedelta(days=8))
+        self.assertEqual(empty["economics"]["report"]["totals"]["results"]["performance"]["status"], "not-observed")
+        self.assertIsNone(empty["quality"]["performance"]["attempts"])
+        empty_page = metric_catalog.build_page_envelope(
+            economics._consumer_snapshot(self.store, self.root, self.root / "state", next_day + dt.timedelta(days=8)))
+        self.assertEqual(render_results(empty_page, "7")["cards"], "")
+        self.assertTrue(render_results(empty_page, "7")["hidden"])
+        self.assertTrue(any(row["review_verdict"] == "needs-changes" for row in
+                            outcomes.public_rows(self.store, as_of=next_day)[0]))
 
     def test_quality_uses_explicit_verdicts_deduplicates_tools_and_excludes_prose(self):
         import outcome_quality

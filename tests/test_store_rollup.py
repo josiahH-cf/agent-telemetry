@@ -146,7 +146,8 @@ class VersionTests(unittest.TestCase):
             finally:
                 migrated.close()
             text, error = printed(project, state, fixture.SCOPES["reporting"])
-            self.assertEqual(text, EXPECTED["scopes"]["reporting"])
+            expected = EXPECTED["scopes"]["reporting"]
+            self.assertEqual(fixture.compatibility_bytes(expected, text), expected)
             self.assertEqual(error, "")
 
 

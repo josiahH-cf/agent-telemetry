@@ -1,6 +1,7 @@
 """Read-only comparable outcome measurements over the private canonical store.
 
-Receipt metadata owns acceptance and interventions; provider tables own usage.
+Task-owner timing receipts establish verified outcomes. Operational receipts
+retain reviews and interventions. Provider tables own usage.
 An exact session join is insufficient to divide a shared session's lifetime cost.
 """
 from __future__ import annotations
@@ -8,13 +9,15 @@ from __future__ import annotations
 import json
 import hashlib
 import secrets
-from collections import defaultdict
+from collections import Counter, defaultdict
+import datetime as dt
 from itertools import repeat
 from operator import itemgetter
 
 import usage
 import observatory
 import outcomes
+import execution_timing
 
 
 def _seconds(start, end):
@@ -180,13 +183,106 @@ def _read_receipts(connection):
     return by_outcome, native_owners
 
 
+def performance_rows(connection, as_of=None):
+    """One sanitized classification per existing outcome, traceable to the task owner."""
+    as_of = as_of or dt.datetime.now(dt.timezone.utc)
+    return read_memo(connection, ('outcome_performance', as_of),
+                     lambda: _performance_rows(connection, as_of))
+
+
+def _performance_rows(connection, as_of):
+    evidence = execution_timing.owner_outcomes(connection, as_of)
+    by_outcome = _receipts(connection)[0]
+    measured = {}
+    for oid, rows in by_outcome.items():
+        observed = [(at, r) for r in rows if (at := _performance_receipt_at(r, as_of)) is not None]
+        if not observed:
+            continue
+        producers = {r['producer'] for _, r in observed}
+        owner = next(iter(producers)) if len(producers) == 1 else None
+        task = evidence.get((owner, oid), {})
+        start, end = task.get('start'), task.get('end')
+        reason = task.get('issue')
+        status = 'unknown'
+        if not task:
+            reason = 'missing_delivery_link' if owner else 'conflicting_delivery_link'
+        elif reason is None:
+            if start is None or end is None:
+                status, reason = 'incomplete', 'missing_boundary'
+            elif task['state'] == 'stopped':
+                status, reason = 'incomplete', 'stopped'
+            else:
+                status = 'delivered' if task['state'] == 'verified' else 'failed'
+        repairs = {r['repair_of'] for _, r in observed if r.get('repair_of') and r.get('linkage') == 'exact'}
+        repair_gap = False
+        if status == 'delivered' and repairs:
+            for target in repairs - {oid}:
+                prior = evidence.get((owner, target), {})
+                if (prior.get('state') == 'failed' and not prior['issue']
+                        and prior['start'] is not None and prior['end'] <= start
+                        and {r['producer'] for r in by_outcome.get(target, ()) if _performance_receipt_at(r, as_of)} == {owner}):
+                    status = 'repaired'
+                    break
+            repair_gap = status != 'repaired'
+        anchor = (end or start) if status != 'unknown' else None
+        measured[oid] = {
+            'status': status, 'reason': reason, 'date': (anchor or max(at for at, _ in observed)).date().isoformat(),
+            'attempts': task.get('attempts'), 'failed_attempts': task.get('failed_attempts'), 'repair_gap': repair_gap,
+        }
+    return measured
+
+
+def _performance_receipt_at(row, as_of):
+    if row['kind'] == 'review.recorded':
+        return None
+    at = usage.parse_timestamp(row['at'])
+    return at if at is not None and at <= as_of else None
+
+
+def _performance_project(rows, as_of):
+    projects = {r['project_id'] for r in rows if r.get('project_id') and _performance_receipt_at(r, as_of)}
+    return next(iter(projects)) if len(projects) == 1 else None
+
+
+def performance_summary(rows):
+    """Aggregate machine classifications. Repaired delivery is part of verified delivery."""
+    rows = [row for row in rows if row is not None]
+    states = Counter(row['status'] for row in rows)
+    attempts = [row['attempts'] for row in rows if row['attempts'] is not None]
+    failures = [row['failed_attempts'] for row in rows if row['failed_attempts'] is not None]
+    return {
+        'status': 'observed' if rows else 'not-observed', 'outcomes': len(rows),
+        'verified_delivered': states['delivered'] + states['repaired'],
+        'incomplete': states['incomplete'], 'failed': states['failed'], 'repaired': states['repaired'],
+        'unknown': states['unknown'], 'attempts': sum(attempts) if attempts else None,
+        'attempts_observed': len(attempts), 'failed_attempts': sum(failures) if failures else None,
+        'failed_attempts_observed': len(failures),
+        'gaps': dict(sorted(Counter(row['reason'] for row in rows if row['reason']).items())),
+        'unverified_repairs': sum(row['repair_gap'] for row in rows),
+    }
+
+
 def quality_view(connection, *, project_id=None, days=None, now=None):
     """One receipt-backed row per outcome, plus compact comparable-class totals.
 
 No scan, provider call, prompt body or source path is returned. The receipt
 range bounds elapsed/wait evidence; it is not a human-attention measurement.
 """
-    return _quality(_selected_items(_all_outcome_items(connection), project_id=project_id, days=days, now=now))
+    now = now or dt.datetime.now(dt.timezone.utc)
+    legacy = _quality(_selected_items(_all_outcome_items(connection), project_id=project_id, days=days, now=now))
+    facts = performance_rows(connection, now)
+    from_day = (now.astimezone(dt.timezone.utc).date() - dt.timedelta(days=days - 1)).isoformat() if days else None
+    active = []
+    for oid, rows in _receipts(connection)[0].items():
+        fact = facts.get(oid)
+        if fact is None or (from_day is not None and fact['date'] < from_day):
+            continue
+        if not project_id or _performance_project(rows, now) == project_id:
+            active.append({'outcome_id': oid, **fact})
+    for row in legacy['outcomes']:
+        row['performance'] = facts.get(row['outcome_id'])
+    active.sort(key=lambda row: (row['date'], row['outcome_id']), reverse=True)
+    return {**legacy, 'performance': performance_summary(active), 'performance_outcomes': active[:100]}
 
 
 def _all_outcome_items(connection):
@@ -380,6 +476,7 @@ SHARE_DENOMINATORS = {
     'dollar_share': 'priced API-equivalent dollars in the selected period; unpriced tokens and dollars not split at this scope are excluded',
 }
 ACCOUNTING_METRICS = {'tokens': 'workspace_accounting_tokens', 'allocation': 'run_usage_allocation', 'token_share': 'contribution_share', 'dollar_share': 'contribution_share',
+                      'performance': 'outcome_verified_delivery',
                       'acceptance_rate': 'review_acceptance_rate', 'tokens_per_delivered': 'cohort_tokens_per_delivered_outcome', 'human_accepted': 'successor_human_acceptance',
                       'repairs': 'successor_effort_and_repairs', 'run_wait_seconds': 'successor_effort_and_repairs'}
 ACCOUNTING_BASIS = ('A workspace total is the union of its attributed measurements: exact run portions and whole exclusive sessions follow the run\'s '
@@ -820,7 +917,7 @@ def _metrics(cells, totals=None):
     return value
 
 
-def _measures(items):
+def _measures(items, active_items=None):
     known = lambda key: [i[key] for i in items if i.get(key) is not None]
     total = lambda key: sum(known(key)) if known(key) else None
     delivered = sum(bool(i['delivered']) for i in items)
@@ -831,6 +928,7 @@ def _measures(items):
     contexts = {(i['outcome_kind'], i['workflow_identity'], i['model'], i['policy_revision']) for i in items}
     tokens = sum(i['attributed_tokens'] for i in attributed)
     return {
+        'performance': performance_summary(i['performance'] for i in (items if active_items is None else active_items)),
         'outcomes': len(items), 'delivered': delivered,
         'human_accepted': sum(bool(i['delivered']) and i['verdict'] == 'accepted' and i['acceptance_basis'] == 'human' for i in items),
         'needs_changes': sum(i['verdict'] == 'needs-changes' for i in items), 'reviewed': reviewed,
@@ -861,7 +959,8 @@ def _run_usage(items, sessions, requested):
         bound = [sessions.get((s['vendor'], s['session_id'])) or {} for s in item['sessions']]
         observed = all(s.get('status') == 'observed' for s in bound)
         entry = {k: item.get(k) for k in ('outcome_id', 'project_id', 'group', 'allocation', 'attempts', 'repair_of', 'delivered', 'verdict', 'acceptance_basis', 'feedback_count', 'repairs', 'human_interventions', 'interventions_by_origin', 'authenticated_human_intents', 'last_at')}
-        entry.update(tokens=item['attributed_tokens'] if item['allocation'] in ('exact', 'partial') else None,
+        entry.update(performance=item['performance'],
+                     tokens=item['attributed_tokens'] if item['allocation'] in ('exact', 'partial') else None,
                      session_tokens=sum(s['tokens'] for s in bound) if observed else None, sessions=item['sessions'],
                      api_equivalent_cost_usd=None, unpriced_tokens=None, token_classes=None, pricing='unknown')
         if item['allocation'] == 'exact' and observed and all(s.get('allocation') == 'exclusive-session' for s in bound):
@@ -878,7 +977,8 @@ def _run_usage(items, sessions, requested):
     return out
 
 
-def accounting_view(connection, *, reporting=None, days=None, now=None, registry=None, attention=(), coverage=None, detail=None, run_outcomes=None, managed=None):
+def accounting_view(connection, *, reporting=None, days=None, now=None, registry=None, attention=(), coverage=None,
+                    detail=None, run_outcomes=None, managed=None, performance_as_of=None):
     import datetime as dt
     import portfolio
     now = now or dt.datetime.now(dt.timezone.utc)
@@ -919,7 +1019,10 @@ def accounting_view(connection, *, reporting=None, days=None, now=None, registry
     # The preceding equal-length window, for change statements over the same definitions.
     previous_cells, previous_bounds = (None, None) if bounds['from_day'] is None else _cells(connection, days, now - dt.timedelta(days=bounds['days']), sessions, repo_candidates, project_candidate)
     # Fresh copies: this view adds fields to each item, and the read shares the items themselves.
-    items = [dict(item) for item in _all_outcome_items(connection)]
+    performance_as_of = performance_as_of or now
+    active_facts = performance_rows(connection, performance_as_of)
+    receipt_rows = _receipts(connection)[0]
+    items = [dict(item, performance=active_facts.get(item['outcome_id'])) for item in _all_outcome_items(connection)]
     facts = _run_facts(connection)
     for item in items:
         attempt_ids, bindings, item['repair_of'], pairs = facts[item['outcome_id']]
@@ -947,6 +1050,8 @@ def accounting_view(connection, *, reporting=None, days=None, now=None, registry
         item['sessions'] = [{'vendor': v, 'session_id': sid, 'allocation': (sessions.get((v, sid)) or {}).get('allocation', 'unknown'), 'tokens': measured_share((v, sid)), 'session_tokens': (sessions.get((v, sid)) or {}).get('tokens')} for v, sid in pairs]
         owner = project_candidate(item['project_id'])
         item['group'] = owner[1] if owner[0] == 'group' else None
+        active_project = _performance_project(receipt_rows[item['outcome_id']], performance_as_of)
+        item['_performance_group'] = project_candidate(active_project)[1] if active_project is not None else None
 
     group_keys = set((reporting or {}).get('projects', {}).values()) | {g for entry in (reporting or {}).get('repositories', []) for g in entry['groups']}
     group_keys |= {c['owner'][1] for c in period_cells + lifetime_cells + (previous_cells or []) if c['owner'][0] == 'group'}
@@ -965,8 +1070,12 @@ def accounting_view(connection, *, reporting=None, days=None, now=None, registry
     def in_period(day, period):
         return day and period and (period['from_day'] is None or day >= period['from_day']) and day <= period['to_day']
 
-    def period_measures(members, period):
-        return _measures([i for i in members if in_period(i['last_at'][:10], period)]) if period else None
+    def period_measures(members, period, active_members=None):
+        if period is None:
+            return None
+        active_members = members if active_members is None else active_members
+        return _measures([i for i in members if in_period(i['last_at'][:10], period)],
+                         [i for i in active_members if i['performance'] and in_period(i['performance']['date'], period)])
 
     def timed(intervals, period):
         selected_intervals = [i for i in intervals if in_period(i.get('day'), period)]
@@ -986,12 +1095,13 @@ def accounting_view(connection, *, reporting=None, days=None, now=None, registry
     for key in sorted(group_keys) if reporting else []:
         mine = lambda cells: [c for c in cells if c['owner'] == ('group', key)]
         members = [i for i in items if i['group'] == key]
+        active_members = [i for i in items if i['_performance_group'] == key]
         recorded = attention_by_owner.get(('group', key), [])
         groups.append({'key': key, 'period': _metrics(mine(period_cells), totals['period']), 'lifetime': _metrics(mine(lifetime_cells), totals['lifetime']),
                        'previous': _metrics(mine(previous_cells), totals['previous']) if previous_cells is not None else None,
-                       'outcomes': _measures(members),
-                       'outcomes_period': period_measures(members, bounds),
-                       'outcomes_previous': period_measures(members, previous_bounds),
+                       'outcomes': _measures(members, active_members),
+                       'outcomes_period': period_measures(members, bounds, active_members),
+                       'outcomes_previous': period_measures(members, previous_bounds, active_members),
                        'attention': timed(recorded, bounds), 'attention_previous': timed(recorded, previous_bounds),
                        'attention_lifetime': timed(recorded, lifetime_bounds)})
 
@@ -1027,12 +1137,13 @@ def accounting_view(connection, *, reporting=None, days=None, now=None, registry
     if unobserved:
         gaps.append({'source': 'managed-sessions', 'status': 'not-observed', 'count': unobserved, 'detail_code': 'bound_native_session_without_measurement'})
     shared_items = [i for i in items if i['group'] is None]
+    shared_active = [i for i in items if i['_performance_group'] is None]
     shared_attention = [i for owner, intervals in attention_by_owner.items() if owner[0] != 'group' for i in intervals]
     return {**base, 'status': 'current', 'period': bounds, 'groups': groups,
             'shared': {'period': shared(period_cells, totals['period']), 'lifetime': shared(lifetime_cells, totals['lifetime']),
                        'previous': shared(previous_cells, totals['previous']) if previous_cells is not None else None,
-                       'outcomes_period': period_measures(shared_items, bounds), 'outcomes_previous': period_measures(shared_items, previous_bounds),
-                       'outcomes_lifetime': period_measures(shared_items, lifetime_bounds),
+                       'outcomes_period': period_measures(shared_items, bounds, shared_active), 'outcomes_previous': period_measures(shared_items, previous_bounds, shared_active),
+                       'outcomes_lifetime': period_measures(shared_items, lifetime_bounds, shared_active),
                        'attention': timed(shared_attention, bounds), 'attention_previous': timed(shared_attention, previous_bounds),
                        'attention_lifetime': timed(shared_attention, lifetime_bounds)},
             'previous_period': previous_bounds, 'run_usage': _run_usage(items, sessions, run_outcomes),
@@ -1102,7 +1213,7 @@ def _attempt(attempt_id, rows):
             'native_sessions': len({(r['vendor'], r['native_session_id']) for r in rows if r.get('vendor') and r.get('native_session_id')})}
 
 
-def feature_history_view(connection, request):
+def feature_history_view(connection, request, *, performance_at=None):
     """Prior attempts, interventions, failures and results for requested features or milestones.
 
     Consumption is counted once: a session owned only by one feature's outcomes belongs to that
@@ -1120,6 +1231,7 @@ def feature_history_view(connection, request):
     if not features and not milestones:
         return {**base, 'status': 'not-requested'}
     by_outcome, native_owners = _receipts(connection)
+    active = performance_rows(connection, performance_at) if performance_at is not None else {}
     lineage = {}
     for oid, rows in by_outcome.items():
         for r in rows:
@@ -1173,6 +1285,9 @@ def feature_history_view(connection, request):
                                             'acceptance': 'human-accepted' if accepted else 'needs-changes' if review.get('verdict') == 'needs-changes'
                                             else 'review-without-human-basis' if review else 'not-reviewed'},
                                  'usage': {'attribution': 'exclusive-feature-sessions', **_session_usage(connection, exclusive.get(feature, set()))}})
+            if performance_at is not None:
+                feature_rows[-1]['result']['performance'] = performance_summary(
+                    active.get(oid) for oid, f in members.items() if f == feature)
         exclusive_total = _session_usage(connection, set().union(*exclusive.values()) if exclusive else set())
         shared_across = _session_usage(connection, across)
         shared_outside = _session_usage(connection, outside)

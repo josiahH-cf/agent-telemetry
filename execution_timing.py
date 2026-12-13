@@ -120,6 +120,10 @@ def receipt_metadata(record: dict[str, Any]) -> dict[str, Any]:
         value = safe_dimension(record.get(key))
         if value is not None:
             clean[key] = value
+    # An optional task-owner join is separate from the timing boundary.
+    outcome_id = record.get("outcome_id")
+    if kind == "task" and isinstance(outcome_id, str) and IDENTIFIER.fullmatch(outcome_id):
+        clean["outcome_id"] = outcome_id
     return clean
 
 
@@ -201,20 +205,69 @@ def _resolve_parts(events):
             "conflicting_boundary" if conflict else None, dimensions)
 
 
-def _receipt_observations(connection: sqlite3.Connection, as_of: dt.datetime):
-    if not has_table(connection, "execution_timing_receipts"):
-        return
+def _receipt_groups(connection: sqlite3.Connection, as_of: dt.datetime):
+    import observatory
+
+    return observatory.read_memo(connection, ("timing_receipts", as_of),
+                                 lambda: _read_receipt_groups(connection, as_of))
+
+
+def _read_receipt_groups(connection: sqlite3.Connection, as_of: dt.datetime):
+    import observatory
+
     grouped = defaultdict(list)
+    if not observatory.has_table(connection, "execution_timing_receipts"):
+        return grouped
     events = connection.execute("""
         SELECT producer, event_id, payload FROM execution_timing_receipts ORDER BY producer, event_id
     """)
     for (producer, _), variants in groupby(events, key=lambda row: (row[0], row[1])):
         records = [json.loads(row[2]) for row in variants]
         records = [record for record in records if instant(record["at"]) <= as_of]
+        # Redelivery can add the optional join without changing the timing evidence.
+        distinct = {json.dumps({k: v for k, v in row.items() if k != "outcome_id"}, sort_keys=True)
+                    for row in records} if len(records) > 1 else ()
         for record in records:
             key = (producer, record["task_id"], record.get("attempt_id"),
                    record["timing_type"], record.get("interval_id"))
-            grouped[key].append((record, len(records) > 1))
+            grouped[key].append((record, len(distinct) > 1))
+    return grouped
+
+
+def owner_outcomes(connection: sqlite3.Connection, as_of: dt.datetime) -> dict:
+    """Private task-owner links with the same checked boundaries as the timing report."""
+    grouped = _receipt_groups(connection, as_of)
+    attempts = defaultdict(list)
+    linked = defaultdict(list)
+    for (producer, task, attempt, kind, _), events in grouped.items():
+        if kind not in ("task", "run"):
+            continue
+        start, end, state, issue, _ = _resolve_parts(events)
+        if (start is not None and start > as_of) or (end is not None and end > as_of):
+            continue
+        if kind == "run":
+            if start is not None and issue is None and (end is None or start <= end):
+                attempts[producer, task].append(state if end is not None else None)
+            continue
+        identities = {row["outcome_id"] for row, _ in events if "outcome_id" in row}
+        for outcome_id in identities:
+            linked[producer, outcome_id].append((task, start, end, state, issue, len(identities) > 1))
+    result = {}
+    for key, tasks in linked.items():
+        if len(tasks) != 1 or tasks[0][-1]:
+            result[key] = {"issue": "conflicting_delivery_link"}
+            continue
+        task, start, end, state, issue, _ = tasks[0]
+        runs = attempts[key[0], task]
+        result[key] = {"start": start, "end": end, "state": state,
+                       "issue": issue or ("clock_reversal" if start and end and end < start else None),
+                       "attempts": len(runs) if runs else None,
+                       "failed_attempts": runs.count("failed") if any(runs) else None}
+    return result
+
+
+def _receipt_observations(connection: sqlite3.Connection, as_of: dt.datetime):
+    grouped = _receipt_groups(connection, as_of)
     components = defaultdict(list)
     for (producer, task, attempt, kind, _), events in grouped.items():
         start, end, state, issue, dimensions = _resolve_parts(events)

@@ -282,6 +282,27 @@ def printed(project: Path, state: Path, scope: dict[str, object]) -> tuple[str, 
     return json.dumps(view, sort_keys=True, separators=(",", ":"), ensure_ascii=True), error.getvalue()
 
 
+def compatibility_bytes(expected: str, observed: str) -> str:
+    """Compare the original snapshot after projecting out the named OA14 additions."""
+    def project(before, after):
+        if isinstance(before, dict) and isinstance(after, dict):
+            additions = {"performance", "performance_outcomes", "performance_attribution"}
+            if {"from", "to", "code_revisions"}.issubset(before):
+                additions.update(("verified_delivered", "incomplete", "failed", "repaired", "unknown"))
+            if before.get("contract") == "weekly-attention-account-v1":
+                # Current advice is tested separately against owner outcomes, not legacy review evidence.
+                after = {**after, **{key: before[key] for key in ("next_adjustment", "other_adjustments", "unavailable")
+                                     if key in after}}
+            return {key: project(before.get(key), value) for key, value in after.items()
+                    if key in before or key not in additions}
+        if isinstance(before, list) and isinstance(after, list) and len(before) == len(after):
+            return [project(old, new) for old, new in zip(before, after)]
+        return after
+
+    return json.dumps(project(json.loads(expected), json.loads(observed)), sort_keys=True,
+                      separators=(",", ":"), ensure_ascii=True)
+
+
 def first_difference(left: object, right: object, path: str = "$") -> str | None:
     if type(left) is not type(right):
         return path
@@ -314,6 +335,7 @@ class FixtureStore(unittest.TestCase):
 
     def assertParity(self, name: str, text: str) -> None:
         expected = EXPECTED["scopes"][name]
+        text = compatibility_bytes(expected, text)
         if text != expected:
             self.fail(f"{name}: first differing key path {first_difference(json.loads(expected), json.loads(text))}")
 

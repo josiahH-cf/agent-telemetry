@@ -27,9 +27,25 @@
   "properties": {
     "project_id": {"type": ["string", "null"], "description": "Additive stable projects.project_code join; null for shared/unattributed outcomes."},
     "project_attribution": {"type": "string", "enum": ["exact", "correlated", "shared", "unattributed"]},
-    "delivered": {"type": "boolean"},
-    "review_verdict": {"type": ["string", "null"], "enum": ["accepted", "needs-changes", null]},
-    "acceptance_basis": {"type": ["string", "null"], "enum": ["human", "review-recorded", null]},
+    "delivered": {"type": "boolean", "description": "Legacy producer disposition: at least one satisfied event."},
+    "review_verdict": {"type": ["string", "null"], "enum": ["accepted", "needs-changes", null], "description": "Historical and operational latest explicit review verdict, independent of delivery verification."},
+    "acceptance_basis": {"type": ["string", "null"], "enum": ["human", "review-recorded", null], "description": "Historical and operational basis of the latest explicit review."},
+    "performance": {
+      "type": "object",
+      "description": "Owner-declared task outcome. Repaired is a verified delivery and requires an exact link to an earlier failed task. Absence indicates an older row or no non-review observation.",
+      "additionalProperties": false,
+      "required": ["status", "reason", "date", "attempts", "failed_attempts", "repair_gap", "project_id", "project_attribution"],
+      "properties": {
+        "status": {"type": "string", "enum": ["delivered", "incomplete", "failed", "repaired", "unknown"]},
+        "reason": {"type": ["string", "null"], "enum": [null, "missing_delivery_link", "conflicting_delivery_link", "conflicting_boundary", "missing_boundary", "clock_reversal", "stopped"]},
+        "date": {"type": "string", "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}"},
+        "attempts": {"type": ["integer", "null"], "minimum": 0},
+        "failed_attempts": {"type": ["integer", "null"], "minimum": 0},
+        "repair_gap": {"type": "boolean"},
+        "project_id": {"type": ["string", "null"]},
+        "project_attribution": {"type": "string", "enum": ["exact", "correlated", "shared", "unattributed"]}
+      }
+    },
     "attempts": {"type": ["integer", "null"], "minimum": 0},
     "attempt_basis": {"type": "string", "enum": ["explicit_attempt_ids", "session_bindings", "complete_refinement_capture", "not_observed"]},
     "repairs": {"type": ["integer", "null"], "minimum": 0},

@@ -9,8 +9,9 @@ directories, or private project mappings.
 The fixed **Usage left · Claude & Codex** bubble opens current provider allowance
 windows, remaining percentages, resets and observation ages. An optional
 attention-economics ledger remains in the main page. The investment report adds
-closed-period comparisons of recorded attention, API-equivalent cost, delivery,
-explicit review, repair, checks and configured Git change metadata. Dated private
+closed-period comparisons of recorded attention, API-equivalent cost, verified
+delivery, incomplete and failed work, verified repairs, evidence gaps and
+configured Git change metadata. Dated private
 goals and cash entries remain separate from measurements; see
 [Attention Economics and its local interface](docs/ATTENTION_ECONOMICS.md).
 Capacity uses already

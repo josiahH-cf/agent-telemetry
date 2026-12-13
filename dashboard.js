@@ -149,7 +149,7 @@ const AgentTelemetryUI = (() => {
     const report = value.investment_results || {};
     return {
       attention:!blocked && (hasRecords || hasDropoff),
-      results:numericValue((report.totals || {}).results?.outcomes) > 0
+      results:numericValue(report.totals?.results?.performance?.outcomes ?? report.totals?.results?.outcomes) > 0
         || numericValue((report.totals || {}).code?.revisions) > 0,
       loop:numericValue((value.outcomes || {}).rounds) > 0
         || (Array.isArray(value.top_specs) && value.top_specs.length > 0),
@@ -160,19 +160,22 @@ const AgentTelemetryUI = (() => {
     // Denominators, coverage and association for the closed-period results cards, as plain text.
     const report = reportValue || {};
     const totals = report.totals || {};
-    const results = totals.results || {};
-    const attribution = totals.attribution || {};
+    const results = totals.results?.performance || {};
+    const attribution = totals.performance_attribution || {};
     const code = (report.coverage || {}).code || {};
     const count = value => Number.isFinite(numericValue(value)) ? numericValue(value) : null;
     const integer = value => new Intl.NumberFormat("en-US", {maximumFractionDigits:0}).format(value);
     const dollars = value => new Intl.NumberFormat("en-US", {style:"currency", currency:"USD", maximumFractionDigits:2}).format(value);
     const tokens = value => new Intl.NumberFormat("en-US", {maximumFractionDigits:1, notation:"compact"}).format(value);
     const outcomes = count(results.outcomes);
-    const reviewed = count(results.reviewed);
-    const unreviewed = count(results.delivered_unreviewed);
-    const observedChecks = count(results.verification_observed);
-    const passed = count(results.checks_passed);
-    const failed = count(results.checks_failed);
+    const failedAttempts = count(results.failed_attempts);
+    const gapLabels = {
+      missing_delivery_link:"no owner link", conflicting_delivery_link:"conflicting owner links",
+      conflicting_boundary:"conflicting boundaries", missing_boundary:"missing boundaries",
+      clock_reversal:"reversed boundaries", stopped:"stopped"
+    };
+    const gaps = keys => keys.filter(key => count(results.gaps?.[key]) > 0)
+      .map(key => `${integer(results.gaps[key])} ${gapLabels[key]}`).join(" · ");
     const shared = count((report.shared || {}).api_equivalent_cost_usd);
     const unpriced = count(totals.unpriced_tokens);
     const sources = count(code.sources);
@@ -184,12 +187,14 @@ const AgentTelemetryUI = (() => {
     const codeDetail = [sources > 0 && current !== null && current < sources ? `${integer(current)} of ${integer(sources)} Git sources current` : "",
       resumed > 0 ? `${integer(resumed)} history rewrite${resumed === 1 ? "" : "s"} resumed` : ""].filter(Boolean).join(" · ");
     return {
-      outcomes, linked, reviewed, observedChecks,
+      outcomes, linked, results,
       investment,
-      delivered:outcomes === null ? "" : `of ${integer(outcomes)} recorded${reviewed !== null ? ` · ${integer(reviewed)} reviewed` : ""}`,
+      delivered:outcomes > 0 ? `of ${integer(outcomes)} recorded` : "",
       association:outcomes === null ? "" : `of ${integer(outcomes)} recorded · the rest Shared / unassigned`,
-      accepted:reviewed > 0 ? `of ${integer(reviewed)} reviewed${unreviewed !== null ? ` · ${integer(unreviewed)} delivered unreviewed` : ""}` : "",
-      verified:observedChecks > 0 ? `of ${integer(observedChecks)} with check evidence${passed !== null && failed !== null ? ` · ${integer(passed)} passed / ${integer(failed)} failed checks` : ""}` : "",
+      incomplete:gaps(["missing_boundary", "stopped"]),
+      unknown:gaps(["missing_delivery_link", "conflicting_delivery_link", "conflicting_boundary", "clock_reversal"]),
+      repair:count(results.unverified_repairs) > 0 ? `${integer(results.unverified_repairs)} repair links unverified` : "",
+      attempts:outcomes > 0 ? `${integer(results.attempts_observed)} of ${integer(outcomes)} outcomes have attempt evidence · ${failedAttempts === null ? "failed attempts unknown" : `${integer(failedAttempts)} failed across ${integer(results.failed_attempts_observed)} outcomes with terminal attempts`}` : "",
       code:codeDetail,
     };
   }
@@ -280,8 +285,12 @@ const AgentTelemetryUI = (() => {
     const compatibleWindow = (reference, value) => {
       if (!reference || !value) return false;
       // Timing is additive and its exclusion reason keys can change with the sample.
-      const {execution_timing: _timing, ...existing} = reference;
+      const {execution_timing: _timing, investment_results: investment, ...existing} = reference;
+      const currentPerformance = investment?.totals?.results?.performance;
+      const candidatePerformance = value.investment_results?.totals?.results?.performance;
       return compatibleShape(existing, value)
+        && (investment === undefined || compatibleShape(stableInvestment(investment), stableInvestment(value.investment_results)))
+        && ((currentPerformance === undefined && candidatePerformance === undefined) || validOutcomePerformance(candidatePerformance))
         && (value.execution_timing === undefined || validTimingReport(value.execution_timing));
     };
     const valid = candidate.payload_kind === "bounded_page_envelope"
@@ -303,6 +312,33 @@ const AgentTelemetryUI = (() => {
     if (currentGenerated === null || candidateGenerated > currentGenerated) return "newer";
     if (candidateGenerated === currentGenerated) return "unchanged";
     return "older";
+  }
+
+  function stableInvestment(report) {
+    if (!report || typeof report !== "object" || Array.isArray(report)) return report;
+    const {totals, previous, shared: _shared, ...rest} = report;
+    const withoutCounts = value => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+      const {attribution: _attribution, performance_attribution: _performance, results, ...fields} = value;
+      if (!results || typeof results !== "object" || Array.isArray(results)) return {...fields, results};
+      const {performance: _summary, ...legacy} = results;
+      return {...fields, results:legacy};
+    };
+    return {...rest, totals:withoutCounts(totals), previous:withoutCounts(previous)};
+  }
+
+  function validOutcomePerformance(value) {
+    const count = number => Number.isSafeInteger(number) && number >= 0;
+    const states = ["verified_delivered", "incomplete", "failed", "unknown"];
+    return value && count(value.outcomes)
+      && value.status === (value.outcomes ? "observed" : "not-observed")
+      && [...states, "repaired", "attempts_observed", "failed_attempts_observed", "unverified_repairs"]
+        .every(key => count(value[key]))
+      && ["attempts", "failed_attempts"].every(key => value[key] === null || count(value[key]))
+      && states.reduce((total, key) => total + value[key], 0) === value.outcomes
+      && value.repaired <= value.verified_delivered
+      && value.gaps && typeof value.gaps === "object" && !Array.isArray(value.gaps)
+      && Object.values(value.gaps).every(count);
   }
 
   function telemetryRefreshUrl(baseURI, nowMillis, intervalMinutes = 1) {
@@ -742,19 +778,22 @@ if (typeof module === "object" && module.exports) module.exports = AgentTelemetr
     }
     const report = active.investment_results || {};
     const totals = report.totals || {};
-    const results = totals.results || {};
     const period = report.period || {};
     const change = (report.change || {}).values || {};
     const subscription = report.subscription || {};
     const context = resultsContext(report);
-    $("economics-period").innerHTML = `${esc(period.from)} → ${esc(period.to)} · closed UTC dates ${metricButton("economics_investment_results")} · period changes ${metricButton("economics_period_change")}`;
+    const evidence = context.outcomes === null ? " · owner outcome evidence unavailable" : "";
+    $("economics-period").innerHTML = `${esc(period.from)} → ${esc(period.to)} · closed UTC dates${evidence} ${metricButton("economics_investment_results")} · investment changes ${metricButton("economics_period_change")}`;
     $("economics-cards").innerHTML = [
       card("economics_api_equivalent_usd", fmt(numeric(totals.api_equivalent_cost_usd), "money"), esc(context.investment), changeText(change.api_equivalent_cost_usd, "money")),
       card("economics_attention_hours", attentionHours(numeric(totals.recorded_attention_hours)), "", changeText(change.recorded_attention_hours, "hours")),
-      card("economics_delivered", fmt(numeric(results.delivered)), esc(context.delivered), changeText(change.delivered)),
+      context.outcomes > 0 ? card("outcome_verified_delivery", fmt(numeric(context.results.verified_delivered)), esc(context.delivered)) : "",
       context.outcomes > 0 ? card("economics_project_association", fmt(context.linked), esc(context.association)) : "",
-      context.reviewed > 0 ? card("economics_accepted", fmt(numeric(results.human_accepted)), esc(context.accepted), changeText(change.human_accepted)) : "",
-      context.observedChecks > 0 ? card("economics_verified", fmt(numeric(results.verified_delivered)), esc(context.verified), changeText(change.verified_delivered)) : "",
+      context.outcomes > 0 ? card("outcome_incomplete", fmt(numeric(context.results.incomplete)), esc(context.incomplete)) : "",
+      context.outcomes > 0 ? card("outcome_failed", fmt(numeric(context.results.failed))) : "",
+      context.outcomes > 0 ? card("outcome_repaired", fmt(numeric(context.results.repaired)), esc(context.repair)) : "",
+      context.outcomes > 0 ? card("outcome_unknown", fmt(numeric(context.results.unknown)), esc(context.unknown)) : "",
+      context.outcomes > 0 ? card("outcome_attempts", context.results.attempts === null ? "Unknown" : fmt(numeric(context.results.attempts)), esc(context.attempts)) : "",
       card("economics_code_changes", fmt(numeric((totals.code || {}).revisions)), esc(context.code), changeText(change.revisions)),
       card("economics_subscription_estimate", fmt(numeric(subscription.estimate_usd), "money"), finite(subscription.covered_vendor_days) ? esc(`${full.format(subscription.covered_vendor_days)} covered · ${full.format(subscription.missing_vendor_days || 0)} missing vendor-days`) : ""),
     ].join("");

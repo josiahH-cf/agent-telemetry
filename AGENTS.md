@@ -73,6 +73,10 @@ hard-coding the current list.
   explicit mapping/full-revision evidence (`exact`), native-session repository
   association (`correlated`), conflicting projects (`shared`), and absent
   association (`unattributed`). Do not invent a project for a null key.
+- Active outcome counts use `outcomes.performance` and its UTC date and
+  project association. The task owner supplies the exact delivery boundary.
+  Historical disposition and review fields retain their existing semantics.
+  See [Outcome reporting](docs/OUTCOME_ADAPTER.md#verified-outcome-reporting).
 - `tests`, `publications`, and `incidents` are independently identified
   observations; do not invent a project join when their schemas provide none.
 - `host_os` is where the provider process ran (`wsl` or `windows`), not the

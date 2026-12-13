@@ -48,8 +48,9 @@ Implement in this order:
    refinement capture, timer incompleteness and mixed outcome cohorts. Preserve
    closed daily history and archived report/context versions. Add a compatible
    read-only consumer capability using the existing reporting-map interface.
-6. **Interface:** show investment alongside delivered, checked and reviewed
-   results, bounded project detail, comparisons and numeric code metadata.
+6. **Interface:** show investment alongside owner-verified delivery, unfinished
+   and failed work, verified repairs, evidence gaps, bounded project detail,
+   comparisons and numeric code metadata.
    Keep the dark/offline page, capacity bubble, scenario lab, prior measurements,
    fixed windows, six rows plus exact other, and at most 48 trend buckets.
 7. **Acceptance:** verify attribution unions/remainders, shared/unassigned totals,
@@ -63,8 +64,10 @@ Implement in this order:
 
 ## Interpretation
 
-Investment and recorded results are descriptive. Delivery is a producer's
-satisfied disposition; acceptance requires an explicit latest review verdict.
+Investment and recorded results are descriptive. Active performance uses the
+task owner's exact timing boundary and reports its own UTC outcome date.
+Operational review records and the original last-receipt cohorts remain
+accessible in the machine and consumer interfaces.
 Passing check evidence does not establish all tests, correctness or goal value.
 Elapsed receipt spans and waits are not human attention. A code revision or line
 count establishes a recorded change, not quality, usefulness or causality.
@@ -149,12 +152,15 @@ revision 1, a UTC effective date, and concrete provenance:
   "provenance": "Operator decision recorded locally",
   "status": "active", "goal": "An explicitly chosen project goal",
   "context": "Relevant private context",
-  "goal_metric": "human_accepted", "goal_target": 1
+  "goal_metric": "owner_verified_delivery", "goal_target": 1
 }
 ```
 
-Goal metric/target are optional. Supported measured targets are `delivered`,
-`human_accepted` and `verified_delivered`, for the displayed reporting period.
+Goal metric and target are optional. Use `owner_verified_delivery` for the
+count of independently verified deliveries, including verified repairs. An
+unmet threshold stays undetermined when outcome coverage includes unknowns. The
+existing `delivered`, `human_accepted` and `verified_delivered` identifiers
+retain their historical disposition, review and passing-check meanings.
 The assessment reports the observed count versus that explicit target; it never
 claims overall worth. Status is one of `planned`, `active`, `paused`, `completed`,
 `retired`, `unknown`. README purpose can supply sourced context; it cannot prove
@@ -278,13 +284,12 @@ Scope `{"days": 7, "weekly_account": true}` adds a private
 UTC week. It groups measured projects by their latest effective class (otherwise
 `unclassified`; Shared/Unassigned separate) and reports tokens, API-equivalent
 dollars, unpriced tokens, recorded timer seconds and results per class; enabling
-maintenance versus goal-execution investment; goal versus maintenance delivery
-and human acceptance; recorded repairs and needs-changes verdicts with
-avoidability unknown; recorded or unknown effort; interventions by trusted origin
+maintenance versus goal-execution investment; verified delivery, incomplete,
+failed and repaired outcomes with gaps; recorded or unknown effort; interventions by trusted origin
 with authenticated human intents; and operator context corrections. It names a
 `next_adjustment` and `other_adjustments` from fixed rules over that evidence
-(rebalance maintenance, classify projects, producer origin, record reviews,
-review rework, pricing coverage), and lists what is `unavailable`, always
+(rebalance maintenance, classify projects, producer origin, delivery evidence,
+pricing coverage), and lists what is `unavailable`, always
 including return on investment and human value. No timer, form or review is
 required; missing effort stays unknown, never inferred from tokens, runtime,
 latency or churn. The account is evidence for the operator's own judgement, not

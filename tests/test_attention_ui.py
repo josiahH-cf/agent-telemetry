@@ -30,6 +30,40 @@ def node_result(expression: str) -> object:
     return json.loads(completed.stdout)
 
 
+def render_results(page, window):
+    """Run the offline dashboard's normal render path with a small DOM fixture."""
+    node = shutil.which("node")
+    if not node:
+        raise unittest.SkipTest("node is unavailable")
+    script = """
+const nodes = new Map(), listeners = new Map();
+function element(id) {
+  if (!nodes.has(id)) nodes.set(id, {
+    dataset:{}, innerHTML:"", textContent:"", addEventListener(){},
+    replaceChildren(){ this.innerHTML = ""; }, querySelector(key){ return element(key); },
+    showModal(){ this.open = true; }
+  });
+  return nodes.get(id);
+}
+global.document = {getElementById:element, querySelectorAll:()=>[], querySelector:element,
+  addEventListener:(type, handler)=>listeners.set(type, handler)};
+global.window = {TELEMETRY:JSON.parse(require("fs").readFileSync(0,"utf8")),
+  location:{search:"?window=" + process.argv[1]}, addEventListener(){}, setTimeout(){}, setInterval(){}};
+require("./dashboard.js");
+const section = element("investment"), cards = element("economics-cards");
+const explain = {dataset:{explain:"outcome_verified_delivery"}};
+if (cards.innerHTML.includes('data-explain="outcome_verified_delivery"')) {
+  listeners.get("click")({target:{closest:selector=>selector === "[data-explain]" ? explain : null}});
+}
+console.log(JSON.stringify({hidden:section.hidden, cards:cards.innerHTML,
+  period:element("economics-period").innerHTML, definition:element("metric-dialog-body").innerHTML,
+  helpOpened:Boolean(element("metric-dialog").open)}));
+"""
+    completed = subprocess.run([node, "-e", script, window], cwd=PROJECT_ROOT, check=True,
+                               text=True, capture_output=True, input=json.dumps(page), timeout=10)
+    return json.loads(completed.stdout)
+
+
 class DashboardPresentationTests(unittest.TestCase):
     def test_activity_is_visible_before_optional_evidence_and_lifetime_totals(self) -> None:
         self.assertLess(INDEX.index('id="window-controls"'), INDEX.index('id="activity"'))
@@ -110,25 +144,46 @@ class PresentationHelperTests(unittest.TestCase):
         self.assertEqual(result['code'], dict(attention=False, results=True, loop=False))
         self.assertEqual(result['loop'], dict(attention=False, results=False, loop=True))
 
+    def test_refresh_accepts_changing_gaps_and_rejects_inconsistent_outcome_counts(self) -> None:
+        result = node_result("""(()=>{
+          const day = "2026-09-09";
+          const performance = {status:"observed",outcomes:1,verified_delivered:0,incomplete:0,failed:0,
+            unknown:1,repaired:0,attempts:null,failed_attempts:null,attempts_observed:0,
+            failed_attempts_observed:0,unverified_repairs:0,gaps:{missing_delivery_link:1}};
+          const view = (built, totals) => ({generated_at:day + built,payload_kind:"bounded_page_envelope",
+            schema_version:1,catalog:[],contract:{window_keys:["7"]},point_in_time:{},
+            windows:{"7":{investment_results:{totals,shared:null}}}});
+          const previous = view("T01:00:00Z", {results:{outcomes:1}});
+          const current = view("T02:00:00Z", {results:{outcomes:1, performance},performance_attribution:{exact:1}});
+          const repaired = {...performance,verified_delivered:1,repaired:1,unknown:0,gaps:{}};
+          const next = view("T03:00:00Z", {results:{outcomes:1,performance:repaired},performance_attribution:{shared:1}});
+          const invalid = view("T04:00:00Z", {results:{outcomes:1,performance:{...repaired,unknown:1}}});
+          const missing = view("T04:00:00Z", {results:{outcomes:1}});
+          return [ui.snapshotDecision(previous,current),ui.snapshotDecision(current,next),
+            ui.snapshotDecision(next,invalid),ui.snapshotDecision(next,missing)];
+        })()""")
+        self.assertEqual(result, ["newer", "newer", "invalid", "invalid"])
+
     def test_results_context_states_denominators_association_and_source_coverage(self) -> None:
-        report = {"totals": {"unpriced_tokens": 1500, "attribution": {"exact": 1, "correlated": 2, "shared": 1, "unattributed": 6},
-                             "results": {"outcomes": 10, "delivered": 8, "reviewed": 2, "delivered_unreviewed": 6, "verification_observed": 4, "checks_passed": 3, "checks_failed": 1}},
+        report = {"totals": {"unpriced_tokens": 1500, "performance_attribution": {"exact": 1, "correlated": 2},
+                             "results": {"outcomes": 8, "reviewed": 2, "performance": {
+                                 "outcomes": 10, "verified_delivered": 6, "unknown": 2, "incomplete": 1, "failed": 1,
+                                 "repaired": 1, "gaps": {"missing_delivery_link": 2, "stopped": 1},
+                                 "attempts_observed": 3, "failed_attempts": 1, "failed_attempts_observed": 2}}},
                   "shared": {"api_equivalent_cost_usd": 1234.5},
                   "coverage": {"code": {"sources": 7, "states": {"current": 3}, "rewrites_resumed": 2}}}
         result = node_result(f"ui.resultsContext({json.dumps(report)})")
-        self.assertEqual((result["outcomes"], result["linked"], result["reviewed"], result["observedChecks"]), (10, 3, 2, 4))
+        self.assertEqual((result["outcomes"], result["linked"]), (10, 3))
         self.assertEqual(result["investment"], "$1,234.50 Shared / unassigned · 1.5K tokens unpriced")
-        self.assertEqual(result["delivered"], "of 10 recorded · 2 reviewed")
+        self.assertEqual(result["delivered"], "of 10 recorded")
         self.assertEqual(result["association"], "of 10 recorded · the rest Shared / unassigned")
-        self.assertEqual(result["accepted"], "of 2 reviewed · 6 delivered unreviewed")
-        self.assertEqual(result["verified"], "of 4 with check evidence · 3 passed / 1 failed checks")
+        self.assertEqual(result["unknown"], "2 no owner link")
+        self.assertEqual(result["incomplete"], "1 stopped")
+        self.assertEqual(result["attempts"], "3 of 10 outcomes have attempt evidence · 1 failed across 2 outcomes with terminal attempts")
         self.assertEqual(result["code"], "3 of 7 Git sources current · 2 history rewrites resumed")
-        # Unobserved evidence produces no denominator text and no invented zero.
-        empty = node_result("ui.resultsContext({})")
-        self.assertEqual((empty["outcomes"], empty["linked"]), (None, None))
-        self.assertEqual({key: empty[key] for key in ("investment", "delivered", "association", "accepted", "verified", "code")}, dict.fromkeys(("investment", "delivered", "association", "accepted", "verified", "code"), ""))
-        complete = node_result("ui.resultsContext({coverage:{code:{sources:2,states:{current:2}}},totals:{results:{outcomes:1,reviewed:0}}})")
-        self.assertEqual((complete["code"], complete["accepted"], complete["linked"]), ("", "", 0))
+        old = node_result("ui.resultsContext({totals:{results:{outcomes:3,human_accepted:3,verified_delivered:3}}})")
+        self.assertEqual((old["outcomes"], old["linked"]), (None, None))
+        self.assertTrue(all(not old[key] for key in ("investment", "delivered", "association", "incomplete", "unknown", "attempts", "code")))
         caught_up = node_result("ui.resultsContext({coverage:{code:{sources:2,states:{current:2},rewrites_resumed:1}}})")
         self.assertEqual(caught_up["code"], "1 history rewrite resumed")
 
@@ -139,8 +194,9 @@ class PresentationHelperTests(unittest.TestCase):
         self.assertEqual(result["none"], "")
 
     def test_recorded_results_render_catalog_investment_association_and_denominators(self) -> None:
-        for metric in ("economics_api_equivalent_usd", "economics_attention_hours", "economics_delivered", "economics_project_association",
-                       "economics_accepted", "economics_verified", "economics_code_changes", "economics_subscription_estimate"):
+        for metric in ("economics_api_equivalent_usd", "economics_attention_hours", "outcome_verified_delivery", "economics_project_association",
+                       "outcome_incomplete", "outcome_failed", "outcome_repaired", "outcome_unknown", "outcome_attempts",
+                       "economics_code_changes", "economics_subscription_estimate"):
             self.assertIn(f'card("{metric}"', DASHBOARD)
         self.assertIn('metricButton("economics_investment_results")', DASHBOARD)
         self.assertIn('metricButton("economics_period_change")', DASHBOARD)
@@ -151,8 +207,17 @@ class PresentationHelperTests(unittest.TestCase):
                 self.assertIn(f'"{metric}"', DASHBOARD)
         self.assertNotIn("economics_effort_results", metric_catalog.PAGE_METRIC_IDS)
         self.assertIn("esc(context.delivered)", DASHBOARD)
-        self.assertIn("context.observedChecks > 0 ? card(\"economics_verified\"", DASHBOARD)
+        for historical in ("economics_accepted", "economics_verified", "economics_delivered"):
+            self.assertNotIn(historical, DASHBOARD)
+            self.assertNotIn(historical, metric_catalog.PAGE_METRIC_IDS)
         self.assertNotIn("economics-projects", INDEX)
+
+    def test_delivery_cards_follow_narrow_and_wide_grid_rules(self) -> None:
+        self.assertIn("repeat(auto-fit,minmax(190px,1fr))", INDEX)
+        self.assertRegex(INDEX, r"@media \(max-width:440px\).*?\.cards \{ grid-template-columns:1fr 1fr;")
+        self.assertIn(".card,.chart-card { min-width:0;", INDEX)
+        self.assertIn("#economics-cards .detail,#economics-cards .label { overflow-wrap:anywhere; }", INDEX)
+        self.assertIn(":focus-visible { outline:3px solid var(--amber)", INDEX)
 
     def test_aliases_mask_all_labels_and_keep_other_and_bulk_bucket_semantics(self) -> None:
         result = node_result("(()=>{const w={'7':{top_projects:[{label:'PRIVATE_LABEL'},{label:'proj-private-code'},{label:'ad-hoc'},{label:'remote'},{label:'other',other_count:8}],top_specs:[{label:'PRIVATE_FEATURE'}]}};const a=ui.displayAliases(w);const f=ui.displayAliases(w,'features');return {projects:w['7'].top_projects.map(r=>ui.displayAlias(r,a)),feature:ui.displayAlias(w['7'].top_specs[0],f,'features')}})()")

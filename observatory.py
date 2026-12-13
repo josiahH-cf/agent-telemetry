@@ -1563,7 +1563,7 @@ def _total_tokens(vendor: str, classes: dict[str, int]) -> int:
     return usage.token_total(vendor, vendor_classes(vendor, classes))
 
 
-def machine_datasets(connection: sqlite3.Connection) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+def machine_datasets(connection: sqlite3.Connection, *, as_of=None) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
     """Return stable public and restricted-local record families from the store."""
     public_ids = _public_project_ids(connection)
     public: dict[str, list[dict[str, Any]]] = {name: [] for name in DATASET_NAMES}
@@ -1720,7 +1720,7 @@ def machine_datasets(connection: sqlite3.Connection) -> tuple[dict[str, list[dic
             local[dataset].append(item)
     import outcomes as receipt_outcomes
 
-    public["outcomes"], local["outcomes"] = receipt_outcomes.public_rows(connection)
+    public["outcomes"], local["outcomes"] = receipt_outcomes.public_rows(connection, as_of=as_of)
     import code_evidence
 
     public["code_changes"] = code_evidence.public_rows(connection)
@@ -1904,8 +1904,9 @@ def write_machine_layers(
     connection = connect_store(store_path)
     try:
         connection.execute("BEGIN")
-        public, local = machine_datasets(connection)
-        timing_rows = execution_timing.read_observations(connection, as_of)
+        with read_scope(connection):
+            public, local = machine_datasets(connection, as_of=as_of)
+            timing_rows = execution_timing.read_observations(connection, as_of)
         public["execution_timing"] = execution_timing.public_rows(timing_rows)
         local["execution_timing"] = public["execution_timing"]
         store_summary = public_summary(connection)
@@ -1950,8 +1951,12 @@ def write_machine_layers(
         raise ObservatoryError("attention_project_join_failed")
     if any(str(row.get("project_id")) not in project_codes for row in public["code_changes"]):
         raise ObservatoryError("code_project_join_failed")
-    if any(row.get("project_id") is not None and row['project_id'] not in project_codes for row in public['outcomes']):
+    if any(facts.get("project_id") is not None and facts['project_id'] not in project_codes
+           for row in public['outcomes'] for facts in (row, row.get('performance', {}))):
         raise ObservatoryError('outcome_project_join_failed')
+    economics_facts = snapshot.get('metrics', {}).get('economics')
+    if economics_facts is not None and public['outcomes'] != economics_facts.get('outcomes', []):
+        raise ObservatoryError("store_envelope_machine_reconciliation_failed")
     timing_windows = execution_timing.browser_windows(public["execution_timing"], as_of.date().isoformat())
     if (not all(execution_timing.valid_public_row(row) for row in public["execution_timing"])
             or timing_windows != execution_timing.browser_windows(timing_rows, as_of.date().isoformat())):
@@ -1977,7 +1982,7 @@ def write_machine_layers(
         "incidents": "Sanitized quality/incident aggregate observations.",
         "attention_days": "Explicitly opted-in UTC operator-timer aggregates by stable projects.project_code; completeness depends on operator timer use, and absent rows are not observed zero attention.",
         "metrics": "Definitions, exact derivations, sources, caveats, units, and page-versus-machine surface decisions.",
-        "outcomes": "Successor outcome receipts (Obsidian Agent console rebuild): per-outcome counts, dispositions, check/publication/update statuses and native linkage strength; no titles, prompts or paths.",
+        "outcomes": "Successor outcome receipts: original counts, dispositions, review and check fields, and optional performance classified by the task owner's exact timing boundary. No native task identities or receipt content.",
         "code_changes": "Deduplicated explicitly configured read-only Git first-parent revisions and numeric shortstat, joined by projects.project_code. No filenames, code, author, message or native revision; never a quality or productivity score.",
         "execution_timing": "One deidentified sample per stable measurement subject and metric. Date is the UTC cohort date. Interval microseconds are relative to the first boundary; union them to reproduce duration. Identical rows can represent distinct subjects. Incomplete and invalid samples have no duration.",
     }
@@ -1999,6 +2004,8 @@ def write_machine_layers(
                 "coverage": dataset_coverage(public[name]),
                 "semantics": semantics[name],
                 **({'source_coverage': code_coverage} if name == 'code_changes' else {}),
+                **({"performance_coverage": dataset_coverage([row["performance"] for row in public[name]
+                                                              if "performance" in row])} if name == "outcomes" else {}),
                 **({"report": snapshot["metrics"]["execution_timing"]} if name == "execution_timing" else {}),
             }
         )
@@ -2027,9 +2034,8 @@ def write_machine_layers(
         "attention_seconds": machine_totals["attention_seconds"] == sum(safe_int(row.get("attention_seconds")) for row in attention_rows),
         "execution_timing": True,
     }
-    economics_facts = snapshot.get('metrics', {}).get('economics')
     if economics_facts is not None:
-        comparisons['outcome_economics'] = public['outcomes'] == economics_facts.get('outcomes', [])
+        comparisons['outcome_economics'] = True
         comparisons['code_changes'] = public['code_changes'] == economics_facts.get('code_changes', [])
     reconciliation = {"status": "ok" if all(comparisons.values()) else "fail", "store_envelope_machine": comparisons, "machine_totals": machine_totals}
     snapshot.setdefault("metrics", {}).setdefault("observatory", {})["reconciliation"] = reconciliation

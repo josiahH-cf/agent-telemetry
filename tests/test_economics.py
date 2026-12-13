@@ -43,6 +43,10 @@ def snapshot(projects=20):
               'measurement_since': '2026-09-17T00:00:00Z', 'measurement_complete': True,
               'api_equivalent_cost_usd': 99999} for i, pid in enumerate(codes)]
     facts += [{**facts[0], 'outcome_id': 'outc-ffffffffffffffff', 'project_id': None, 'project_attribution': 'shared'}]
+    for row in facts:
+        row['performance'] = {'status': 'delivered', 'reason': None, 'date': '2026-09-30',
+                              'attempts': 2, 'failed_attempts': 1, 'repair_gap': False,
+                              'project_id': row['project_id'], 'project_attribution': row['project_attribution']}
     return {'generated_at': '2026-10-01T12:00:00Z', 'collection': {'date': '2026-10-01'},
             'metrics': {'observatory': {'projects': [{'project_id': c, 'project_code': c} for c in codes], 'daily': daily},
                         'attention': {'days': timed, 'status': 'available', 'publication_enabled': True,
@@ -63,6 +67,9 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(report['totals']['api_equivalent_cost_usd'], 145)
         self.assertEqual(sum(r['recorded_attention_seconds'] or 0 for r in rows), 7200)
         self.assertEqual(sum(r['results']['delivered'] for r in rows), 21)
+        self.assertEqual(sum(r['results']['performance']['verified_delivered'] for r in rows), 21)
+        self.assertEqual(report['projects'][-1]['results']['performance']['verified_delivered'], 14)
+        self.assertEqual(sum(b['verified_delivered'] for b in report['trend']), 21)
         self.assertEqual(report['shared']['attribution'], {'shared': 1})
         self.assertEqual(sum(b['api_equivalent_cost_usd'] or 0 for b in report['trend']), 145)
         self.assertEqual(sum(b['delivered'] or 0 for b in report['trend']), 21)
@@ -175,6 +182,20 @@ class ContextTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             economics.append_record(self.project, self.state, {**cash, 'amount_cents': 10}, self.now)
         self.assertEqual((self.state/economics.LEDGER).stat().st_mode & 0o777, 0o600)
+
+    def test_verified_delivery_goal_preserves_unknown_outcomes(self):
+        economics.append_record(self.project, self.state, self.context(goal_metric='owner_verified_delivery'), self.now)
+        value = snapshot()
+        code = 'proj-00000019'
+        result = next(r for r in value['metrics']['economics']['outcomes'] if r['project_id'] == code)
+        for status, reason, expected in [('delivered', None, (1, True)), ('unknown', 'missing_delivery_link', (0, None))]:
+            with self.subTest(status=status):
+                result['performance'].update(status=status, reason=reason)
+                report = economics.report(value, '7')
+                rows, _ = economics._aggregate(value, report['period'], report['coverage'])
+                context = economics.local_context(self.state, report['period'], '2026-10-01T13:00:00Z', rows)
+                goal = context['contexts'][code]['goal_assessment']
+                self.assertEqual((goal['observed'], goal['met']), expected)
 
     def test_report_archive_is_immutable_after_context_change(self):
         value = snapshot()
