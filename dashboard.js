@@ -285,13 +285,13 @@ const AgentTelemetryUI = (() => {
     const compatibleWindow = (reference, value) => {
       if (!reference || !value) return false;
       // Timing is additive and its exclusion reason keys can change with the sample.
-      const {execution_timing: _timing, investment_results: investment, ...existing} = reference;
+      const {execution_timing: timing, investment_results: investment, ...existing} = reference;
       const currentPerformance = investment?.totals?.results?.performance;
       const candidatePerformance = value.investment_results?.totals?.results?.performance;
       return compatibleShape(existing, value)
         && (investment === undefined || compatibleShape(stableInvestment(investment), stableInvestment(value.investment_results)))
         && ((currentPerformance === undefined && candidatePerformance === undefined) || validOutcomePerformance(candidatePerformance))
-        && (value.execution_timing === undefined || validTimingReport(value.execution_timing));
+        && ((timing === undefined && value.execution_timing === undefined) || validTimingReport(value.execution_timing));
     };
     const valid = candidate.payload_kind === "bounded_page_envelope"
       && candidate.schema_version === current.schema_version

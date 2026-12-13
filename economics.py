@@ -211,6 +211,7 @@ def _bounds(snapshot, key):
     facts = snapshot.get('metrics', {}).get('economics', {})
     starts = [r['date'] for r in snapshot.get('metrics', {}).get('observatory', {}).get('daily', [])]
     starts += [r['first_at'][:10] for r in facts.get('outcomes', []) if r.get('first_at')]
+    starts += [r['performance']['date'] for r in facts.get('outcomes', []) if r.get('performance')]
     starts += [r['date'] for r in facts.get('code_changes', [])]
     starts += [r['date'] for r in snapshot.get('metrics', {}).get('attention', {}).get('days', [])]
     start = min(starts, default=end.isoformat()) if key == 'all' else (end - dt.timedelta(days=int(key)-1)).isoformat()

@@ -210,6 +210,43 @@ class OutcomeReceiptTests(unittest.TestCase):
         self.assertTrue(any(row["review_verdict"] == "needs-changes" for row in
                             outcomes.public_rows(self.store, as_of=next_day)[0]))
 
+    def test_verified_outcomes_without_a_reporting_group_are_counted_as_unassigned(self):
+        import consumer
+
+        rows = []
+        for seq, project in ((1, "project_mapped"), (3, "project_unmapped")):
+            outcome_id = f"fixture-outcome-{seq}"
+            rows.extend([
+                receipt(seq, "outcome.started", outcome_id, project_id=project),
+                receipt(seq + 1, "timing.interval", outcome_id, timing_type="task", task_id=f"fixture-task-{seq}",
+                        start_at="2026-09-09T00:00:00Z", end_at="2026-09-09T00:01:00Z", terminal_state="verified"),
+            ])
+        write(self.receipts / "performance.jsonl", rows)
+        outcomes.ingest_receipt_roots(self.store, self.config, NOW)
+        scope = {"days": 7, "reporting": {"interface": "workspace-reporting-v1",
+                                         "projects": {"project_mapped": "workspace:fixture"}}}
+        accounting = consumer.consumer_view(self.root, self.root / "state", scope, now=NOW)["accounting"]
+        grouped = accounting["groups"][0]["outcomes_period"]["performance"]
+        unassigned = accounting["shared"]["outcomes_period"]["performance"]
+        total = accounting["totals"]["outcomes"]["period"]["performance"]
+        self.assertEqual((grouped["verified_delivered"], unassigned["verified_delivered"],
+                          total["verified_delivered"]), (1, 1, 2))
+
+    def test_all_history_includes_verified_owner_boundaries_before_the_receipts(self):
+        import consumer
+
+        rows = [receipt(1, "outcome.started"),
+                receipt(2, "timing.interval", timing_type="task", task_id="fixture-task",
+                        start_at="2026-09-05T12:00:00Z", end_at="2026-09-05T12:05:00Z", terminal_state="verified")]
+        write(self.receipts / "performance.jsonl", rows)
+        outcomes.ingest_receipt_roots(self.store, self.config, NOW)
+        view = consumer.consumer_view(self.root, self.root / "state", {"days": "all"}, now=NOW + dt.timedelta(days=1))
+        performance = view["quality"]["performance"]
+        self.assertEqual(performance["verified_delivered"], 1)
+        report = view["economics"]["report"]
+        self.assertEqual(report["period"]["from"], "2026-09-05")
+        self.assertEqual(report["totals"]["results"]["performance"], performance)
+
     def test_quality_uses_explicit_verdicts_deduplicates_tools_and_excludes_prose(self):
         import outcome_quality
         rows=[receipt(1,'outcome.started'), receipt(2,'outcome.disposition',disposition='satisfied'),

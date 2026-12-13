@@ -1051,7 +1051,8 @@ def accounting_view(connection, *, reporting=None, days=None, now=None, registry
         owner = project_candidate(item['project_id'])
         item['group'] = owner[1] if owner[0] == 'group' else None
         active_project = _performance_project(receipt_rows[item['outcome_id']], performance_as_of)
-        item['_performance_group'] = project_candidate(active_project)[1] if active_project is not None else None
+        active_owner = project_candidate(active_project)
+        item['_performance_group'] = active_owner[1] if active_owner[0] == 'group' else None
 
     group_keys = set((reporting or {}).get('projects', {}).values()) | {g for entry in (reporting or {}).get('repositories', []) for g in entry['groups']}
     group_keys |= {c['owner'][1] for c in period_cells + lifetime_cells + (previous_cells or []) if c['owner'][0] == 'group'}

@@ -312,11 +312,16 @@ class ExecutionTimingTests(unittest.TestCase):
         empty.windows['7'].execution_timing.metrics.timing_resolution.exclusions = {};
         const invalid = structuredClone(empty);
         invalid.windows['7'].execution_timing.metrics = [];
-        console.log(JSON.stringify([snapshotDecision(current, empty), snapshotDecision(current, invalid)]));
+        const missing = structuredClone(empty);
+        delete missing.windows['7'].execution_timing;
+        const legacy = structuredClone(missing);
+        legacy.generated_at = current.generated_at;
+        console.log(JSON.stringify([snapshotDecision(current, empty), snapshotDecision(current, invalid),
+          snapshotDecision(current, missing), snapshotDecision(legacy, empty)]));
         """
         rendered = subprocess.run([node, "-e", script, json.dumps(candidate)], cwd=PROJECT_ROOT,
                                   capture_output=True, check=True, text=True, timeout=10)
-        self.assertEqual(json.loads(rendered.stdout), ["newer", "invalid"])
+        self.assertEqual(json.loads(rendered.stdout), ["newer", "invalid", "invalid", "newer"])
 
 
 if __name__ == "__main__":
