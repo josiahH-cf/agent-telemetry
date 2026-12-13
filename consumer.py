@@ -44,6 +44,7 @@ from typing import Any
 import outcome_quality
 import forecasting
 import economics
+import execution_timing
 import observatory
 import portfolio
 import signals
@@ -696,6 +697,7 @@ def consumer_view(project_root: Path, state_root: Path, scope: dict[str, Any] | 
         "forecasting": forecasting.view(None, scope, capacity=[], generation={}, now=now)}
     base['economics'] = economics.consumer_view(None, project_root, state_root, scope, now, {}, None, None, [])
     if not store.is_file():
+        _add_execution_timing(base, None, scope, now)
         return {**base, "status": "not-configured", "generation": {"status": "no-store"}, "projects": [], "sessions": [], "capacity": [], "coverage": {"roots": [], "missing": [{"source": "observatory", "status": "not-configured"}]}, "attention": attention_view(project_root, state_root, now), "publication": publication_view(state_root), "collection": dict(UNKNOWN_COLLECTION), "quality":{"status":"not-observed","groups":[],"outcomes":[],"outcomes_total":0}, "oa_attribution": {"status": "not-configured"}, "accounting": {"status": "not-configured", "run_usage": {}, "previous_period": None, "groups": [], "shared": None, "totals": None, "repositories": [], "sessions": [], "sessions_total": 0, "outcomes": [], "outcomes_total": 0, "coverage_gaps": [{"source": "observatory", "status": "not-configured"}]}}
     connection = open_read_only(store)
     try:
@@ -753,10 +755,19 @@ def consumer_view(project_root: Path, state_root: Path, scope: dict[str, Any] | 
                     view["top_sessions"] = top_sessions_view(connection, scope.get("top_sessions"))
                 except ValueError as error:
                     view["top_sessions"] = {"status": "error", "error": str(error)}
+            _add_execution_timing(view, connection, scope, now)
             view["freshness"] = freshness_view(project_root, state_root, view["capacity"], view["collection"], view["publication"], now)
     finally:
         connection.close()
     return view
+
+
+def _add_execution_timing(view, connection, scope, now) -> None:
+    if "execution_timing" in scope:
+        try:
+            view["execution_timing"] = execution_timing.consumer_view(connection, scope["execution_timing"], now)
+        except (ValueError, OverflowError):
+            view["execution_timing"] = {"status": "error", "error": "invalid timing scope"}
 
 
 def generation_probe(state_root: Path) -> tuple[int, dict[str, Any]]:

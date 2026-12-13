@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Execution timing observation v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "metric_id", "source", "date", "status", "reason", "terminal_state", "intervals_us", "duration_us"],
+  "properties": {
+    "schema_version": {"type": "integer", "const": 1},
+    "metric_id": {
+      "type": "string",
+      "enum": ["timing_resolution", "timing_task_failure", "timing_session", "timing_runner", "timing_runner_failure", "timing_queue", "timing_wait", "timing_active", "timing_idle", "timing_context", "timing_codex_turn", "timing_codex_aborted"]
+    },
+    "source": {
+      "type": "string",
+      "enum": ["task_receipts", "runner_receipts", "context_receipts", "claude_signals", "codex_signals"]
+    },
+    "date": {
+      "description": "UTC date of the terminal or last supported record, or the best known boundary for excluded observations.",
+      "type": ["string", "null"],
+      "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    },
+    "status": {"type": "string", "enum": ["complete", "incomplete", "invalid"]},
+    "reason": {
+      "type": ["string", "null"],
+      "enum": [null, "missing_boundary", "conflicting_boundary", "clock_reversal", "outside_attempt", "missing_identity"]
+    },
+    "terminal_state": {
+      "type": ["string", "null"],
+      "enum": [null, "verified", "succeeded", "failed", "stopped", "aborted"]
+    },
+    "intervals_us": {
+      "description": "Observed interval pairs relative to the earliest start in this sample. Empty for excluded observations.",
+      "type": "array",
+      "items": {
+        "type": "array", "minItems": 2, "maxItems": 2,
+        "items": {"type": "integer", "minimum": 0}
+      }
+    },
+    "duration_us": {
+      "description": "Sum of disjoint elapsed microseconds after unioning the sample intervals, null for excluded observations.",
+      "type": ["integer", "null"],
+      "minimum": 0
+    }
+  }
+}

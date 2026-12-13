@@ -120,6 +120,11 @@
     .health-disclosure section { box-shadow:none; }
     .attention-chart { margin-top:14px; }
     .section-caption { color:var(--muted); font-size:.73rem; margin:10px 0 0; }
+    .timing-cards .value { font-size:clamp(1rem,1.6vw,1.35rem); }
+    .timing-cards .detail,.timing-cards .label { overflow-wrap:anywhere; }
+    .timing-coverage { margin-top:12px; color:var(--muted); font-size:.75rem; }
+    .timing-coverage>summary { cursor:pointer; color:var(--cyan); }
+    .timing-coverage ul { margin:8px 0 0; padding-inline-start:1.25rem; overflow-wrap:anywhere; }
     .series-key { min-height:18px; }
     .plot polyline { fill:none; stroke-width:3; stroke-linecap:round; stroke-linejoin:round; vector-effect:non-scaling-stroke; }
     .plot-labels { display:flex; justify-content:space-between; gap:12px; color:var(--muted); font-size:.66rem; }
@@ -194,7 +199,7 @@
       <div class="mast-meta" id="mast-meta" aria-live="polite">Loading telemetry…</div>
     </div>
     <nav aria-label="Dashboard sections">
-      <a href="#activity">Activity</a><a href="#mix">Usage mix</a><a href="#investment" hidden>Results</a><a href="#attention" hidden>Attention</a><a href="#outcomes" hidden>Loop history</a><a href="#overview">All-time</a><a href="#capacity-now">Usage left</a>
+      <a href="#activity">Activity</a><a href="#mix">Usage mix</a><a href="#execution-timing" id="timing-nav" hidden>Timing</a><a href="#investment" hidden>Results</a><a href="#attention" hidden>Attention</a><a href="#outcomes" hidden>Loop history</a><a href="#overview">All-time</a><a href="#capacity-now">Usage left</a>
     </nav>
   </header>
   <main class="shell" id="main">
@@ -213,6 +218,12 @@
     <section id="mix" aria-labelledby="mix-title">
       <div class="section-head"><h2 id="mix-title">Usage mix</h2><span class="section-note">Projects masked on this dashboard</span></div>
       <div class="charts"><div class="chart-card" id="project-chart"></div><div class="chart-card" id="model-chart"></div></div>
+    </section>
+    <section id="execution-timing" aria-labelledby="timing-title" hidden>
+      <div class="section-head"><h2 id="timing-title">Execution timing</h2><span class="section-note" id="timing-period"></span></div>
+      <div class="cards timing-cards" id="timing-cards"></div>
+      <p class="section-caption" id="timing-empty" hidden>No timing observations in this UTC window.</p>
+      <details class="timing-coverage"><summary>Source coverage</summary><ul id="timing-sources"></ul></details>
     </section>
     <section id="investment" aria-labelledby="investment-title" hidden>
       <div class="section-head"><h2 id="investment-title">Recorded results</h2><span class="section-note" id="economics-period"></span></div>

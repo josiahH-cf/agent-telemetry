@@ -864,7 +864,7 @@ def upsert_source_file(
     return file_id
 
 
-PRUNED_SOURCE_TABLES = ("signal_files", "signal_turns", "signal_sessions")
+PRUNED_SOURCE_TABLES = ("signal_files", "signal_turns", "signal_sessions", "signal_timing_turns")
 
 
 def preserve_pruned_sources(canonical: Path, target: sqlite3.Connection, roots: list[dict[str, Any]]) -> int:
@@ -1549,7 +1549,7 @@ def public_summary(connection: sqlite3.Connection) -> dict[str, Any]:
 
 
 STORE_DATASET_NAMES = ("projects", "sessions", "days", "rounds", "specs", "tests", "publications", "incidents", "outcomes", "code_changes")
-DATASET_NAMES = STORE_DATASET_NAMES + ("attention_days", "metrics")
+DATASET_NAMES = STORE_DATASET_NAMES + ("attention_days", "metrics", "execution_timing")
 
 
 def _public_project_ids(connection: sqlite3.Connection) -> dict[str, str]:
@@ -1875,6 +1875,8 @@ def write_machine_layers(
     snapshot: dict[str, Any],
     metric_catalog: list[dict[str, Any]] | None = None,
 ) -> list[Path]:
+    import execution_timing
+
     attention = snapshot.get("metrics", {}).get("attention", {})
     if isinstance(attention, dict) and attention.get("public_history_status") == "invalid":
         raise ObservatoryError("attention_history_invalid")
@@ -1895,9 +1897,17 @@ def write_machine_layers(
     if any(str(row.get("date")) >= snapshot_date for row, _raw_line in existing_attention_records):
         raise ObservatoryError("attention_history_invalid")
     store_path = state_root / STORE_NAME
+    generated_at = str(snapshot.get("generated_at") or iso(utc_now()))
+    as_of = execution_timing.instant(generated_at)
+    if as_of is None:
+        raise ObservatoryError("execution_timing_watermark_invalid")
     connection = connect_store(store_path)
     try:
+        connection.execute("BEGIN")
         public, local = machine_datasets(connection)
+        timing_rows = execution_timing.read_observations(connection, as_of)
+        public["execution_timing"] = execution_timing.public_rows(timing_rows)
+        local["execution_timing"] = public["execution_timing"]
         store_summary = public_summary(connection)
         import code_evidence
 
@@ -1942,7 +1952,13 @@ def write_machine_layers(
         raise ObservatoryError("code_project_join_failed")
     if any(row.get("project_id") is not None and row['project_id'] not in project_codes for row in public['outcomes']):
         raise ObservatoryError('outcome_project_join_failed')
-    generated_at = str(snapshot.get("generated_at") or iso(utc_now()))
+    timing_windows = execution_timing.browser_windows(public["execution_timing"], as_of.date().isoformat())
+    if (not all(execution_timing.valid_public_row(row) for row in public["execution_timing"])
+            or timing_windows != execution_timing.browser_windows(timing_rows, as_of.date().isoformat())):
+        raise ObservatoryError("execution_timing_reconciliation_failed")
+    snapshot.setdefault("metrics", {})["execution_timing"] = {
+        "as_of": execution_timing.iso(as_of), "windows": timing_windows,
+    }
     machine_root = project_root / "data" / "machine"
     local_root = state_root / "machine"
     machine_root.mkdir(parents=True, exist_ok=True)
@@ -1963,6 +1979,7 @@ def write_machine_layers(
         "metrics": "Definitions, exact derivations, sources, caveats, units, and page-versus-machine surface decisions.",
         "outcomes": "Successor outcome receipts (Obsidian Agent console rebuild): per-outcome counts, dispositions, check/publication/update statuses and native linkage strength; no titles, prompts or paths.",
         "code_changes": "Deduplicated explicitly configured read-only Git first-parent revisions and numeric shortstat, joined by projects.project_code. No filenames, code, author, message or native revision; never a quality or productivity score.",
+        "execution_timing": "One deidentified sample per stable measurement subject and metric. Date is the UTC cohort date. Interval microseconds are relative to the first boundary; union them to reproduce duration. Identical rows can represent distinct subjects. Incomplete and invalid samples have no duration.",
     }
     for name in DATASET_NAMES:
         path = machine_root / f"{name}.jsonl"
@@ -1982,6 +1999,7 @@ def write_machine_layers(
                 "coverage": dataset_coverage(public[name]),
                 "semantics": semantics[name],
                 **({'source_coverage': code_coverage} if name == 'code_changes' else {}),
+                **({"report": snapshot["metrics"]["execution_timing"]} if name == "execution_timing" else {}),
             }
         )
         local_path = local_root / f"{name}.jsonl"
@@ -2007,6 +2025,7 @@ def write_machine_layers(
         "unpriced_tokens": safe_int(envelope.get("unpriced_tokens")) == machine_totals["unpriced_tokens"] == safe_int(store_summary["totals"]["unpriced_tokens"]),
         "cost_usd": abs(float(envelope.get("cost_usd") or 0) - machine_totals["cost_usd"]) < 0.01 and abs(float(store_summary["totals"]["cost_usd"]) - machine_totals["cost_usd"]) < 0.01,
         "attention_seconds": machine_totals["attention_seconds"] == sum(safe_int(row.get("attention_seconds")) for row in attention_rows),
+        "execution_timing": True,
     }
     economics_facts = snapshot.get('metrics', {}).get('economics')
     if economics_facts is not None:
@@ -2047,9 +2066,12 @@ def _collect_into(
     connection = connect_store(store_path)
     if rebuild:
         import code_evidence
+        import execution_timing
 
         code_evidence.preserve_rebuild_history(state_root / STORE_NAME, connection)
         preserve_pruned_sources(state_root / STORE_NAME, connection, configured_roots(config))
+        execution_timing.ensure_schema(connection)
+        execution_timing.preserve_rebuild_history(state_root / STORE_NAME, connection)
     started_at = iso(now) or ""
     run_id = connection.execute("INSERT INTO runs(started_at,mode,status) VALUES(?,?,?)", (started_at, "rebuild" if rebuild else "incremental", "running")).lastrowid
     connection.commit()

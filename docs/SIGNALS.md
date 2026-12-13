@@ -45,10 +45,12 @@ local transcript; their usage is **unavailable** here.
 
 `signals.py` writes three restricted tables in the canonical store:
 `signal_files` (byte cursor and bounded open-turn state), `signal_turns` and
-`signal_sessions`. Values are enumerations, identifiers, counts and timestamps
-only. Prompt, response, tool input/output, reasoning and file content are parsed
-transiently and never stored. Rows never enter the public tier or a portfolio
-export. The tables are created idempotently without changing the store's schema
+`signal_sessions`. A fourth restricted table, `signal_timing_turns`, retains
+explicit Codex start and terminal boundaries. Values are enumerations,
+identifiers, counts and timestamps only. Prompt, response, tool input/output,
+reasoning and file content are parsed transiently and never stored. Raw signal
+rows stay outside public data and portfolio exports. The tables are created
+idempotently without changing the store's schema
 version, so an earlier collector can still open the store.
 
 Each collection advances signal cursors for files the usage scan already knows,
@@ -92,3 +94,63 @@ Providers delete their own old transcripts. A store row whose transcript is gone
 is the only retained copy, so `--rebuild` carries usage and signal rows forward
 for files that no longer exist under an available configured root and reports
 them as `missing_cached`.
+
+## Execution timing
+
+The Execution timing section and `execution_timing` machine dataset share one
+observation set per collection. The metric catalog owns the labels and
+formulas. The report uses inclusive UTC cohort dates in 7-, 30-, 90-day and
+all-history windows through the snapshot's UTC date. The current date is open.
+Coverage is the earliest and latest observed cohort date and the counts of
+eligible, complete, incomplete and invalid samples. Coverage between those
+dates can be uneven. An undated exclusion appears outside window arithmetic.
+Empty groups and unavailable measurements have null means and medians.
+
+| Evidence source | Observed boundaries and grouping | Availability |
+|---|---|---|
+| Claude Code CLI, SDK/print mode and desktop Code transcripts | First and last parsed user, assistant or system record times for a native session. Session client and recorded model or mixed model grouping are available locally. | Derived span includes resume gaps. Prompt to last assistant response cannot establish a terminal turn or call-level active time. |
+| Codex CLI, desktop, `codex exec` and app-server rollouts | First and last supported rollout record times for the native session. Actual `task_started` to `task_complete` or `turn_aborted` on the same native turn. Use the payload boundary when supplied, otherwise the corresponding event's own timestamp. | Derived session and turn spans. Provider duration counters alone do not establish endpoints. Turn spans can contain tools and wait. |
+| Task-owner timing receipts | Attributable request to the owner's verified resolution or declared failed/stopped terminal state. Retries retain their original task identity. | Requires the explicit owner receipt. A generic outcome start, passing check, result or satisfied disposition alone is insufficient. |
+| Runner timing receipts | Admission to terminal on the same attempt. Queue entry ends at admission. Wait, idle and active execution require their own intervals inside the attempt. | Requires trusted boundaries and a stable attempt identity. Partial or conflicting evidence is excluded from averages. |
+| Context operations | Explicit start and end of the same context operation. | Compaction or context-read markers without both boundaries have unavailable duration. |
+| Cursor usage receipts and chat-only sources | No supported session span or terminal turn. | Unavailable. |
+
+The receipt contract lives in [OUTCOME_ADAPTER.md](OUTCOME_ADAPTER.md). The
+signal parser replays existing files under its existing budget to pick up
+Codex boundaries. A pruned rollout whose boundaries were never collected
+cannot supply them. Session endpoints are chronological bounds across files
+with the same provider and native session ID. Actual turn boundaries are
+unioned by native turn identity across copies, without substituting a model
+or tool event for a start or end.
+
+Read the bounded, read-only local report with optional dimensions and samples:
+
+```bash
+python3 consumer.py --json --scope '{"execution_timing":{"days":30,"group_by":["model","client","runner","workflow"],"sample_limit":10}}'
+```
+
+The scope accepts `days` from 1 to 366 or `"all"`, and explicit inclusive UTC
+`from` and `to` dates. Each requested dimension ranks six groups per metric by
+eligible sample count, with exact statistics recomputed on all remaining
+samples for the `other` rollup. Unobserved settings are `unknown`, and conflicting
+reported settings are `mixed`. The sample preview is bounded to at most 100
+sanitized rows. It uses the same public projection as the machine dataset.
+
+## Reproducing a timing baseline
+
+The machine manifest entry links the schema and complete sample file and
+includes the four bounded reports, generation watermark and sample checksum.
+Preserve that manifest and its matching JSONL generation for a fixed
+pre-routing comparison. Later reads over the same dates can incorporate late
+evidence, such as a previously incomplete task that subsequently resolved.
+This timing snapshot is independent of the immutable closed daily rollups.
+
+To recompute a metric, filter by `metric_id` and inclusive `date` bounds. Each
+complete sample has one or more sorted interval pairs in microseconds relative
+to its earliest start. Union overlapping pairs and sum the disjoint lengths.
+Divide by one million for seconds. Take the arithmetic mean and midpoint
+median over complete samples, keeping other rows for exclusion counts. An
+observed zero-duration interval is a complete sample. Identical public rows
+can represent distinct native subjects and must each count. The dataset
+publishes UTC cohort dates and relative offsets without exact clock instants,
+native identities, paths, settings or content.

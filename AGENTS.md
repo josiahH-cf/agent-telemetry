@@ -38,7 +38,8 @@ Use the surface that matches the question:
   is the catalog for the complete public tier. It names each JSONL path, schema,
   row count, coverage bound, semantics, and SHA-256. The public datasets are
   `projects`, `sessions`, `days`, `attention_days`, `rounds`, `specs`, `tests`,
-  `publications`, `incidents`, `outcomes`, `code_changes`, and `metrics`; schemas live under `data/schema/`.
+  `publications`, `incidents`, `outcomes`, `code_changes`, `execution_timing`, and
+  `metrics`; schemas live under `data/schema/`.
 - The [metric catalog](data/machine/metrics.jsonl) is the only authority for a
   metric's stable id, display label, definition, exact derivation, source,
   caveats, unit, and `page` versus `machine-only` surface decision. Dashboard
@@ -361,7 +362,8 @@ Restricted receipt lineage, trusted intervention origin, `feature_history`,
 `freshness`, the `oa_attribution` overlay, `execution_env`, `experiment` and the
 `top_sessions` scope (one UTC day's heaviest sessions) are described in
 [docs/OUTCOME_ADAPTER.md](docs/OUTCOME_ADAPTER.md); the `signals` scope is
-described in [docs/SIGNALS.md](docs/SIGNALS.md).
+described in [docs/SIGNALS.md](docs/SIGNALS.md), along with the
+`execution_timing` scope and reproducible timing windows.
 `consumer.py --json --generation` prints only the generation object the full view
 carries, from one read-only statement (`no-store` when there is no store); an older
 consumer refuses the flag with exit status 2 and no JSON. Managed-session usage comes

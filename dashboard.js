@@ -277,6 +277,13 @@ const AgentTelemetryUI = (() => {
       }
       return reference === null || (allowNewNull && value === null) || typeof value === typeof reference;
     };
+    const compatibleWindow = (reference, value) => {
+      if (!reference || !value) return false;
+      // Timing is additive and its exclusion reason keys can change with the sample.
+      const {execution_timing: _timing, ...existing} = reference;
+      return compatibleShape(existing, value)
+        && (value.execution_timing === undefined || validTimingReport(value.execution_timing));
+    };
     const valid = candidate.payload_kind === "bounded_page_envelope"
       && candidate.schema_version === current.schema_version
       && compatibleShape(current.contract, candidate.contract, false)
@@ -289,7 +296,7 @@ const AgentTelemetryUI = (() => {
       && currentIdSet.size === currentIds.length
       && currentCatalog.every(row => candidateIdSet.has(row.metric_id) && compatibleShape(row, candidateCatalogById.get(row.metric_id), false))
       && currentKeys.length > 0
-      && currentKeys.every(key => candidateKeys.includes(key) && compatibleShape(current.windows[key], candidate.windows[key]));
+      && currentKeys.every(key => candidateKeys.includes(key) && compatibleWindow(current.windows[key], candidate.windows[key]));
     const candidateGenerated = parsedMillis(candidate.generated_at);
     if (!valid || candidateGenerated === null) return "invalid";
     const currentGenerated = parsedMillis(current.generated_at);
@@ -323,7 +330,27 @@ const AgentTelemetryUI = (() => {
     return (slot + 1) * intervalMinutes * 60000 + offsetMinutes * 60000;
   }
 
-  return Object.freeze({capacityProviderState, capacityWindowState, capacityWindowLabel, captureStatusFailed, calculateScenario, relativeDuration, sectionVisibility, resultsContext, comparisonNote, displayAliases, displayAlias, chartScale, trendSegments, snapshotDecision, telemetryRefreshUrl, snapshotRefreshSlot, nextSnapshotRefreshMillis});
+  function timingDuration(seconds) {
+    const units = [[3600, "h"], [60, "min"], [1, "s"], [0.001, "ms"], [0.000001, "µs"]];
+    const [scale, unit] = units.find(([factor]) => seconds >= factor) || units[seconds > 0 ? 4 : 2];
+    return `${new Intl.NumberFormat("en-US", {maximumFractionDigits:2}).format(seconds / scale)} ${unit}`;
+  }
+
+  function validTimingReport(value) {
+    const object = item => item && typeof item === "object" && !Array.isArray(item);
+    return object(value) && value.contract === "telemetry-execution-timing-v1"
+      && ["observed", "no_observations"].includes(value.status)
+      && typeof value.to === "string" && (value.from === null || typeof value.from === "string")
+      && object(value.metrics) && Object.keys(value.metrics).length <= 12
+      && Object.values(value.metrics).every(stats => object(stats) && Number.isInteger(stats.n)
+        && Number.isInteger(stats.eligible) && Number.isInteger(stats.invalid) && Number.isInteger(stats.incomplete)
+        && object(stats.exclusions) && (!stats.n || [stats.mean_seconds, stats.median_seconds].every(finiteNumber)))
+      && object(value.sources) && object(value.undated)
+      && Array.isArray(value.unsupported) && value.unsupported.length <= 4
+      && value.unsupported.every(label => typeof label === "string");
+  }
+
+  return Object.freeze({capacityProviderState, capacityWindowState, capacityWindowLabel, captureStatusFailed, calculateScenario, relativeDuration, sectionVisibility, resultsContext, comparisonNote, displayAliases, displayAlias, chartScale, trendSegments, snapshotDecision, telemetryRefreshUrl, snapshotRefreshSlot, nextSnapshotRefreshMillis, timingDuration, validTimingReport});
 })();
 
 if (typeof window !== "undefined") window.AgentTelemetryUI = AgentTelemetryUI;
@@ -733,6 +760,42 @@ if (typeof module === "object" && module.exports) module.exports = AgentTelemetr
     ].join("");
   }
 
+  function renderTiming() {
+    const report = active.execution_timing;
+    const visible = AgentTelemetryUI.validTimingReport(report);
+    $("execution-timing").hidden = !visible;
+    $("timing-nav").hidden = !visible;
+    if (!visible) return;
+    $("timing-period").textContent = report.from ? `${report.from} → ${report.to} UTC` : `Through ${report.to} UTC`;
+    $("timing-cards").innerHTML = [...catalog.values()].filter(metric => report.metrics[metric.metric_id]?.eligible > 0).map(metric => {
+      const stats = report.metrics[metric.metric_id];
+      const {timingDuration} = AgentTelemetryUI;
+      const mean = stats.n ? `Mean ${timingDuration(stats.mean_seconds)}` : "No complete samples";
+      const dates = stats.observed_from === stats.observed_to ? stats.observed_to : `${stats.observed_from} → ${stats.observed_to}`;
+      const reasonLabels = {missing_boundary:"missing boundary", clock_reversal:"clock reversal",
+        conflicting_boundary:"conflicting boundaries", outside_attempt:"outside the attempt", missing_identity:"missing identity"};
+      const exclusions = Object.entries(reasonLabels).filter(([key]) => stats.exclusions[key] > 0)
+        .map(([key, label]) => `${full.format(stats.exclusions[key])} ${label}`);
+      const detail = [stats.n ? `Median ${timingDuration(stats.median_seconds)}` : "",
+        `${full.format(stats.n)} of ${full.format(stats.eligible)} complete`,
+        stats.incomplete ? `${full.format(stats.incomplete)} incomplete` : "",
+        stats.invalid ? `${full.format(stats.invalid)} invalid` : "", ...exclusions, dates].filter(Boolean).join(" · ");
+      return card(metric.metric_id, esc(mean), esc(detail));
+    }).join("");
+    $("timing-empty").hidden = report.status !== "no_observations";
+    const sourceLabels = {task_receipts:"Task owners", runner_receipts:"Runners", context_receipts:"Context operations",
+      claude_signals:"Claude Code transcripts", codex_signals:"Codex rollouts"};
+    const sources = Object.entries(sourceLabels).map(([key, label]) => {
+      const source = report.sources[key];
+      if (source?.status !== "observed") return `${label} · no observations in window`;
+      return `${label} · ${full.format(source.observations)} observations · ${source.observed_from} to ${source.observed_to}`;
+    });
+    const undated = Object.values(report.undated).reduce((total, value) => total + value, 0);
+    const missing = undated ? [`${full.format(undated)} excluded without a cohort date`] : [];
+    $("timing-sources").innerHTML = [...sources, ...missing, ...report.unsupported.map(label => `${label} · unavailable`)]
+      .map(label => `<li>${esc(label)}</li>`).join("");
+  }
+
   function changeText(difference, kind = "number") {
     // A precomputed comparable-period difference; absent when capture or coverage cannot support it.
     if (!finite(difference)) return "";
@@ -1019,6 +1082,7 @@ if (typeof module === "object" && module.exports) module.exports = AgentTelemetr
     renderMix();
     renderAttention();
     renderEconomics();
+    renderTiming();
     renderOutcomes();
     renderReliability();
     const visible = sectionVisibility(active);

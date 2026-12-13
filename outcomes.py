@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import usage
+import execution_timing
 
 RECEIPT_INTERFACE = "outcome-receipts-v1"
 PRODUCER_RE = re.compile(r"[a-z][a-z0-9_-]{1,39}")
@@ -174,7 +175,7 @@ def _validate(record: Any, root: dict[str, Any]) -> tuple[dict[str, Any] | None,
     if not isinstance(event_id, str) or not re.fullmatch(r"[0-9a-f]{16,64}", event_id):
         return None, "event_id_invalid"
     kind = record.get("kind")
-    if kind not in KINDS:
+    if kind not in KINDS and kind != execution_timing.RECEIPT_KIND:
         return None, "kind_unknown"
     at = usage.parse_timestamp(record.get("at"))
     if at is None:
@@ -203,6 +204,12 @@ def _validate(record: Any, root: dict[str, Any]) -> tuple[dict[str, Any] | None,
             return forecasting.receipt_metadata(record), None
         except (forecasting.MetadataError, TypeError, ValueError):
             return None, "forecast_metadata_invalid"
+    if kind == execution_timing.RECEIPT_KIND:
+        try:
+            timing = execution_timing.receipt_metadata(record)
+        except ValueError as error:
+            return None, str(error)
+        return {"kind": kind, "producer": root["producer"], "event_id": event_id, "timing": timing}, None
     # Only defined metadata crosses this boundary, including into private
     # record_json. Feedback words and arbitrary extra content stay with producer.
     allowed = {'interface','producer','event_id','ledger_seq','kind','at','outcome_id','project_id','outcome_kind','evidence_digest','linkage','vendor','client','host_os','environment','native_session_id','native_turn_id','status','disposition','phase','source_version','route_id','question_id','question_kind','source','adopted','effect_id','effect_kind','detail_digest','destination_digest','reason_digest','commit','model','usage','workflow_identity','policy_revision','effort','measurement_version','verdict','acceptance_basis','feedback_id','repair_of','command_id','action','tool_call_digest','tool_status','usage_scope','attempt_id'} | set(LINEAGE_FIELDS)
@@ -275,6 +282,7 @@ def ingest_receipt_root(connection: sqlite3.Connection, root: dict[str, Any], no
 
     from observatory import OBSERVATION_INSERT, make_file_id
 
+    execution_timing.ensure_schema(connection)
     observed_at = _iso(now)
     base: Path = root["path"]
     connection.execute("INSERT OR IGNORE INTO receipt_roots(root_id,producer,environment,root_path,status) VALUES(?,?,?,?,?)", (root["root_id"], root["producer"], root["environment"], str(base), "unknown"))
@@ -310,6 +318,7 @@ def ingest_receipt_root(connection: sqlite3.Connection, root: dict[str, Any], no
             handle.seek(offset)
             rows: list[tuple[Any, ...]] = []
             forecast_rows: list[dict[str, Any]] = []
+            timing_rows: list[dict[str, Any]] = []
             usage_rows: list[tuple[Any, ...]] = []
             consumed = offset
             file_id = make_file_id(root["root_id"], relative)
@@ -339,6 +348,9 @@ def ingest_receipt_root(connection: sqlite3.Connection, root: dict[str, Any], no
                         rejected += 1
                         rejections[problem or "invalid"] = rejections.get(problem or "invalid", 0) + 1
                     continue
+                if record["kind"] == execution_timing.RECEIPT_KIND:
+                    timing_rows.append(record)
+                    continue
                 if record["kind"] in {"forecast.admitted", "forecast.observed"}:
                     forecast_rows.append(record)
                     continue
@@ -356,6 +368,7 @@ def ingest_receipt_root(connection: sqlite3.Connection, root: dict[str, Any], no
             handle.seek(max(0, consumed - 64))
             tail_digest = hashlib.sha256(handle.read(min(64, consumed))).hexdigest() if consumed else None
         with connection:
+            ingested += sum(execution_timing.ingest(connection, row) for row in timing_rows)
             if forecast_rows:
                 import forecasting
 

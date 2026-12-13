@@ -86,7 +86,66 @@ def _metric(
     return row
 
 
+def _timing_metric(metric_id: str, label: str, definition: str, derivation: str,
+                   sources: list[str], caveats: str) -> dict[str, Any]:
+    return _metric(
+        metric_id, label, definition,
+        derivation + " Count complete samples by terminal UTC date (last observed record for session spans). "
+        "Anchor excluded samples at the latest known terminal boundary, otherwise the latest start. "
+        "Report the arithmetic mean and midpoint median in seconds, with complete, incomplete and invalid counts.",
+        sources, caveats, "seconds", "page", "derived",
+    )
+
+
 CATALOG: tuple[dict[str, Any], ...] = (
+    _timing_metric("timing_resolution", "Verified task resolution",
+        "Wall time from the task owner's attributable request to its verified resolution.",
+        "Use one task-owner envelope per producer and task across retries. Take verified end minus request.",
+        ["outcome-receipts-v1 timing.interval"], "Generic outcome spans and claims of completion supply neither boundary."),
+    _timing_metric("timing_task_failure", "Task failure or stop",
+        "Wall time from the attributable request to a terminal failure or stop.",
+        "Subtract the request from the owner-declared failed or stopped end for that task.",
+        ["outcome-receipts-v1 timing.interval"], "Excluded from verified resolution."),
+    _timing_metric("timing_session", "Observed coding-session span",
+        "Elapsed time from the first to last supported transcript record of one native session.",
+        "Union mirror and resume bounds by provider and session; subtract the earliest instant from the latest.",
+        ["signal_sessions"], "Gaps between records remain in the span. A single observed instant defines a zero span. Pruned or unscanned transcripts may leave gaps in coverage."),
+    _timing_metric("timing_runner", "Successful runner attempt",
+        "Wall time from admission to the successful terminal state of one runner attempt.",
+        "Deduplicate by producer, task and attempt; subtract admission from terminal timestamp.",
+        ["outcome-receipts-v1 timing.interval"], "Retries share the task identity and have distinct attempt identities."),
+    _timing_metric("timing_runner_failure", "Runner failure or stop",
+        "Wall time from admission to a failed or stopped runner terminal state.",
+        "Subtract admission from the failed or stopped terminal timestamp for the same attempt.",
+        ["outcome-receipts-v1 timing.interval"], "Excluded from successful runner durations."),
+    _timing_metric("timing_queue", "Runner queue",
+        "Wall time from explicit queue entry to the same attempt's admission.",
+        "Subtract the queue entry from the queue exit, which must equal the admitted start.",
+        ["outcome-receipts-v1 timing.interval"], "Queue coverage begins with supported runner receipts."),
+    _timing_metric("timing_wait", "Runner wait",
+        "Wall time covered by the recorded wait intervals of one runner attempt.",
+        "Take the union of wait intervals inside the admitted-to-terminal envelope for the attempt.",
+        ["outcome-receipts-v1 timing.interval"], "Missing intervals leave wait unobserved. Categories can overlap one another."),
+    _timing_metric("timing_active", "Runner active execution",
+        "Wall time covered by the recorded active intervals of one runner attempt.",
+        "Take the union of active intervals inside the admitted-to-terminal envelope for the attempt.",
+        ["outcome-receipts-v1 timing.interval"], "Concurrent child intervals count once. This measures runner execution."),
+    _timing_metric("timing_idle", "Runner idle",
+        "Wall time covered by recorded idle intervals of one runner attempt.",
+        "Take the union of explicit idle intervals inside the admitted-to-terminal envelope.",
+        ["outcome-receipts-v1 timing.interval"], "Gaps between transcript records and unclassified residual time remain unknown."),
+    _timing_metric("timing_context", "Context operation",
+        "Elapsed time of an explicitly timed context operation.",
+        "Subtract the operation's recorded start from its end once per producer, task and operation.",
+        ["outcome-receipts-v1 timing.interval"], "Compaction markers and context-read receipts alone provide no elapsed interval."),
+    _timing_metric("timing_codex_turn", "Completed Codex turn",
+        "Elapsed execution of one Codex turn with explicit start and terminal events.",
+        "Use the recorded task_started and task_complete boundaries by stable native turn ID across mirrors.",
+        ["Codex rollout task_started and task_complete"], "May include tool time and provider wait. Call-level active model time is unavailable."),
+    _timing_metric("timing_codex_aborted", "Aborted Codex turn",
+        "Elapsed execution of one aborted Codex turn with explicit start and terminal events.",
+        "Use the recorded task_started and turn_aborted boundaries for the same stable native turn ID.",
+        ["Codex rollout task_started and turn_aborted"], "Excluded from completed Codex turn durations."),
     _metric('economics_attention_hours', 'Recorded operator attention',
         'Explicit completed operator timer attention in the economics report closed UTC period.',
         'SUM attention_days.attention_seconds / 3600 in the displayed latest closed 7/30/90-day or all-history period; null without timer rows. The five mode totals use the same dates.',
@@ -1542,6 +1601,10 @@ def build_page_envelope(snapshot: dict[str, Any]) -> dict[str, Any]:
     windows["all"]["comparison"] = None
 
     metrics = snapshot.get("metrics", {})
+    timing_windows = metrics.get("execution_timing", {}).get("windows", {})
+    for key, window in windows.items():
+        if key in timing_windows:
+            window["execution_timing"] = timing_windows[key]
     observatory = metrics.get("observatory", {}) if isinstance(metrics.get("observatory"), dict) else {}
     reliability = metrics.get("reliability", {}) if isinstance(metrics.get("reliability"), dict) else {}
     now = metrics.get("now", {}) if isinstance(metrics.get("now"), dict) else {}

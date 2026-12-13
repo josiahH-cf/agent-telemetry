@@ -164,6 +164,37 @@ Usage, Now and Project views:
 
 Opening a view never triggers collection.
 
+## Explicit execution timing
+
+Configured receipt roots accept the additive `timing.interval` kind under
+`outcome-receipts-v1`. It uses the ordinary producer, event ID, evidence digest
+and UTC receipt timestamp; `linkage` must be `exact`. The owner declares these
+boundaries from its own records. The consumer and dashboard cannot assert them.
+
+- `timing_type: task` needs a stable `task_id` across retries. `start_at` is the
+  attributable request. `end_at` needs `terminal_state: verified` for verified
+  resolution, or `failed` or `stopped` for a separate terminal duration.
+- `timing_type: run` also needs a stable `attempt_id`. `start_at` is admission
+  and `end_at` requires `succeeded`, `failed` or `stopped`.
+- `queue`, `wait`, `active` and `idle` need the same task and attempt keys and
+  a stable `interval_id` for each interval, including concurrent child
+  intervals. Queue end must equal admission. Wait, active and idle bounds
+  must fall inside a valid attempt envelope. Each category unions its own
+  intervals. Categories are measured independently and can overlap.
+- `context` needs `task_id` and `interval_id` for each operation. The bounds
+  are the operation's own start and finish. Component and context intervals
+  omit `terminal_state`.
+
+Boundaries are ISO 8601 timestamps with explicit offsets. A receipt can carry
+one boundary; a subsequent event can supply the other under the same stable
+identity. Replays of the same evidence remain idempotent. Disagreements and
+clock reversals exclude that sample and leave unrelated measurements in place.
+Optional short `model`, `client`, `runner` and `workflow` identifiers stay in
+restricted grouping. Other optional fields are discarded. The additive
+private timing table and existing receipt cursor advance together and rebuilds
+carry forward retained timing events. Earlier outcome metrics, receipt
+semantics and closed history keep their existing contracts.
+
 ## Selected-phase forecasting (2026-10-01)
 
 The additive restricted local `forecast.admitted` and `forecast.observed` receipt

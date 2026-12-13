@@ -32,7 +32,9 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
-PARSER_VERSION = 2
+from execution_timing import instant
+
+PARSER_VERSION = 3
 DEFAULT_BUDGET_SECONDS = 45.0
 MAX_OPEN_IDS = 4096
 SAFE_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:+/-]{0,63}$")
@@ -128,6 +130,14 @@ CREATE TABLE IF NOT EXISTS signal_sessions (
   aborted_turns INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS signal_sessions_session ON signal_sessions(session_id);
+CREATE TABLE IF NOT EXISTS signal_timing_turns (
+  file_id TEXT NOT NULL,
+  turn_key TEXT NOT NULL,
+  boundary TEXT NOT NULL CHECK (boundary IN ('start','end')),
+  at TEXT NOT NULL,
+  state TEXT NOT NULL,
+  PRIMARY KEY(file_id, turn_key, boundary, at, state)
+) WITHOUT ROWID;
 """
 
 TURN_COLUMNS = (
@@ -187,6 +197,13 @@ def iso(value: dt.datetime | None) -> str | None:
     return value.isoformat().replace("+00:00", "Z") if value else None
 
 
+def _codex_timing_boundary(record, payload, field):
+    value = payload.get(field)
+    if value is None:
+        return instant(record.get("timestamp"))
+    return instant(value) if isinstance(value, str) else parse_ts(value)
+
+
 def int_or_none(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -218,10 +235,11 @@ def new_session_state(vendor: str) -> dict[str, Any]:
 
 
 def _note_time(session: dict[str, Any], when: dt.datetime | None) -> None:
-    text = iso(when)
-    if text:
-        session["first_at"] = min(value for value in (session.get("first_at"), text) if value)
-        session["last_at"] = max(value for value in (session.get("last_at"), text) if value)
+    if when is not None:
+        first = parse_ts(session.get("first_at"))
+        last = parse_ts(session.get("last_at"))
+        session["first_at"] = iso(min(first or when, when))
+        session["last_at"] = iso(max(last or when, when))
 
 
 def _note_model(session: dict[str, Any], model: str | None, *, sidechain: bool) -> None:
@@ -434,7 +452,8 @@ def _codex_turn(session: dict[str, Any], changed: dict[str, dict[str, Any]], ide
     return turn
 
 
-def apply_codex(record: dict[str, Any], session: dict[str, Any], changed: dict[str, dict[str, Any]], offset: int) -> None:
+def apply_codex(record: dict[str, Any], session: dict[str, Any], changed: dict[str, dict[str, Any]], offset: int,
+                boundaries: set[tuple[str, str, str, str]] | None = None) -> None:
     kind = record.get("type")
     payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
     when = parse_ts(record.get("timestamp"))
@@ -476,8 +495,13 @@ def apply_codex(record: dict[str, Any], session: dict[str, Any], changed: dict[s
     if kind == "event_msg":
         event = payload.get("type")
         if event == "task_started":
-            turn = _codex_turn(session, changed, safe_id(payload.get("turn_id")), when)
+            identity = safe_id(payload.get("turn_id"))
+            turn = _codex_turn(session, changed, identity, when)
             started = parse_ts(payload.get("started_at")) or when
+            if boundaries is not None and identity:
+                exact_start = _codex_timing_boundary(record, payload, "started_at")
+                if exact_start is not None:
+                    boundaries.add((turn["turn_key"], "start", iso(exact_start), ""))
             turn["started_at"] = iso(started) or turn["started_at"]
             turn["root_turn_id"] = safe_id(payload.get("root_turn_id")) or turn["root_turn_id"]
             attribution = payload.get("turn_attribution") if isinstance(payload.get("turn_attribution"), dict) else {}
@@ -498,8 +522,14 @@ def apply_codex(record: dict[str, Any], session: dict[str, Any], changed: dict[s
             if value is not None:
                 session["last_counter"] = value
         elif event in {"task_complete", "turn_aborted"}:
-            turn = _codex_turn(session, changed, safe_id(payload.get("turn_id")), when)
+            identity = safe_id(payload.get("turn_id"))
+            turn = _codex_turn(session, changed, identity, when)
             finished = parse_ts(payload.get("completed_at")) or when
+            if boundaries is not None and identity:
+                exact_end = _codex_timing_boundary(record, payload, "completed_at")
+                if exact_end is not None:
+                    state = "aborted" if event == "turn_aborted" else "succeeded"
+                    boundaries.add((turn["turn_key"], "end", iso(exact_end), state))
             turn["ended_at"] = iso(finished) or turn["ended_at"]
             duration = int_or_none(payload.get("duration_ms"))
             if duration is not None:
@@ -625,7 +655,7 @@ def scan_file(
         if reset:
             session, start = new_session_state(vendor), 0
         changed: dict[str, dict[str, Any]] = {}
-        apply = apply_claude if vendor == "anthropic" else apply_codex
+        boundaries: set[tuple[str, str, str, str]] = set()
         relevant = RELEVANT[vendor]
         handle.seek(start)
         offset = start
@@ -648,7 +678,10 @@ def scan_file(
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     record = None
             if isinstance(record, dict):
-                apply(record, session, changed, line_start)
+                if vendor == "anthropic":
+                    apply_claude(record, session, changed, line_start)
+                else:
+                    apply_codex(record, session, changed, line_start, boundaries)
             if lines % 2000 == 0 and time.monotonic() > deadline:
                 status = "budget"
                 break
@@ -657,10 +690,16 @@ def scan_file(
         changed[turn["turn_key"]] = turn
     if reset:
         connection.execute("DELETE FROM signal_turns WHERE file_id=?", (file_id,))
+        connection.execute("DELETE FROM signal_timing_turns WHERE file_id=?", (file_id,))
     rows = [_turn_row(file_id, session, turn) for turn in changed.values()]
     if rows:
         connection.executemany(
             f"INSERT OR REPLACE INTO signal_turns({','.join(TURN_COLUMNS)}) VALUES({','.join('?' for _ in TURN_COLUMNS)})", rows
+        )
+    if boundaries:
+        connection.executemany(
+            "INSERT OR IGNORE INTO signal_timing_turns VALUES(?,?,?,?,?)",
+            ((file_id, *boundary) for boundary in boundaries),
         )
     counts = connection.execute(
         "SELECT count(*), coalesce(sum(aborted),0) FROM signal_turns WHERE file_id=?", (file_id,)
@@ -707,7 +746,8 @@ def collect(
         """
         SELECT f.file_id, f.root_id, f.vendor, f.host_os, f.relative_path, f.size_bytes, f.mtime_ns
         FROM source_files f LEFT JOIN signal_files s ON s.file_id=f.file_id
-        WHERE s.file_id IS NULL OR s.parser_version<>? OR s.size_bytes<>f.size_bytes OR s.mtime_ns<>f.mtime_ns
+        WHERE s.file_id IS NULL OR (s.parser_version<>? AND s.status<>'source_missing')
+           OR s.size_bytes<>f.size_bytes OR s.mtime_ns<>f.mtime_ns
         ORDER BY f.mtime_ns DESC
         """,
         (PARSER_VERSION,),

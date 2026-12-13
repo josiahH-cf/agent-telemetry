@@ -56,6 +56,7 @@ STATIC_TRACKED_PATHS = {
     "consumer.py",
     "forecasting.py",
     "economics.py",
+    "execution_timing.py",
     "code_evidence.py",
     "metric_catalog.py",
     "dashboard.js",
@@ -66,6 +67,7 @@ STATIC_TRACKED_PATHS = {
     "data/schema/forecasting.schema.json",
     "data/schema/outcomes.schema.json",
     "data/schema/code_changes.schema.json",
+    "data/schema/execution_timing.schema.json",
     "data/schema/projects.schema.json",
     "data/schema/publications.schema.json",
     "data/schema/rounds.schema.json",
@@ -126,6 +128,7 @@ STATIC_TRACKED_PATHS = {
     "tests/test_consumer_top_sessions_rule.py",
     "tests/test_consumer_receipt_pass.py",
     "tests/test_consumer_managed_walk.py",
+    "tests/test_execution_timing.py",
     "tests/test_consumer_collector_resume.py",
     "tests/consumer_fixture.py",
     "tests/consumer_parity_expected.json",
@@ -139,7 +142,7 @@ STATIC_TRACKED_PATHS = {
 GENERATED_TRACKED_RE = re.compile(
     r"^data/(?:telemetry\.(?:json|js)|rounds\.json|"
     r"history/(?:cost|daily|measurement|global)-\d{4}-\d{2}-\d{2}\.json|"
-    r"machine/(?:MANIFEST\.json|(?:attention_days|code_changes|days|incidents|metrics|outcomes|projects|publications|rounds|sessions|specs|tests)\.jsonl))$"
+    r"machine/(?:MANIFEST\.json|(?:attention_days|code_changes|days|execution_timing|incidents|metrics|outcomes|projects|publications|rounds|sessions|specs|tests)\.jsonl))$"
 )
 LOG_RE = re.compile(
     r"^(?P<timestamp>\S+)\s+mode=(?P<mode>refresh|publish|catchup|lock-probe)"
