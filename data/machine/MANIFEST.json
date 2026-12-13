@@ -99,7 +99,7 @@
     {
       "coverage": {
         "from": "2026-09-09T03:18:25+00:00",
-        "to": "2026-12-13T19:10:43+00:00"
+        "to": "2026-12-13T19:52:21+00:00"
       },
       "dataset": "outcomes",
       "path": "data/machine/outcomes.jsonl",
@@ -107,10 +107,10 @@
         "from": "2026-09-09",
         "to": "2026-12-13"
       },
-      "rows": 6378,
+      "rows": 6379,
       "schema": "data/schema/outcomes.schema.json",
       "semantics": "Successor outcome receipts: original counts, dispositions, review and check fields, and optional performance classified by exact task timing or single-attempt OA delivery evidence. No native task identities or receipt content.",
-      "sha256": "2f763681983c07405141d219827f25a292ece8656d4b64d2cd4b8cd0159e7ddb"
+      "sha256": "3c3a8aaa864beff81621b9633b8c604a6fd14143543a9bc6c9f3bedc47395975"
     },
     {
       "coverage": {
@@ -207,7 +207,7 @@
       "dataset": "execution_timing",
       "path": "data/machine/execution_timing.jsonl",
       "report": {
-        "as_of": "2026-12-13T19:45:06.000000Z",
+        "as_of": "2026-12-13T20:00:06.000000Z",
         "windows": {
           "30": {
             "contract": "telemetry-execution-timing-v1",
@@ -791,17 +791,17 @@
                 "observed_to": "2026-12-12"
               },
               "timing_codex_turn": {
-                "eligible": 3462,
+                "eligible": 4605,
                 "exclusions": {
                   "conflicting_boundary": 23,
-                  "missing_boundary": 8
+                  "missing_boundary": 13
                 },
-                "incomplete": 8,
+                "incomplete": 13,
                 "invalid": 23,
-                "mean_seconds": 484.66365491110463,
-                "median_seconds": 353.0,
-                "n": 3431,
-                "observed_from": "2026-08-04",
+                "mean_seconds": 405.27161304442984,
+                "median_seconds": 281.0,
+                "n": 4569,
+                "observed_from": "2026-07-14",
                 "observed_to": "2026-12-13"
               },
               "timing_context": {
@@ -912,7 +912,7 @@
                 "status": "observed"
               },
               "codex_signals": {
-                "observations": 7670,
+                "observations": 8813,
                 "observed_from": "2026-02-28",
                 "observed_to": "2026-12-13",
                 "status": "observed"
@@ -951,12 +951,12 @@
           }
         }
       },
-      "rows": 9281,
+      "rows": 10424,
       "schema": "data/schema/execution_timing.schema.json",
       "semantics": "One deidentified sample per stable measurement subject and metric. Date is the UTC cohort date. Interval microseconds are relative to the first boundary; union them to reproduce duration. Identical rows can represent distinct subjects. Incomplete and invalid samples have no duration.",
-      "sha256": "56640d532a18f230b960e8e2d7cc54d912d7653454acf3c9ebbdb99d5fbd42ca"
+      "sha256": "f42b78a4b3eb2e31496fa97621047b360c2b93155f641c3231ed7ae059906c35"
     }
   ],
-  "generated_at": "2026-12-13T19:45:06+00:00",
+  "generated_at": "2026-12-13T20:00:06+00:00",
   "schema_version": 1
 }
