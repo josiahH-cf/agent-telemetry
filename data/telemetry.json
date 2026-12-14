@@ -706,7 +706,7 @@
     "sources_available": 3,
     "sources_enabled": 5
   },
-  "generated_at": "2026-12-14T01:37:20+00:00",
+  "generated_at": "2026-12-14T01:45:06+00:00",
   "history": [
     {
       "accept_commits": 7,
@@ -54349,7 +54349,7 @@
       "accept_commits": 0,
       "accepted_steps": 0,
       "builder_models": {},
-      "collected_at": "2026-12-14T01:37:20+00:00",
+      "collected_at": "2026-12-14T01:45:06+00:00",
       "coverage_corrections": [
         {
           "date": "2026-08-02",
@@ -94764,7 +94764,7 @@
               "unattributed": 0
             }
           },
-          "collected_at": "2026-12-14T01:37:20+00:00",
+          "collected_at": "2026-12-14T01:45:06+00:00",
           "date": "2026-12-14",
           "schema_version": 2,
           "vendors": {
@@ -94780,7 +94780,21 @@
                 "unestimated_tokens": 0,
                 "unpriced_tokens": 0
               },
-              "by_model": {},
+              "by_model": {
+                "claude-opus-5-5": {
+                  "best_effort_estimate": null,
+                  "classes": {
+                    "cache_read_tokens": 13447,
+                    "cache_write_1h_tokens": 42177,
+                    "cache_write_5m_tokens": 0,
+                    "input_tokens": 4,
+                    "output_tokens": 15
+                  },
+                  "tokens": 55643,
+                  "unpriced_tokens": 0,
+                  "usd": 0.340421
+                }
+              },
               "by_scope": {
                 "loop": {
                   "best_effort_estimate": {
@@ -94818,36 +94832,89 @@
                     "unestimated_tokens": 0,
                     "unpriced_tokens": 0
                   },
-                  "by_model": {},
-                  "classes": {
-                    "cache_read_tokens": 0,
-                    "cache_write_1h_tokens": 0,
-                    "cache_write_5m_tokens": 0,
-                    "input_tokens": 0,
-                    "output_tokens": 0
+                  "by_model": {
+                    "claude-opus-5-5": {
+                      "best_effort_estimate": null,
+                      "classes": {
+                        "cache_read_tokens": 13447,
+                        "cache_write_1h_tokens": 42177,
+                        "cache_write_5m_tokens": 0,
+                        "input_tokens": 4,
+                        "output_tokens": 15
+                      },
+                      "tokens": 55643,
+                      "unpriced_tokens": 0,
+                      "usd": 0.340421
+                    }
                   },
-                  "tokens": 0,
+                  "classes": {
+                    "cache_read_tokens": 13447,
+                    "cache_write_1h_tokens": 42177,
+                    "cache_write_5m_tokens": 0,
+                    "input_tokens": 4,
+                    "output_tokens": 15
+                  },
+                  "tokens": 55643,
                   "unpriced_tokens": 0,
-                  "usd": 0.0
+                  "usd": 0.340421
                 }
               },
-              "tokens": 0,
+              "tokens": 55643,
               "unpriced_tokens": 0,
-              "usd": 0.0
+              "usd": 0.340421
             },
             "openai": {
               "best_effort_estimate": {
                 "basis": "current_verified_rate_envelope",
                 "caveat": "estimates_are_separate_from_exact_cost_and_omit_unknown_turn_level_long_context",
-                "estimated_tokens": 0,
-                "high_usd": null,
-                "low_usd": null,
-                "midpoint_usd": null,
-                "status": "not_needed",
+                "estimated_tokens": 1495310,
+                "high_usd": 2.36906,
+                "low_usd": 0.023691,
+                "midpoint_usd": 1.196375,
+                "status": "available",
                 "unestimated_tokens": 0,
-                "unpriced_tokens": 0
+                "unpriced_tokens": 1495310
               },
-              "by_model": {},
+              "by_model": {
+                "gpt-6.3-astra": {
+                  "best_effort_estimate": {
+                    "basis": "current_verified_rate_envelope",
+                    "candidate_models": [
+                      "gpt-5.3-codex",
+                      "gpt-5.4",
+                      "gpt-5.4-mini",
+                      "gpt-5.5",
+                      "gpt-5.6-luna",
+                      "gpt-5.6-sol",
+                      "gpt-5.6-terra",
+                      "gpt-6-astra",
+                      "gpt-6-luna",
+                      "gpt-6-sol",
+                      "gpt-6.1-sol",
+                      "gpt-6.1-terra",
+                      "gpt-6.2-astra",
+                      "gpt-6.2-sol"
+                    ],
+                    "caveat": "unknown_model_and_no_turn_level_long_context",
+                    "estimated_tokens": 1495310,
+                    "high_usd": 2.36906,
+                    "low_usd": 0.023691,
+                    "midpoint_usd": 1.196375,
+                    "status": "available",
+                    "unpriced_tokens": 1495310
+                  },
+                  "classes": {
+                    "cache_write_tokens": 0,
+                    "cached_input_tokens": 1425920,
+                    "input_tokens": 1489079,
+                    "output_tokens": 6231,
+                    "reasoning_output_tokens": 116
+                  },
+                  "tokens": 1495310,
+                  "unpriced_tokens": 1495310,
+                  "usd": 0.0
+                }
+              },
               "by_scope": {
                 "loop": {
                   "best_effort_estimate": {
@@ -94877,29 +94944,68 @@
                   "best_effort_estimate": {
                     "basis": "current_verified_rate_envelope",
                     "caveat": "estimates_are_separate_from_exact_cost_and_omit_unknown_turn_level_long_context",
-                    "estimated_tokens": 0,
-                    "high_usd": null,
-                    "low_usd": null,
-                    "midpoint_usd": null,
-                    "status": "not_needed",
+                    "estimated_tokens": 1495310,
+                    "high_usd": 2.36906,
+                    "low_usd": 0.023691,
+                    "midpoint_usd": 1.196375,
+                    "status": "available",
                     "unestimated_tokens": 0,
-                    "unpriced_tokens": 0
+                    "unpriced_tokens": 1495310
                   },
-                  "by_model": {},
+                  "by_model": {
+                    "gpt-6.3-astra": {
+                      "best_effort_estimate": {
+                        "basis": "current_verified_rate_envelope",
+                        "candidate_models": [
+                          "gpt-5.3-codex",
+                          "gpt-5.4",
+                          "gpt-5.4-mini",
+                          "gpt-5.5",
+                          "gpt-5.6-luna",
+                          "gpt-5.6-sol",
+                          "gpt-5.6-terra",
+                          "gpt-6-astra",
+                          "gpt-6-luna",
+                          "gpt-6-sol",
+                          "gpt-6.1-sol",
+                          "gpt-6.1-terra",
+                          "gpt-6.2-astra",
+                          "gpt-6.2-sol"
+                        ],
+                        "caveat": "unknown_model_and_no_turn_level_long_context",
+                        "estimated_tokens": 1495310,
+                        "high_usd": 2.36906,
+                        "low_usd": 0.023691,
+                        "midpoint_usd": 1.196375,
+                        "status": "available",
+                        "unpriced_tokens": 1495310
+                      },
+                      "classes": {
+                        "cache_write_tokens": 0,
+                        "cached_input_tokens": 1425920,
+                        "input_tokens": 1489079,
+                        "output_tokens": 6231,
+                        "reasoning_output_tokens": 116
+                      },
+                      "tokens": 1495310,
+                      "unpriced_tokens": 1495310,
+                      "usd": 0.0
+                    }
+                  },
                   "classes": {
                     "cache_write_tokens": 0,
-                    "cached_input_tokens": 0,
-                    "input_tokens": 0,
-                    "output_tokens": 0,
-                    "reasoning_output_tokens": 0
+                    "cached_input_tokens": 1425920,
+                    "input_tokens": 1489079,
+                    "output_tokens": 6231,
+                    "reasoning_output_tokens": 116
                   },
-                  "tokens": 0,
-                  "unpriced_tokens": 0,
+                  "tokens": 1495310,
+                  "unpriced_tokens": 1495310,
                   "usd": 0.0
                 }
               },
-              "tokens": 0,
-              "unpriced_tokens": 0,
+              "tokens": 1495310,
+              "unpriced_tokens": 1495310,
               "usd": 0.0
             }
           }
@@ -94936,7 +95042,7 @@
             "unattributed": 0
           },
           "judge_tokens": 4104753807,
-          "sessions_found": 5052,
+          "sessions_found": 5053,
           "unpriced_tokens": 0,
           "usd_computed": 3863.456722
         },
@@ -94982,7 +95088,7 @@
           "age_hours": 0.0,
           "capture_status": "automatic_success",
           "freshness_max_age_hours": 1.0,
-          "observed_at": "2026-12-14T01:37:17.827000+00:00",
+          "observed_at": "2026-12-14T01:45:04.520000+00:00",
           "provider": "anthropic",
           "quota_status": "available",
           "quota_windows": [
@@ -94991,10 +95097,10 @@
               "capture_status": "automatic_success",
               "display_label": "Seven-day window",
               "freshness_status": "available",
-              "observed_at": "2026-12-14T01:37:17.827000+00:00",
+              "observed_at": "2026-12-14T01:45:04.520000+00:00",
               "provider": "anthropic",
               "remaining_percent": 2.0,
-              "resets_at": "2026-12-15T16:59:59.796205+00:00",
+              "resets_at": "2026-12-15T17:00:00.473505+00:00",
               "source": "claude_slash_usage_local_snapshot",
               "used_percent": 98.0,
               "window": "seven_day",
@@ -95006,19 +95112,19 @@
           "source": "claude_slash_usage_local_snapshot"
         },
         "openai": {
-          "age_hours": 5.4,
+          "age_hours": 0.0,
           "capture_status": "observed",
           "freshness_max_age_hours": 2.0,
-          "observed_at": "2026-12-13T20:12:21+00:00",
+          "observed_at": "2026-12-14T01:45:15+00:00",
           "provider": "openai",
-          "quota_status": "stale",
+          "quota_status": "available",
           "quota_windows": [
             {
-              "age_hours": 5.4,
+              "age_hours": 0.0,
               "capture_status": "observed",
               "display_label": "Primary window",
-              "freshness_status": "stale",
-              "observed_at": "2026-12-13T20:12:21+00:00",
+              "freshness_status": "available",
+              "observed_at": "2026-12-14T01:45:15+00:00",
               "provider": "openai",
               "remaining_percent": 61.0,
               "resets_at": "2026-12-19T06:00:56+00:00",
@@ -95029,7 +95135,7 @@
             }
           ],
           "remaining_percent": 61.0,
-          "remaining_status": "stale",
+          "remaining_status": "available",
           "source": "rollout_token_count"
         }
       },
@@ -95163,15 +95269,15 @@
             "claude-opus-5-5": {
               "best_effort_estimate": null,
               "classes": {
-                "cache_read_tokens": 30833782862,
-                "cache_write_1h_tokens": 152197428,
+                "cache_read_tokens": 30833796309,
+                "cache_write_1h_tokens": 152239605,
                 "cache_write_5m_tokens": 352043594,
-                "input_tokens": 266748,
-                "output_tokens": 144236778
+                "input_tokens": 266752,
+                "output_tokens": 144236793
               },
-              "tokens": 31482527410,
+              "tokens": 31482583053,
               "unpriced_tokens": 0,
-              "usd": 12030.356518
+              "usd": 12030.69694
             },
             "claude-sonnet-5": {
               "best_effort_estimate": null,
@@ -95520,15 +95626,15 @@
                 "claude-opus-5-5": {
                   "best_effort_estimate": null,
                   "classes": {
-                    "cache_read_tokens": 4990310815,
-                    "cache_write_1h_tokens": 72906202,
+                    "cache_read_tokens": 4990324262,
+                    "cache_write_1h_tokens": 72948379,
                     "cache_write_5m_tokens": 9495445,
-                    "input_tokens": 40786,
-                    "output_tokens": 20798199
+                    "input_tokens": 40790,
+                    "output_tokens": 20798214
                   },
-                  "tokens": 5093551447,
+                  "tokens": 5093607090,
                   "unpriced_tokens": 0,
-                  "usd": 2044.916128
+                  "usd": 2045.256549
                 },
                 "claude-sonnet-5": {
                   "best_effort_estimate": null,
@@ -95571,34 +95677,34 @@
                 }
               },
               "classes": {
-                "cache_read_tokens": 5375304984,
-                "cache_write_1h_tokens": 179095853,
+                "cache_read_tokens": 5375318431,
+                "cache_write_1h_tokens": 179138030,
                 "cache_write_5m_tokens": 9675394,
-                "input_tokens": 54274,
-                "output_tokens": 31077042
+                "input_tokens": 54278,
+                "output_tokens": 31077057
               },
-              "tokens": 5595207547,
+              "tokens": 5595263190,
               "unpriced_tokens": 106903,
-              "usd": 2906.587362
+              "usd": 2906.927783
             }
           },
           "loop_share": 0.9006,
           "sessions": 10082,
-          "tokens": 56283702421,
+          "tokens": 56283758064,
           "unpriced_tokens": 1665565,
-          "usd": 33151.375043
+          "usd": 33151.715465
         },
         "openai": {
           "best_effort_estimate": {
             "basis": "current_verified_rate_envelope",
             "caveat": "estimates_are_separate_from_exact_cost_and_omit_unknown_turn_level_long_context",
-            "estimated_tokens": 11429940945,
-            "high_usd": 14573.187122,
-            "low_usd": 145.731871,
-            "midpoint_usd": 7359.459496,
+            "estimated_tokens": 11431436255,
+            "high_usd": 14575.556182,
+            "low_usd": 145.755561,
+            "midpoint_usd": 7360.655872,
             "status": "available",
             "unestimated_tokens": 0,
-            "unpriced_tokens": 11429940945
+            "unpriced_tokens": 11431436255
           },
           "by_model": {
             "codex-auto-review": {
@@ -95879,22 +95985,22 @@
                   "gpt-6.2-sol"
                 ],
                 "caveat": "unknown_model_and_no_turn_level_long_context",
-                "estimated_tokens": 1156665199,
-                "high_usd": 1368.615678,
-                "low_usd": 13.686157,
-                "midpoint_usd": 691.150917,
+                "estimated_tokens": 1158160509,
+                "high_usd": 1370.984738,
+                "low_usd": 13.709847,
+                "midpoint_usd": 692.347293,
                 "status": "available",
-                "unpriced_tokens": 1156665199
+                "unpriced_tokens": 1158160509
               },
               "classes": {
                 "cache_write_tokens": 0,
-                "cached_input_tokens": 1143671168,
-                "input_tokens": 1154290094,
-                "output_tokens": 2375105,
-                "reasoning_output_tokens": 382020
+                "cached_input_tokens": 1145097088,
+                "input_tokens": 1155779173,
+                "output_tokens": 2381336,
+                "reasoning_output_tokens": 382136
               },
-              "tokens": 1156665199,
-              "unpriced_tokens": 1156665199,
+              "tokens": 1158160509,
+              "unpriced_tokens": 1158160509,
               "usd": 0.0
             },
             "unknown": {
@@ -96069,13 +96175,13 @@
               "best_effort_estimate": {
                 "basis": "current_verified_rate_envelope",
                 "caveat": "estimates_are_separate_from_exact_cost_and_omit_unknown_turn_level_long_context",
-                "estimated_tokens": 11429370926,
-                "high_usd": 14571.353692,
-                "low_usd": 145.713537,
-                "midpoint_usd": 7358.533614,
+                "estimated_tokens": 11430866236,
+                "high_usd": 14573.722752,
+                "low_usd": 145.737227,
+                "midpoint_usd": 7359.72999,
                 "status": "available",
                 "unestimated_tokens": 0,
-                "unpriced_tokens": 11429370926
+                "unpriced_tokens": 11430866236
               },
               "by_model": {
                 "codex-auto-review": {
@@ -96356,22 +96462,22 @@
                       "gpt-6.2-sol"
                     ],
                     "caveat": "unknown_model_and_no_turn_level_long_context",
-                    "estimated_tokens": 1156665199,
-                    "high_usd": 1368.615678,
-                    "low_usd": 13.686157,
-                    "midpoint_usd": 691.150917,
+                    "estimated_tokens": 1158160509,
+                    "high_usd": 1370.984738,
+                    "low_usd": 13.709847,
+                    "midpoint_usd": 692.347293,
                     "status": "available",
-                    "unpriced_tokens": 1156665199
+                    "unpriced_tokens": 1158160509
                   },
                   "classes": {
                     "cache_write_tokens": 0,
-                    "cached_input_tokens": 1143671168,
-                    "input_tokens": 1154290094,
-                    "output_tokens": 2375105,
-                    "reasoning_output_tokens": 382020
+                    "cached_input_tokens": 1145097088,
+                    "input_tokens": 1155779173,
+                    "output_tokens": 2381336,
+                    "reasoning_output_tokens": 382136
                   },
-                  "tokens": 1156665199,
-                  "unpriced_tokens": 1156665199,
+                  "tokens": 1158160509,
+                  "unpriced_tokens": 1158160509,
                   "usd": 0.0
                 },
                 "unknown": {
@@ -96415,20 +96521,20 @@
               },
               "classes": {
                 "cache_write_tokens": 0,
-                "cached_input_tokens": 57995471014,
-                "input_tokens": 59013313076,
-                "output_tokens": 188754959,
-                "reasoning_output_tokens": 81241517
+                "cached_input_tokens": 57996896934,
+                "input_tokens": 59014802155,
+                "output_tokens": 188761190,
+                "reasoning_output_tokens": 81241633
               },
-              "tokens": 59202068035,
-              "unpriced_tokens": 11429370926,
+              "tokens": 59203563345,
+              "unpriced_tokens": 11430866236,
               "usd": 20873.017961
             }
           },
           "loop_share": 0.1197,
-          "sessions": 5052,
-          "tokens": 67254173012,
-          "unpriced_tokens": 11429940945,
+          "sessions": 5053,
+          "tokens": 67255668322,
+          "unpriced_tokens": 11431436255,
           "usd": 26887.975263
         }
       }
@@ -161820,12 +161926,12 @@
           "closed_waiting_seconds": 628.168,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 3286932.529,
+          "elapsed_seconds": 3312747.314,
           "environment": "personal",
-          "events": 1919,
+          "events": 1922,
           "first_at": "2026-11-05T17:26:23+00:00",
           "human_interventions": 7,
-          "last_at": "2026-12-13T18:28:36+00:00",
+          "last_at": "2026-12-14T01:38:50+00:00",
           "linkage": "exact",
           "measurement_complete": false,
           "measurement_since": "2026-11-05T17:26:23.624Z",
@@ -161834,7 +161940,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -162220,12 +162326,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1783532.955,
+          "elapsed_seconds": 1809349.147,
           "environment": "personal",
-          "events": 856,
+          "events": 859,
           "first_at": "2026-11-23T03:03:13+00:00",
           "human_interventions": 2,
-          "last_at": "2026-12-13T18:28:46+00:00",
+          "last_at": "2026-12-14T01:39:02+00:00",
           "linkage": "exact",
           "measurement_complete": true,
           "measurement_since": "2026-11-23T03:03:13.079Z",
@@ -162234,7 +162340,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -163121,12 +163227,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1799916.01,
+          "elapsed_seconds": 1825732.336,
           "environment": "personal",
-          "events": 674,
+          "events": 677,
           "first_at": "2026-11-22T22:30:10+00:00",
           "human_interventions": 2,
-          "last_at": "2026-12-13T18:28:46+00:00",
+          "last_at": "2026-12-14T01:39:03+00:00",
           "linkage": "exact",
           "measurement_complete": false,
           "measurement_since": "2026-11-22T22:30:10.855Z",
@@ -163135,7 +163241,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -163271,12 +163377,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 3257230.331,
+          "elapsed_seconds": 3283046.8,
           "environment": "personal",
-          "events": 843,
+          "events": 846,
           "first_at": "2026-11-06T01:41:37+00:00",
           "human_interventions": 2,
-          "last_at": "2026-12-13T18:28:47+00:00",
+          "last_at": "2026-12-14T01:39:04+00:00",
           "linkage": "exact",
           "measurement_complete": true,
           "measurement_since": "2026-11-06T01:41:37.364Z",
@@ -163285,7 +163391,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -164069,12 +164175,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1812601.954,
+          "elapsed_seconds": 1838418.979,
           "environment": "personal",
-          "events": 570,
+          "events": 573,
           "first_at": "2026-11-22T18:58:46+00:00",
           "human_interventions": 2,
-          "last_at": "2026-12-13T18:28:48+00:00",
+          "last_at": "2026-12-14T01:39:05+00:00",
           "linkage": "exact",
           "measurement_complete": false,
           "measurement_since": "2026-11-22T18:58:46.477Z",
@@ -164083,7 +164189,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -164669,12 +164775,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1812116.507,
+          "elapsed_seconds": 1837933.935,
           "environment": "personal",
-          "events": 663,
+          "events": 666,
           "first_at": "2026-11-22T19:06:52+00:00",
           "human_interventions": 2,
-          "last_at": "2026-12-13T18:28:49+00:00",
+          "last_at": "2026-12-14T01:39:06+00:00",
           "linkage": "exact",
           "measurement_complete": true,
           "measurement_since": "2026-11-22T19:06:52.714Z",
@@ -164683,7 +164789,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -166569,12 +166675,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1785549.28,
+          "elapsed_seconds": 1811367.012,
           "environment": "personal",
-          "events": 675,
+          "events": 678,
           "first_at": "2026-11-23T02:29:40+00:00",
           "human_interventions": 1,
-          "last_at": "2026-12-13T18:28:50+00:00",
+          "last_at": "2026-12-14T01:39:07+00:00",
           "linkage": "exact",
           "measurement_complete": true,
           "measurement_since": "2026-11-23T02:29:40.866Z",
@@ -166583,7 +166689,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -167716,12 +167822,12 @@
           "closed_waiting_seconds": 89.02,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 3295466.913,
+          "elapsed_seconds": 3321284.604,
           "environment": "personal",
-          "events": 1763,
+          "events": 1766,
           "first_at": "2026-11-05T15:04:24+00:00",
           "human_interventions": 13,
-          "last_at": "2026-12-13T18:28:51+00:00",
+          "last_at": "2026-12-14T01:39:08+00:00",
           "linkage": "exact",
           "measurement_complete": true,
           "measurement_since": "2026-11-05T15:04:24.242Z",
@@ -167730,7 +167836,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -168267,12 +168373,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 3295472.131,
+          "elapsed_seconds": 3321290.057,
           "environment": "personal",
-          "events": 1061,
+          "events": 1064,
           "first_at": "2026-11-05T15:04:19+00:00",
           "human_interventions": 5,
-          "last_at": "2026-12-13T18:28:51+00:00",
+          "last_at": "2026-12-14T01:39:09+00:00",
           "linkage": "exact",
           "measurement_complete": true,
           "measurement_since": "2026-11-05T15:04:19.612Z",
@@ -168281,7 +168387,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "proj-f2223e24",
@@ -168815,12 +168921,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1803785.88,
+          "elapsed_seconds": 1829604.159,
           "environment": "personal",
-          "events": 641,
+          "events": 644,
           "first_at": "2026-11-22T21:25:46+00:00",
           "human_interventions": 1,
-          "last_at": "2026-12-13T18:28:52+00:00",
+          "last_at": "2026-12-14T01:39:10+00:00",
           "linkage": "exact",
           "measurement_complete": false,
           "measurement_since": "2026-11-22T21:25:46.529Z",
@@ -168829,7 +168935,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -168865,12 +168971,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1779440.857,
+          "elapsed_seconds": 1805259.657,
           "environment": "personal",
-          "events": 724,
+          "events": 727,
           "first_at": "2026-11-23T04:11:32+00:00",
           "human_interventions": 2,
-          "last_at": "2026-12-13T18:28:53+00:00",
+          "last_at": "2026-12-14T01:39:12+00:00",
           "linkage": "exact",
           "measurement_complete": false,
           "measurement_since": "2026-11-23T04:11:32.455Z",
@@ -168879,7 +168985,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -169515,12 +169621,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 3267982.715,
+          "elapsed_seconds": 3293810.618,
           "environment": "personal",
-          "events": 2188,
+          "events": 2191,
           "first_at": "2026-11-05T22:42:31+00:00",
           "human_interventions": 22,
-          "last_at": "2026-12-13T18:28:54+00:00",
+          "last_at": "2026-12-14T01:39:22+00:00",
           "linkage": "exact",
           "measurement_complete": false,
           "measurement_since": "2026-11-05T22:42:31.579Z",
@@ -169529,7 +169635,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "proj-f2223e24",
@@ -170465,12 +170571,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1814985.838,
+          "elapsed_seconds": 1840807.801,
           "environment": "personal",
-          "events": 737,
+          "events": 740,
           "first_at": "2026-11-22T18:19:15+00:00",
           "human_interventions": 4,
-          "last_at": "2026-12-13T18:29:01+00:00",
+          "last_at": "2026-12-14T01:39:23+00:00",
           "linkage": "exact",
           "measurement_complete": true,
           "measurement_since": "2026-11-22T18:19:15.552Z",
@@ -170479,7 +170585,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -170915,12 +171021,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1815205.606,
+          "elapsed_seconds": 1841027.405,
           "environment": "personal",
-          "events": 845,
+          "events": 848,
           "first_at": "2026-11-22T18:15:37+00:00",
           "human_interventions": 2,
-          "last_at": "2026-12-13T18:29:02+00:00",
+          "last_at": "2026-12-14T01:39:24+00:00",
           "linkage": "exact",
           "measurement_complete": false,
           "measurement_since": "2026-11-22T18:15:37.389Z",
@@ -170929,7 +171035,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -171165,12 +171271,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1809547.62,
+          "elapsed_seconds": 1835369.332,
           "environment": "personal",
-          "events": 553,
+          "events": 556,
           "first_at": "2026-11-22T19:49:56+00:00",
           "human_interventions": 1,
-          "last_at": "2026-12-13T18:29:04+00:00",
+          "last_at": "2026-12-14T01:39:26+00:00",
           "linkage": "exact",
           "measurement_complete": false,
           "measurement_since": "2026-11-22T19:49:56.916Z",
@@ -171179,7 +171285,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -174065,12 +174171,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 3286627.803,
+          "elapsed_seconds": 3312449.981,
           "environment": "personal",
-          "events": 3073,
+          "events": 3076,
           "first_at": "2026-11-05T17:31:57+00:00",
           "human_interventions": 24,
-          "last_at": "2026-12-13T18:29:05+00:00",
+          "last_at": "2026-12-14T01:39:27+00:00",
           "linkage": "exact",
           "measurement_complete": true,
           "measurement_since": "2026-11-05T17:31:57.772Z",
@@ -174079,7 +174185,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -175812,12 +175918,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1799991.039,
+          "elapsed_seconds": 1825813.517,
           "environment": "personal",
-          "events": 1320,
+          "events": 1323,
           "first_at": "2026-11-22T22:29:15+00:00",
           "human_interventions": 14,
-          "last_at": "2026-12-13T18:29:06+00:00",
+          "last_at": "2026-12-14T01:39:29+00:00",
           "linkage": "exact",
           "measurement_complete": false,
           "measurement_since": "2026-11-22T22:29:15.852Z",
@@ -175826,7 +175932,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -176763,12 +176869,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1774360.19,
+          "elapsed_seconds": 1800182.822,
           "environment": "personal",
-          "events": 654,
+          "events": 657,
           "first_at": "2026-11-23T05:36:27+00:00",
           "human_interventions": 2,
-          "last_at": "2026-12-13T18:29:07+00:00",
+          "last_at": "2026-12-14T01:39:30+00:00",
           "linkage": "exact",
           "measurement_complete": true,
           "measurement_since": "2026-11-23T05:36:27.748Z",
@@ -176777,7 +176883,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -176863,12 +176969,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1815035.839,
+          "elapsed_seconds": 1840858.525,
           "environment": "personal",
-          "events": 814,
+          "events": 817,
           "first_at": "2026-11-22T18:18:33+00:00",
           "human_interventions": 6,
-          "last_at": "2026-12-13T18:29:09+00:00",
+          "last_at": "2026-12-14T01:39:31+00:00",
           "linkage": "exact",
           "measurement_complete": false,
           "measurement_since": "2026-11-22T18:18:33.162Z",
@@ -176877,7 +176983,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -178358,12 +178464,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1810038.406,
+          "elapsed_seconds": 1835861.352,
           "environment": "personal",
-          "events": 680,
+          "events": 683,
           "first_at": "2026-11-22T19:41:51+00:00",
           "human_interventions": 1,
-          "last_at": "2026-12-13T18:29:09+00:00",
+          "last_at": "2026-12-14T01:39:32+00:00",
           "linkage": "exact",
           "measurement_complete": false,
           "measurement_since": "2026-11-22T19:41:51.550Z",
@@ -178372,7 +178478,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -178758,12 +178864,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1797376.047,
+          "elapsed_seconds": 1823205.07,
           "environment": "personal",
-          "events": 648,
+          "events": 651,
           "first_at": "2026-11-22T23:12:54+00:00",
           "human_interventions": 1,
-          "last_at": "2026-12-13T18:29:10+00:00",
+          "last_at": "2026-12-14T01:39:40+00:00",
           "linkage": "exact",
           "measurement_complete": true,
           "measurement_since": "2026-11-22T23:12:54.951Z",
@@ -178772,7 +178878,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -179408,12 +179514,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1803101.69,
+          "elapsed_seconds": 1828937.639,
           "environment": "personal",
-          "events": 825,
+          "events": 828,
           "first_at": "2026-11-22T21:37:30+00:00",
           "human_interventions": 6,
-          "last_at": "2026-12-13T18:29:11+00:00",
+          "last_at": "2026-12-14T01:39:47+00:00",
           "linkage": "exact",
           "measurement_complete": false,
           "measurement_since": "2026-11-22T21:37:30.299Z",
@@ -179422,7 +179528,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -180058,12 +180164,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 928025.845,
+          "elapsed_seconds": 953862.42,
           "environment": "personal",
-          "events": 406,
+          "events": 409,
           "first_at": "2026-12-03T00:42:07+00:00",
           "human_interventions": 4,
-          "last_at": "2026-12-13T18:29:13+00:00",
+          "last_at": "2026-12-14T01:39:49+00:00",
           "linkage": "exact",
           "measurement_complete": false,
           "measurement_since": "2026-12-03T00:42:07.466Z",
@@ -180072,7 +180178,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -180090,7 +180196,7 @@
           "review_verdict": null,
           "unpriced_tokens": 0,
           "updates_applied": 2,
-          "updates_failed": 48,
+          "updates_failed": 49,
           "usage_attribution": "exact-exclusive-session",
           "vendors": [
             "openai"
@@ -180408,12 +180514,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1794873.218,
+          "elapsed_seconds": 1820706.86,
           "environment": "personal",
-          "events": 858,
+          "events": 861,
           "first_at": "2026-11-22T23:54:47+00:00",
           "human_interventions": 1,
-          "last_at": "2026-12-13T18:29:20+00:00",
+          "last_at": "2026-12-14T01:39:53+00:00",
           "linkage": "exact",
           "measurement_complete": true,
           "measurement_since": "2026-11-22T23:54:47.131Z",
@@ -180422,7 +180528,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -180608,12 +180714,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1806921.373,
+          "elapsed_seconds": 1832752.398,
           "environment": "personal",
-          "events": 868,
+          "events": 871,
           "first_at": "2026-11-22T20:34:02+00:00",
           "human_interventions": 5,
-          "last_at": "2026-12-13T18:29:23+00:00",
+          "last_at": "2026-12-14T01:39:54+00:00",
           "linkage": "exact",
           "measurement_complete": false,
           "measurement_since": "2026-11-22T20:34:02.550Z",
@@ -180622,7 +180728,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -180658,12 +180764,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1798772.845,
+          "elapsed_seconds": 1824604.526,
           "environment": "personal",
-          "events": 663,
+          "events": 666,
           "first_at": "2026-11-22T22:49:51+00:00",
           "human_interventions": 2,
-          "last_at": "2026-12-13T18:29:24+00:00",
+          "last_at": "2026-12-14T01:39:56+00:00",
           "linkage": "exact",
           "measurement_complete": false,
           "measurement_since": "2026-11-22T22:49:51.830Z",
@@ -180672,7 +180778,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -180708,12 +180814,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1802550.781,
+          "elapsed_seconds": 1828382.463,
           "environment": "personal",
-          "events": 881,
+          "events": 884,
           "first_at": "2026-11-22T21:46:54+00:00",
           "human_interventions": 6,
-          "last_at": "2026-12-13T18:29:25+00:00",
+          "last_at": "2026-12-14T01:39:57+00:00",
           "linkage": "exact",
           "measurement_complete": true,
           "measurement_since": "2026-11-22T21:46:54.782Z",
@@ -180722,7 +180828,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -181608,12 +181714,12 @@
           "closed_waiting_seconds": 144.451,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1796174.005,
+          "elapsed_seconds": 1822005.185,
           "environment": "personal",
-          "events": 2298,
+          "events": 2301,
           "first_at": "2026-11-22T23:33:12+00:00",
           "human_interventions": 24,
-          "last_at": "2026-12-13T18:29:26+00:00",
+          "last_at": "2026-12-14T01:39:58+00:00",
           "linkage": "exact",
           "measurement_complete": true,
           "measurement_since": "2026-11-22T23:33:12.942Z",
@@ -181622,7 +181728,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -181758,12 +181864,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1794640.582,
+          "elapsed_seconds": 1820470.17,
           "environment": "personal",
-          "events": 1013,
+          "events": 1016,
           "first_at": "2026-11-22T23:58:48+00:00",
           "human_interventions": 8,
-          "last_at": "2026-12-13T18:29:29+00:00",
+          "last_at": "2026-12-14T01:39:59+00:00",
           "linkage": "exact",
           "measurement_complete": true,
           "measurement_since": "2026-11-22T23:58:48.836Z",
@@ -181772,7 +181878,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -182108,12 +182214,12 @@
           "closed_waiting_seconds": 32645.033,
           "delivered": true,
           "disposition": "satisfied",
-          "elapsed_seconds": 432798.517,
+          "elapsed_seconds": 458425.185,
           "environment": "personal",
-          "events": 1993,
+          "events": 2003,
           "first_at": "2026-12-08T18:24:13+00:00",
-          "human_interventions": 159,
-          "last_at": "2026-12-13T18:37:31+00:00",
+          "human_interventions": 160,
+          "last_at": "2026-12-14T01:44:38+00:00",
           "linkage": "exact",
           "measurement_complete": true,
           "measurement_since": "2026-12-08T18:24:13.325Z",
@@ -182122,7 +182228,7 @@
           "outcome_kind": "direct",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "unattributed",
             "project_id": null,
@@ -182558,12 +182664,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1811336.271,
+          "elapsed_seconds": 1837171.356,
           "environment": "personal",
-          "events": 796,
+          "events": 799,
           "first_at": "2026-11-22T19:20:34+00:00",
           "human_interventions": 2,
-          "last_at": "2026-12-13T18:29:30+00:00",
+          "last_at": "2026-12-14T01:40:05+00:00",
           "linkage": "exact",
           "measurement_complete": false,
           "measurement_since": "2026-11-22T19:20:34.272Z",
@@ -182572,7 +182678,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -182756,12 +182862,12 @@
           "closed_waiting_seconds": null,
           "delivered": false,
           "disposition": "active",
-          "elapsed_seconds": 1797851.062,
+          "elapsed_seconds": 1823685.947,
           "environment": "personal",
-          "events": 649,
+          "events": 652,
           "first_at": "2026-11-22T23:05:20+00:00",
           "human_interventions": 1,
-          "last_at": "2026-12-13T18:29:31+00:00",
+          "last_at": "2026-12-14T01:40:06+00:00",
           "linkage": "exact",
           "measurement_complete": false,
           "measurement_since": "2026-11-22T23:05:20.330Z",
@@ -182770,7 +182876,7 @@
           "outcome_kind": "implementation",
           "performance": {
             "attempts": null,
-            "date": "2026-12-13",
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "exact",
             "project_id": "obsidian-agent",
@@ -209419,6 +209525,54 @@
           "performance": {
             "attempts": null,
             "date": "2026-12-06",
+            "failed_attempts": null,
+            "project_attribution": "unattributed",
+            "project_id": null,
+            "reason": "missing_delivery_link",
+            "repair_gap": false,
+            "status": "unknown"
+          },
+          "producer": "obsidian-agent",
+          "project_attribution": "unattributed",
+          "project_id": null,
+          "publication_status": null,
+          "questions": 0,
+          "receipt_code_revisions": null,
+          "repairs": 0,
+          "review_verdict": null,
+          "unpriced_tokens": null,
+          "updates_applied": 0,
+          "updates_failed": 0,
+          "usage_attribution": "incomplete",
+          "vendors": [],
+          "verification_observed": false
+        },
+        {
+          "acceptance_basis": null,
+          "answers": 0,
+          "api_equivalent_cost_usd": null,
+          "attempt_basis": "complete_refinement_capture",
+          "attempts": 0,
+          "checks_failed": 0,
+          "checks_passed": 0,
+          "closed_waiting_seconds": null,
+          "delivered": true,
+          "disposition": "active",
+          "elapsed_seconds": 0.69,
+          "environment": "personal",
+          "events": 6,
+          "first_at": "2026-12-14T01:39:45+00:00",
+          "human_interventions": 0,
+          "last_at": "2026-12-14T01:39:46+00:00",
+          "linkage": "unattributed",
+          "measurement_complete": true,
+          "measurement_since": "2026-12-14T01:39:45.708Z",
+          "open_waits": 0,
+          "outcome_id": "outc-30aab1051c8b16b8",
+          "outcome_kind": "review",
+          "performance": {
+            "attempts": null,
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "unattributed",
             "project_id": null,
@@ -255451,6 +255605,54 @@
           "performance": {
             "attempts": null,
             "date": "2026-11-07",
+            "failed_attempts": null,
+            "project_attribution": "unattributed",
+            "project_id": null,
+            "reason": "missing_delivery_link",
+            "repair_gap": false,
+            "status": "unknown"
+          },
+          "producer": "obsidian-agent",
+          "project_attribution": "unattributed",
+          "project_id": null,
+          "publication_status": null,
+          "questions": 0,
+          "receipt_code_revisions": null,
+          "repairs": 0,
+          "review_verdict": null,
+          "unpriced_tokens": null,
+          "updates_applied": 0,
+          "updates_failed": 0,
+          "usage_attribution": "incomplete",
+          "vendors": [],
+          "verification_observed": false
+        },
+        {
+          "acceptance_basis": null,
+          "answers": 0,
+          "api_equivalent_cost_usd": null,
+          "attempt_basis": "complete_refinement_capture",
+          "attempts": 0,
+          "checks_failed": 0,
+          "checks_passed": 0,
+          "closed_waiting_seconds": null,
+          "delivered": true,
+          "disposition": "active",
+          "elapsed_seconds": 0.439,
+          "environment": "personal",
+          "events": 6,
+          "first_at": "2026-12-14T01:41:48+00:00",
+          "human_interventions": 0,
+          "last_at": "2026-12-14T01:41:48+00:00",
+          "linkage": "unattributed",
+          "measurement_complete": true,
+          "measurement_since": "2026-12-14T01:41:48.212Z",
+          "open_waits": 0,
+          "outcome_id": "outc-0b7060b305ef32c7",
+          "outcome_kind": "review",
+          "performance": {
+            "attempts": null,
+            "date": "2026-12-14",
             "failed_attempts": null,
             "project_attribution": "unattributed",
             "project_id": null,
@@ -438097,7 +438299,7 @@
       ]
     },
     "execution_timing": {
-      "as_of": "2026-12-14T01:37:20.000000Z",
+      "as_of": "2026-12-14T01:45:06.000000Z",
       "windows": {
         "30": {
           "contract": "telemetry-execution-timing-v1",
@@ -438126,18 +438328,18 @@
               "observed_to": "2026-12-12"
             },
             "timing_codex_turn": {
-              "eligible": 769,
+              "eligible": 770,
               "exclusions": {
                 "conflicting_boundary": 23,
-                "missing_boundary": 4
+                "missing_boundary": 5
               },
-              "incomplete": 4,
+              "incomplete": 5,
               "invalid": 23,
               "mean_seconds": 895.7223719676549,
               "median_seconds": 272.0,
               "n": 742,
               "observed_from": "2026-11-16",
-              "observed_to": "2026-12-13"
+              "observed_to": "2026-12-14"
             },
             "timing_context": {
               "eligible": 0,
@@ -438206,15 +438408,17 @@
               "observed_to": "2026-12-11"
             },
             "timing_session": {
-              "eligible": 870,
-              "exclusions": {},
-              "incomplete": 0,
+              "eligible": 871,
+              "exclusions": {
+                "missing_boundary": 1
+              },
+              "incomplete": 1,
               "invalid": 0,
-              "mean_seconds": 14857.97745862069,
+              "mean_seconds": 14887.433379310345,
               "median_seconds": 113.258,
               "n": 870,
               "observed_from": "2026-11-15",
-              "observed_to": "2026-12-13"
+              "observed_to": "2026-12-14"
             },
             "timing_task_failure": {
               "eligible": 0,
@@ -438243,13 +438447,13 @@
             "claude_signals": {
               "observations": 380,
               "observed_from": "2026-11-15",
-              "observed_to": "2026-12-13",
+              "observed_to": "2026-12-14",
               "status": "observed"
             },
             "codex_signals": {
-              "observations": 1272,
+              "observations": 1274,
               "observed_from": "2026-11-16",
-              "observed_to": "2026-12-13",
+              "observed_to": "2026-12-14",
               "status": "observed"
             },
             "context_receipts": {
@@ -438311,18 +438515,18 @@
               "observed_to": "2026-12-12"
             },
             "timing_codex_turn": {
-              "eligible": 391,
+              "eligible": 392,
               "exclusions": {
                 "conflicting_boundary": 21,
-                "missing_boundary": 1
+                "missing_boundary": 2
               },
-              "incomplete": 1,
+              "incomplete": 2,
               "invalid": 21,
               "mean_seconds": 835.6341463414634,
               "median_seconds": 219.0,
               "n": 369,
               "observed_from": "2026-12-08",
-              "observed_to": "2026-12-13"
+              "observed_to": "2026-12-14"
             },
             "timing_context": {
               "eligible": 0,
@@ -438391,15 +438595,17 @@
               "observed_to": "2026-12-11"
             },
             "timing_session": {
-              "eligible": 274,
-              "exclusions": {},
-              "incomplete": 0,
+              "eligible": 275,
+              "exclusions": {
+                "missing_boundary": 1
+              },
+              "incomplete": 1,
               "invalid": 0,
-              "mean_seconds": 13161.77991240876,
+              "mean_seconds": 13255.307835766424,
               "median_seconds": 271.8035,
               "n": 274,
               "observed_from": "2026-12-08",
-              "observed_to": "2026-12-13"
+              "observed_to": "2026-12-14"
             },
             "timing_task_failure": {
               "eligible": 0,
@@ -438428,13 +438634,13 @@
             "claude_signals": {
               "observations": 93,
               "observed_from": "2026-12-08",
-              "observed_to": "2026-12-13",
+              "observed_to": "2026-12-14",
               "status": "observed"
             },
             "codex_signals": {
-              "observations": 575,
+              "observations": 577,
               "observed_from": "2026-12-08",
-              "observed_to": "2026-12-13",
+              "observed_to": "2026-12-14",
               "status": "observed"
             },
             "context_receipts": {
@@ -438496,18 +438702,18 @@
               "observed_to": "2026-12-12"
             },
             "timing_codex_turn": {
-              "eligible": 956,
+              "eligible": 957,
               "exclusions": {
                 "conflicting_boundary": 23,
-                "missing_boundary": 4
+                "missing_boundary": 5
               },
-              "incomplete": 4,
+              "incomplete": 5,
               "invalid": 23,
               "mean_seconds": 898.5791173304629,
               "median_seconds": 296.0,
               "n": 929,
               "observed_from": "2026-09-20",
-              "observed_to": "2026-12-13"
+              "observed_to": "2026-12-14"
             },
             "timing_context": {
               "eligible": 0,
@@ -438576,15 +438782,17 @@
               "observed_to": "2026-12-11"
             },
             "timing_session": {
-              "eligible": 1143,
-              "exclusions": {},
-              "incomplete": 0,
+              "eligible": 1144,
+              "exclusions": {
+                "missing_boundary": 1
+              },
+              "incomplete": 1,
               "invalid": 0,
-              "mean_seconds": 17456.976954505688,
+              "mean_seconds": 17479.397471566055,
               "median_seconds": 117.954,
               "n": 1143,
               "observed_from": "2026-09-16",
-              "observed_to": "2026-12-13"
+              "observed_to": "2026-12-14"
             },
             "timing_task_failure": {
               "eligible": 0,
@@ -438613,13 +438821,13 @@
             "claude_signals": {
               "observations": 580,
               "observed_from": "2026-09-16",
-              "observed_to": "2026-12-13",
+              "observed_to": "2026-12-14",
               "status": "observed"
             },
             "codex_signals": {
-              "observations": 1539,
+              "observations": 1541,
               "observed_from": "2026-09-20",
-              "observed_to": "2026-12-13",
+              "observed_to": "2026-12-14",
               "status": "observed"
             },
             "context_receipts": {
@@ -438681,18 +438889,18 @@
               "observed_to": "2026-12-12"
             },
             "timing_codex_turn": {
-              "eligible": 4632,
+              "eligible": 4633,
               "exclusions": {
                 "conflicting_boundary": 23,
-                "missing_boundary": 13
+                "missing_boundary": 14
               },
-              "incomplete": 13,
+              "incomplete": 14,
               "invalid": 23,
               "mean_seconds": 404.9151727589208,
               "median_seconds": 281.0,
               "n": 4596,
               "observed_from": "2026-02-28",
-              "observed_to": "2026-12-13"
+              "observed_to": "2026-12-14"
             },
             "timing_context": {
               "eligible": 0,
@@ -438761,15 +438969,17 @@
               "observed_to": "2026-12-11"
             },
             "timing_session": {
-              "eligible": 5541,
-              "exclusions": {},
-              "incomplete": 0,
+              "eligible": 5542,
+              "exclusions": {
+                "missing_boundary": 1
+              },
+              "incomplete": 1,
               "invalid": 0,
-              "mean_seconds": 4695.389574986464,
+              "mean_seconds": 4700.014489442339,
               "median_seconds": 250.142,
               "n": 5541,
               "observed_from": "2026-02-28",
-              "observed_to": "2026-12-13"
+              "observed_to": "2026-12-14"
             },
             "timing_task_failure": {
               "eligible": 0,
@@ -438798,13 +439008,13 @@
             "claude_signals": {
               "observations": 1358,
               "observed_from": "2026-06-29",
-              "observed_to": "2026-12-13",
+              "observed_to": "2026-12-14",
               "status": "observed"
             },
             "codex_signals": {
-              "observations": 8842,
+              "observations": 8844,
               "observed_from": "2026-02-28",
-              "observed_to": "2026-12-13",
+              "observed_to": "2026-12-14",
               "status": "observed"
             },
             "context_receipts": {
@@ -582829,7 +583039,7 @@
           "status": "historical"
         },
         "spec_corpus": {
-          "last_collected_at": "2026-12-14T01:37:20+00:00",
+          "last_collected_at": "2026-12-14T01:45:06+00:00",
           "status": "partial"
         },
         "suite_state": {
@@ -582847,12 +583057,12 @@
       "current": {
         "date": "2026-12-14",
         "first_observed_at": "2026-12-14T01:37:20+00:00",
-        "last_observed_at": "2026-12-14T01:37:20+00:00",
+        "last_observed_at": "2026-12-14T01:45:06+00:00",
         "latest": {
           "accepted_features": 59,
-          "observed_at": "2026-12-14T01:37:20+00:00",
+          "observed_at": "2026-12-14T01:45:06+00:00",
           "publish": {
-            "last_success_at": "2026-12-13T21:47:56+00:00",
+            "last_success_at": "2026-12-14T01:41:21+00:00",
             "reason": "pushed",
             "status": "success"
           },
@@ -582861,26 +583071,25 @@
             "clock_status": "ok",
             "disk_headline": "windows_drive_shorter_runway_12_5_years_upper_bound",
             "doctor_status": "warn",
-            "last_start_at": "2026-12-14T01:37:15+00:00",
+            "last_start_at": "2026-12-14T01:45:03+00:00",
             "missed_intervals": 92
           },
           "rounds": 803
         },
         "latest_gaps": [
           "collection_cadence_gap",
-          "quota_openai_stale",
           "source_agent_repo_historical",
           "source_anthropic_usage_partial",
           "source_openai_usage_partial",
           "source_spec_corpus_partial",
           "source_suite_state_historical"
         ],
-        "observations": 1,
+        "observations": 2,
         "publish_status_counts": {
-          "success": 1
+          "success": 2
         },
         "reliability_status_counts": {
-          "warn": 1
+          "warn": 2
         },
         "schema_version": 2,
         "sources": {
@@ -582892,43 +583101,43 @@
             },
             "latest_status": "historical",
             "skip_counts": {
-              "cached_last_good": 1,
-              "models_policy_absent": 1,
-              "roster_policy_absent": 1,
-              "source_shrunk": 1
+              "cached_last_good": 2,
+              "models_policy_absent": 2,
+              "roster_policy_absent": 2,
+              "source_shrunk": 2
             },
             "status_counts": {
-              "historical": 1
+              "historical": 2
             }
           },
           "anthropic_usage": {
             "latest_available": true,
             "latest_coverage": {
               "from": "2026-07-22T07:23:27+00:00",
-              "to": "2026-12-13T18:38:18+00:00"
+              "to": "2026-12-14T01:44:38+00:00"
             },
             "latest_status": "partial",
             "skip_counts": {
-              "cached_source_missing": 7360,
-              "partial_trailing_line": 12
+              "cached_source_missing": 14720,
+              "partial_trailing_line": 24
             },
             "status_counts": {
-              "partial": 1
+              "partial": 2
             }
           },
           "openai_usage": {
             "latest_available": true,
             "latest_coverage": {
               "from": "2026-02-28T12:19:02+00:00",
-              "to": "2026-12-13T20:12:21+00:00"
+              "to": "2026-12-14T01:45:15+00:00"
             },
             "latest_status": "partial",
             "skip_counts": {
-              "cached_source_missing": 1846,
-              "compaction_usage_unavailable": 30
+              "cached_source_missing": 3692,
+              "compaction_usage_unavailable": 60
             },
             "status_counts": {
-              "partial": 1
+              "partial": 2
             }
           },
           "provider_usage": {
@@ -582939,10 +583148,10 @@
             },
             "latest_status": "disabled",
             "skip_counts": {
-              "source_disabled": 1
+              "source_disabled": 2
             },
             "status_counts": {
-              "disabled": 1
+              "disabled": 2
             }
           },
           "spec_corpus": {
@@ -582953,11 +583162,11 @@
             },
             "latest_status": "partial",
             "skip_counts": {
-              "active_specs_absent": 1,
-              "frontmatter_missing_feature_id": 3
+              "active_specs_absent": 2,
+              "frontmatter_missing_feature_id": 6
             },
             "status_counts": {
-              "partial": 1
+              "partial": 2
             }
           },
           "suite_state": {
@@ -582968,66 +583177,68 @@
             },
             "latest_status": "historical",
             "skip_counts": {
-              "cached_last_good": 1,
-              "debt_register_absent": 1,
-              "round_in_flight": 69,
-              "source_shrunk": 1,
-              "test_results_absent": 1,
-              "unknown_event_kind": 114
+              "cached_last_good": 2,
+              "debt_register_absent": 2,
+              "round_in_flight": 138,
+              "source_shrunk": 2,
+              "test_results_absent": 2,
+              "unknown_event_kind": 228
             },
             "status_counts": {
-              "historical": 1
+              "historical": 2
             }
           }
         },
         "vendors": {
           "anthropic": {
             "capture_status_counts": {
-              "automatic_success": 1
+              "automatic_success": 2
             },
             "latest": {
               "capture_status": "automatic_success",
               "estimate_status": "available",
               "quota_age_hours": 0.0,
-              "quota_observed_at": "2026-12-14T01:37:17.827000+00:00",
+              "quota_observed_at": "2026-12-14T01:45:04.520000+00:00",
               "quota_source": "claude_slash_usage_local_snapshot",
               "quota_status": "available",
               "remaining_percent": 2.0,
               "remaining_status": "available",
               "sessions": 10082,
-              "tokens": 56283702421,
+              "tokens": 56283758064,
               "unpriced_tokens": 1665565,
-              "usd": 33151.375
+              "usd": 33151.715
             },
             "quota_status_counts": {
-              "available": 1
+              "available": 2
             },
             "remaining_status_counts": {
-              "available": 1
+              "available": 2
             }
           },
           "openai": {
             "capture_status_counts": {
-              "observed": 1
+              "observed": 2
             },
             "latest": {
               "capture_status": "observed",
               "estimate_status": "available",
-              "quota_age_hours": 5.4,
-              "quota_observed_at": "2026-12-13T20:12:21+00:00",
+              "quota_age_hours": 0.0,
+              "quota_observed_at": "2026-12-14T01:45:15+00:00",
               "quota_source": "rollout_token_count",
-              "quota_status": "stale",
+              "quota_status": "available",
               "remaining_percent": 61.0,
-              "remaining_status": "stale",
-              "sessions": 5052,
-              "tokens": 67254173012,
-              "unpriced_tokens": 11429940945,
+              "remaining_status": "available",
+              "sessions": 5053,
+              "tokens": 67255668322,
+              "unpriced_tokens": 11431436255,
               "usd": 26887.975
             },
             "quota_status_counts": {
+              "available": 1,
               "stale": 1
             },
             "remaining_status_counts": {
+              "available": 1,
               "stale": 1
             }
           }
@@ -605236,12 +605447,12 @@
         {
           "date": "2026-12-14",
           "first_observed_at": "2026-12-14T01:37:20+00:00",
-          "last_observed_at": "2026-12-14T01:37:20+00:00",
+          "last_observed_at": "2026-12-14T01:45:06+00:00",
           "latest": {
             "accepted_features": 59,
-            "observed_at": "2026-12-14T01:37:20+00:00",
+            "observed_at": "2026-12-14T01:45:06+00:00",
             "publish": {
-              "last_success_at": "2026-12-13T21:47:56+00:00",
+              "last_success_at": "2026-12-14T01:41:21+00:00",
               "reason": "pushed",
               "status": "success"
             },
@@ -605250,26 +605461,25 @@
               "clock_status": "ok",
               "disk_headline": "windows_drive_shorter_runway_12_5_years_upper_bound",
               "doctor_status": "warn",
-              "last_start_at": "2026-12-14T01:37:15+00:00",
+              "last_start_at": "2026-12-14T01:45:03+00:00",
               "missed_intervals": 92
             },
             "rounds": 803
           },
           "latest_gaps": [
             "collection_cadence_gap",
-            "quota_openai_stale",
             "source_agent_repo_historical",
             "source_anthropic_usage_partial",
             "source_openai_usage_partial",
             "source_spec_corpus_partial",
             "source_suite_state_historical"
           ],
-          "observations": 1,
+          "observations": 2,
           "publish_status_counts": {
-            "success": 1
+            "success": 2
           },
           "reliability_status_counts": {
-            "warn": 1
+            "warn": 2
           },
           "schema_version": 2,
           "sources": {
@@ -605281,43 +605491,43 @@
               },
               "latest_status": "historical",
               "skip_counts": {
-                "cached_last_good": 1,
-                "models_policy_absent": 1,
-                "roster_policy_absent": 1,
-                "source_shrunk": 1
+                "cached_last_good": 2,
+                "models_policy_absent": 2,
+                "roster_policy_absent": 2,
+                "source_shrunk": 2
               },
               "status_counts": {
-                "historical": 1
+                "historical": 2
               }
             },
             "anthropic_usage": {
               "latest_available": true,
               "latest_coverage": {
                 "from": "2026-07-22T07:23:27+00:00",
-                "to": "2026-12-13T18:38:18+00:00"
+                "to": "2026-12-14T01:44:38+00:00"
               },
               "latest_status": "partial",
               "skip_counts": {
-                "cached_source_missing": 7360,
-                "partial_trailing_line": 12
+                "cached_source_missing": 14720,
+                "partial_trailing_line": 24
               },
               "status_counts": {
-                "partial": 1
+                "partial": 2
               }
             },
             "openai_usage": {
               "latest_available": true,
               "latest_coverage": {
                 "from": "2026-02-28T12:19:02+00:00",
-                "to": "2026-12-13T20:12:21+00:00"
+                "to": "2026-12-14T01:45:15+00:00"
               },
               "latest_status": "partial",
               "skip_counts": {
-                "cached_source_missing": 1846,
-                "compaction_usage_unavailable": 30
+                "cached_source_missing": 3692,
+                "compaction_usage_unavailable": 60
               },
               "status_counts": {
-                "partial": 1
+                "partial": 2
               }
             },
             "provider_usage": {
@@ -605328,10 +605538,10 @@
               },
               "latest_status": "disabled",
               "skip_counts": {
-                "source_disabled": 1
+                "source_disabled": 2
               },
               "status_counts": {
-                "disabled": 1
+                "disabled": 2
               }
             },
             "spec_corpus": {
@@ -605342,11 +605552,11 @@
               },
               "latest_status": "partial",
               "skip_counts": {
-                "active_specs_absent": 1,
-                "frontmatter_missing_feature_id": 3
+                "active_specs_absent": 2,
+                "frontmatter_missing_feature_id": 6
               },
               "status_counts": {
-                "partial": 1
+                "partial": 2
               }
             },
             "suite_state": {
@@ -605357,66 +605567,68 @@
               },
               "latest_status": "historical",
               "skip_counts": {
-                "cached_last_good": 1,
-                "debt_register_absent": 1,
-                "round_in_flight": 69,
-                "source_shrunk": 1,
-                "test_results_absent": 1,
-                "unknown_event_kind": 114
+                "cached_last_good": 2,
+                "debt_register_absent": 2,
+                "round_in_flight": 138,
+                "source_shrunk": 2,
+                "test_results_absent": 2,
+                "unknown_event_kind": 228
               },
               "status_counts": {
-                "historical": 1
+                "historical": 2
               }
             }
           },
           "vendors": {
             "anthropic": {
               "capture_status_counts": {
-                "automatic_success": 1
+                "automatic_success": 2
               },
               "latest": {
                 "capture_status": "automatic_success",
                 "estimate_status": "available",
                 "quota_age_hours": 0.0,
-                "quota_observed_at": "2026-12-14T01:37:17.827000+00:00",
+                "quota_observed_at": "2026-12-14T01:45:04.520000+00:00",
                 "quota_source": "claude_slash_usage_local_snapshot",
                 "quota_status": "available",
                 "remaining_percent": 2.0,
                 "remaining_status": "available",
                 "sessions": 10082,
-                "tokens": 56283702421,
+                "tokens": 56283758064,
                 "unpriced_tokens": 1665565,
-                "usd": 33151.375
+                "usd": 33151.715
               },
               "quota_status_counts": {
-                "available": 1
+                "available": 2
               },
               "remaining_status_counts": {
-                "available": 1
+                "available": 2
               }
             },
             "openai": {
               "capture_status_counts": {
-                "observed": 1
+                "observed": 2
               },
               "latest": {
                 "capture_status": "observed",
                 "estimate_status": "available",
-                "quota_age_hours": 5.4,
-                "quota_observed_at": "2026-12-13T20:12:21+00:00",
+                "quota_age_hours": 0.0,
+                "quota_observed_at": "2026-12-14T01:45:15+00:00",
                 "quota_source": "rollout_token_count",
-                "quota_status": "stale",
+                "quota_status": "available",
                 "remaining_percent": 61.0,
-                "remaining_status": "stale",
-                "sessions": 5052,
-                "tokens": 67254173012,
-                "unpriced_tokens": 11429940945,
+                "remaining_status": "available",
+                "sessions": 5053,
+                "tokens": 67255668322,
+                "unpriced_tokens": 11431436255,
                 "usd": 26887.975
               },
               "quota_status_counts": {
+                "available": 1,
                 "stale": 1
               },
               "remaining_status_counts": {
+                "available": 1,
                 "stale": 1
               }
             }
@@ -605674,12 +605886,12 @@
     "now": {
       "current_row": null,
       "current_state": "idle",
-      "last_collect_at": "2026-12-14T01:37:20+00:00",
+      "last_collect_at": "2026-12-14T01:45:06+00:00",
       "last_driver_event_at": "2026-09-01T01:17:26+00:00",
-      "last_publish_at": "2026-12-13T21:47:56+00:00",
-      "last_publish_attempt_at": "2026-12-13T21:47:56+00:00",
-      "minutes_since_driver": 149779.9,
-      "publish_age_hours": 3.8,
+      "last_publish_at": "2026-12-14T01:41:21+00:00",
+      "last_publish_attempt_at": "2026-12-14T01:41:21+00:00",
+      "minutes_since_driver": 149787.7,
+      "publish_age_hours": 0.1,
       "publish_reason": "pushed",
       "publish_stale": false,
       "publish_status": "success",
@@ -646316,6 +646528,22 @@
           "hour_utc": 15,
           "vendor": "openai",
           "weekday_utc": 0
+        },
+        {
+          "date": "2026-12-14",
+          "events": 1,
+          "host_os": "wsl",
+          "hour_utc": 1,
+          "vendor": "anthropic",
+          "weekday_utc": 1
+        },
+        {
+          "date": "2026-12-14",
+          "events": 30,
+          "host_os": "windows",
+          "hour_utc": 1,
+          "vendor": "openai",
+          "weekday_utc": 1
         }
       ],
       "buckets": {
@@ -646327,16 +646555,16 @@
               "tokens": 14917114048
             },
             "wsl": {
-              "cost_usd": 4841.222398,
+              "cost_usd": 4841.562819,
               "sessions": 2225,
-              "tokens": 10256879112
+              "tokens": 10256934755
             }
           },
           "by_vendor": {
             "anthropic": {
-              "cost_usd": 4531.655892,
+              "cost_usd": 4531.996313,
               "sessions": 1848,
-              "tokens": 7836949023,
+              "tokens": 7837004666,
               "unpriced_tokens": 55323
             },
             "cursor": {
@@ -646353,9 +646581,9 @@
             }
           },
           "category": "ad-hoc",
-          "cost_usd": 11971.076098,
+          "cost_usd": 11971.416519,
           "first_seen_at": "2026-03-09T18:51:13+00:00",
-          "last_seen_at": "2026-12-13T18:38:18+00:00",
+          "last_seen_at": "2026-12-14T01:44:38+00:00",
           "per_os": {
             "windows": {
               "first_seen_at": "2026-05-19T14:15:14+00:00",
@@ -646363,14 +646591,14 @@
             },
             "wsl": {
               "first_seen_at": "2026-03-09T18:51:13+00:00",
-              "last_seen_at": "2026-12-13T18:38:18+00:00"
+              "last_seen_at": "2026-12-14T01:44:38+00:00"
             }
           },
           "project_code": "ad-hoc",
           "project_id": "ad-hoc",
           "public_label": "ad-hoc",
           "sessions": 2812,
-          "tokens": 25173993160,
+          "tokens": 25174048803,
           "unpriced_tokens": 496900839
         },
         "remote": {
@@ -646431,13 +646659,13 @@
       "by_host_os": {
         "windows": {
           "cost_usd": 92465.749001,
-          "sessions": 3429,
-          "tokens": 199982318265
+          "sessions": 3430,
+          "tokens": 199984057480
         },
         "wsl": {
-          "cost_usd": 29255.214942,
+          "cost_usd": 29255.555363,
           "sessions": 13236,
-          "tokens": 45714924847
+          "tokens": 45714980490
         }
       },
       "by_model": {
@@ -646490,9 +646718,9 @@
           "unpriced_tokens": 0
         },
         "claude-opus-5-5": {
-          "cost_usd": 17601.174042,
+          "cost_usd": 17601.514463,
           "sessions": 1364,
-          "tokens": 48236437419,
+          "tokens": 48236493062,
           "unpriced_tokens": 0
         },
         "claude-sonnet-5": {
@@ -646593,9 +646821,9 @@
         },
         "gpt-6.3-astra": {
           "cost_usd": 0.0,
-          "sessions": 29,
-          "tokens": 1156665199,
-          "unpriced_tokens": 1156665199
+          "sessions": 30,
+          "tokens": 1158404414,
+          "unpriced_tokens": 1158404414
         },
         "mixed": {
           "cost_usd": 32373.935815,
@@ -646612,9 +646840,9 @@
       },
       "by_vendor": {
         "anthropic": {
-          "cost_usd": 53201.850061,
+          "cost_usd": 53202.190482,
           "sessions": 11655,
-          "tokens": 92704073150,
+          "tokens": 92704128793,
           "unpriced_tokens": 1838073
         },
         "cursor": {
@@ -646625,14 +646853,14 @@
         },
         "openai": {
           "cost_usd": 68519.113882,
-          "sessions": 5010,
-          "tokens": 152993169962,
-          "unpriced_tokens": 13905389589
+          "sessions": 5011,
+          "tokens": 152994909177,
+          "unpriced_tokens": 13907128804
         }
       },
       "coverage": {
         "from": "2026-02-28T12:19:02+00:00",
-        "to": "2026-12-13T20:12:21+00:00"
+        "to": "2026-12-14T01:45:37+00:00"
       },
       "daily": [
         {
@@ -655224,6 +655452,26 @@
           "tokens": 274399,
           "unpriced_tokens": 0,
           "vendor": "openai"
+        },
+        {
+          "cost_usd": 0.340421,
+          "date": "2026-12-14",
+          "host_os": "wsl",
+          "project_id": "ad-hoc",
+          "sessions": 1,
+          "tokens": 55643,
+          "unpriced_tokens": 0,
+          "vendor": "anthropic"
+        },
+        {
+          "cost_usd": 0.0,
+          "date": "2026-12-14",
+          "host_os": "windows",
+          "project_id": "obsidian-agent",
+          "sessions": 1,
+          "tokens": 1739215,
+          "unpriced_tokens": 1739215,
+          "vendor": "openai"
         }
       ],
       "loop_headline": {
@@ -655243,8 +655491,8 @@
       },
       "observations": {
         "deduplicated": 176689,
-        "raw": 1566960,
-        "unique": 1390271
+        "raw": 1566991,
+        "unique": 1390302
       },
       "projects": [
         {
@@ -655305,8 +655553,8 @@
           "by_host_os": {
             "windows": {
               "cost_usd": 16063.566651,
-              "sessions": 335,
-              "tokens": 35017338031
+              "sessions": 336,
+              "tokens": 35019077246
             },
             "wsl": {
               "cost_usd": 19444.43426,
@@ -655329,19 +655577,19 @@
             },
             "openai": {
               "cost_usd": 16143.874571,
-              "sessions": 965,
-              "tokens": 35186731063,
-              "unpriced_tokens": 912432055
+              "sessions": 966,
+              "tokens": 35188470278,
+              "unpriced_tokens": 914171270
             }
           },
           "category": "governed",
           "cost_usd": 35508.000911,
           "first_seen_at": "2026-07-22T23:01:00+00:00",
-          "last_seen_at": "2026-12-13T20:12:21+00:00",
+          "last_seen_at": "2026-12-14T01:45:37+00:00",
           "per_os": {
             "windows": {
               "first_seen_at": "2026-07-27T20:08:39+00:00",
-              "last_seen_at": "2026-12-13T20:12:21+00:00"
+              "last_seen_at": "2026-12-14T01:45:37+00:00"
             },
             "wsl": {
               "first_seen_at": "2026-07-22T23:01:00+00:00",
@@ -655351,9 +655599,9 @@
           "project_code": "obsidian-agent",
           "project_id": "obsidian-agent",
           "public_label": "obsidian-agent",
-          "sessions": 6797,
-          "tokens": 65092862785,
-          "unpriced_tokens": 913986452
+          "sessions": 6798,
+          "tokens": 65094602000,
+          "unpriced_tokens": 915725667
         },
         {
           "by_host_os": {
@@ -655363,16 +655611,16 @@
               "tokens": 14917114048
             },
             "wsl": {
-              "cost_usd": 4841.222398,
+              "cost_usd": 4841.562819,
               "sessions": 2225,
-              "tokens": 10256879112
+              "tokens": 10256934755
             }
           },
           "by_vendor": {
             "anthropic": {
-              "cost_usd": 4531.655892,
+              "cost_usd": 4531.996313,
               "sessions": 1848,
-              "tokens": 7836949023,
+              "tokens": 7837004666,
               "unpriced_tokens": 55323
             },
             "cursor": {
@@ -655389,9 +655637,9 @@
             }
           },
           "category": "ad-hoc",
-          "cost_usd": 11971.076098,
+          "cost_usd": 11971.416519,
           "first_seen_at": "2026-03-09T18:51:13+00:00",
-          "last_seen_at": "2026-12-13T18:38:18+00:00",
+          "last_seen_at": "2026-12-14T01:44:38+00:00",
           "per_os": {
             "windows": {
               "first_seen_at": "2026-05-19T14:15:14+00:00",
@@ -655399,14 +655647,14 @@
             },
             "wsl": {
               "first_seen_at": "2026-03-09T18:51:13+00:00",
-              "last_seen_at": "2026-12-13T18:38:18+00:00"
+              "last_seen_at": "2026-12-14T01:44:38+00:00"
             }
           },
           "project_code": "ad-hoc",
           "project_id": "ad-hoc",
           "public_label": "ad-hoc",
           "sessions": 2812,
-          "tokens": 25173993160,
+          "tokens": 25174048803,
           "unpriced_tokens": 496900839
         },
         {
@@ -656061,10 +656309,10 @@
       "reconciliation": {
         "machine_totals": {
           "attention_seconds": 0,
-          "cost_usd": 121720.963943,
-          "sessions": 16665,
-          "tokens": 245697243112,
-          "unpriced_tokens": 13907227662
+          "cost_usd": 121721.304364,
+          "sessions": 16666,
+          "tokens": 245699037970,
+          "unpriced_tokens": 13908966877
         },
         "status": "ok",
         "store_envelope_machine": {
@@ -656087,29 +656335,29 @@
           "files_changed": 0,
           "files_reused": 2597,
           "host_os": "windows",
-          "last_scan_at": "2026-12-14T01:37:20+00:00",
-          "last_success_at": "2026-12-14T01:37:20+00:00",
-          "missing_cached": 458,
+          "last_scan_at": "2026-12-14T01:45:06+00:00",
+          "last_success_at": "2026-12-14T01:45:06+00:00",
+          "missing_cached": 0,
           "partial_files": 1,
           "root_id": "windows_claude",
-          "scan_seconds": 12.751324,
+          "scan_seconds": 1.320268,
           "status": "partial",
-          "strategy": "periodic_claude_discovery",
+          "strategy": "known_claude_paths",
           "vendor": "anthropic"
         },
         {
           "detail": "ok",
           "error_files": 0,
-          "files": 109,
-          "files_changed": 0,
+          "files": 110,
+          "files_changed": 1,
           "files_reused": 109,
           "host_os": "windows",
-          "last_scan_at": "2026-12-14T01:37:20+00:00",
-          "last_success_at": "2026-12-14T01:37:20+00:00",
+          "last_scan_at": "2026-12-14T01:45:06+00:00",
+          "last_success_at": "2026-12-14T01:45:06+00:00",
           "missing_cached": 0,
           "partial_files": 30,
           "root_id": "windows_codex",
-          "scan_seconds": 7.318155,
+          "scan_seconds": 7.922195,
           "status": "partial",
           "strategy": "known_plus_four_day_partitions",
           "vendor": "openai"
@@ -656118,15 +656366,15 @@
           "detail": "ok",
           "error_files": 0,
           "files": 2724,
-          "files_changed": 0,
-          "files_reused": 2724,
+          "files_changed": 1,
+          "files_reused": 2723,
           "host_os": "wsl",
-          "last_scan_at": "2026-12-14T01:37:20+00:00",
-          "last_success_at": "2026-12-14T01:37:20+00:00",
+          "last_scan_at": "2026-12-14T01:45:06+00:00",
+          "last_success_at": "2026-12-14T01:45:06+00:00",
           "missing_cached": 7360,
           "partial_files": 12,
           "root_id": "wsl_claude",
-          "scan_seconds": 1.298644,
+          "scan_seconds": 0.282801,
           "status": "partial",
           "strategy": "full_tree",
           "vendor": "anthropic"
@@ -656138,12 +656386,12 @@
           "files_changed": 0,
           "files_reused": 3897,
           "host_os": "wsl",
-          "last_scan_at": "2026-12-14T01:37:20+00:00",
-          "last_success_at": "2026-12-14T01:37:20+00:00",
+          "last_scan_at": "2026-12-14T01:45:06+00:00",
+          "last_success_at": "2026-12-14T01:45:06+00:00",
           "missing_cached": 0,
           "partial_files": 0,
           "root_id": "wsl_codex",
-          "scan_seconds": 0.998814,
+          "scan_seconds": 0.395047,
           "status": "ok",
           "strategy": "known_plus_four_day_partitions",
           "vendor": "openai"
@@ -656151,14 +656399,14 @@
       ],
       "store": {
         "integrity": "ok",
-        "semantic_digest": "f04ca20400fe8cdf405eb285c0d8ee5d7988692abf653ba11734705d8365f212"
+        "semantic_digest": "8fd5ce3910db9e6b73f77fac828fbe7438f78318ead4b93a49f7e9495961cb20"
       },
       "store_schema_version": 6,
       "totals": {
-        "cost_usd": 121720.963943,
-        "sessions": 16665,
-        "tokens": 245697243112,
-        "unpriced_tokens": 13907227662
+        "cost_usd": 121721.304364,
+        "sessions": 16666,
+        "tokens": 245699037970,
+        "unpriced_tokens": 13908966877
       },
       "unregistered_candidates": {
         "codes": [
@@ -657239,13 +657487,13 @@
             "to": "2026-12-14T01:37:15+00:00"
           }
         ],
-        "last_finish_at": "2026-12-13T21:47:56+00:00",
-        "last_start_at": "2026-12-14T01:37:15+00:00",
+        "last_finish_at": "2026-12-14T01:41:21+00:00",
+        "last_start_at": "2026-12-14T01:45:03+00:00",
         "longest_gap_minutes": 540.0,
         "malformed_log_records": 0,
         "missed_intervals": 92,
-        "observed_finishes": 1056,
-        "observed_starts": 1067,
+        "observed_finishes": 1058,
+        "observed_starts": 1069,
         "status": "gap"
       },
       "checks": [
@@ -657270,9 +657518,9 @@
           "status": "ok"
         },
         {
-          "detail": "last_success_age_hours_3.8",
+          "detail": "last_success_age_hours_0.1",
           "name": "publish",
-          "status": "warn"
+          "status": "ok"
         },
         {
           "detail": "latest_check_http_200_title_match",
@@ -657280,7 +657528,7 @@
           "status": "ok"
         },
         {
-          "detail": "status_automatic_success_attempt_age_minutes_0.1_success_age_minutes_0.0",
+          "detail": "status_automatic_success_attempt_age_minutes_0.0_success_age_minutes_0.0",
           "name": "claude_usage_capture",
           "status": "ok"
         },
@@ -657360,32 +657608,32 @@
           "status": "ok"
         },
         {
-          "detail": "status_stale_minutes_232.2",
+          "detail": "status_fresh_minutes_7.8",
           "name": "collection_age",
-          "status": "warn"
+          "status": "ok"
         },
         {
-          "detail": "free_percent_29.9_windows_drive_shorter_runway_12_5_years_upper_bound_retention_store_mib_1618_lookup_ms_2_git_mib_1886",
+          "detail": "free_percent_29.9_windows_drive_shorter_runway_12_5_years_upper_bound_retention_store_mib_1618_lookup_ms_0_git_mib_1888",
           "name": "disk",
           "status": "ok"
         }
       ],
       "clock": {
         "last_anomaly_at": null,
-        "last_success_at": "2026-12-13T21:45:05+00:00",
+        "last_success_at": "2026-12-14T01:37:20+00:00",
         "schema_version": 2,
         "skew_seconds": 0.0,
         "status": "ok"
       },
       "disk": {
-        "free_bytes": 323657302016,
+        "free_bytes": 323653341184,
         "free_percent": 0.2994,
         "headline": "windows_drive_shorter_runway_12_5_years_upper_bound",
         "measured_at": "2026-08-20T12:59:05+00:00",
         "projected_annual_growth_bytes": 79400738504,
         "runway_years": 12.489
       },
-      "observed_at": "2026-12-14T01:37:20+00:00",
+      "observed_at": "2026-12-14T01:45:06+00:00",
       "price_age_days": 13,
       "schema_version": 2,
       "status": "warn",
@@ -666626,7 +666874,7 @@
       },
       "high_water": {
         "accept_commit_count": 62,
-        "cached_last_good_age_hours": 2294.1,
+        "cached_last_good_age_hours": 2294.3,
         "cached_last_good_at": "2026-09-09T11:30:04+00:00",
         "head": "ab282bcecc766b827364a1e538750b9185b3d9ff",
         "last_accept_sha": "27c16a6dc3e141f70bda5243095009d3222c8689",
@@ -666660,17 +666908,17 @@
       "available": true,
       "coverage": {
         "from": "2026-07-22T07:23:27+00:00",
-        "to": "2026-12-13T18:38:18+00:00"
+        "to": "2026-12-14T01:44:38+00:00"
       },
       "high_water": {
-        "bytes": 5302395374,
-        "cache_hits": 2724,
+        "bytes": 5302401821,
+        "cache_hits": 2723,
         "files": 10084
       },
       "ingested": {
-        "cache_hits": 2724,
+        "cache_hits": 2723,
         "files": 10084,
-        "rescanned": 0
+        "rescanned": 1
       },
       "skips": [
         {
@@ -666689,17 +666937,17 @@
       "available": true,
       "coverage": {
         "from": "2026-02-28T12:19:02+00:00",
-        "to": "2026-12-13T20:12:21+00:00"
+        "to": "2026-12-14T01:45:15+00:00"
       },
       "high_water": {
-        "bytes": 18145663607,
+        "bytes": 18146788503,
         "cache_hits": 4006,
-        "files": 5852
+        "files": 5853
       },
       "ingested": {
         "cache_hits": 4006,
-        "files": 5852,
-        "rescanned": 0
+        "files": 5853,
+        "rescanned": 1
       },
       "skips": [
         {
@@ -666761,7 +667009,7 @@
         "to": "2026-08-31T20:17:26-05:00"
       },
       "high_water": {
-        "cached_last_good_age_hours": 2294.9,
+        "cached_last_good_age_hours": 2295.0,
         "cached_last_good_at": "2026-09-09T10:45:54+00:00",
         "driver_last_ts": "2026-08-31T20:17:26-05:00",
         "driver_lines": 5093,
