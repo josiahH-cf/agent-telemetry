@@ -4,9 +4,11 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import statistics
 import subprocess
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -1939,6 +1941,556 @@ class ResultEvidenceConsumerTests(ResultEvidenceCase):
         catalog = {row["metric_id"] for row in metric_catalog.catalog_rows()}
         for metric in outcome_quality.RESULT_EVIDENCE_METRICS.values():
             self.assertIn(metric, catalog)
+
+
+# --------------------------------------------------------------------------- AT07 matched-period comparison
+# Moving dates: the change is 40 Chicago dates before today, so both 28-date windows are complete and mature at the read.
+
+
+class MatchedComparisonCase(InvolvementCase):
+    """Synthetic requests on both sides of a declared change, through the real receipt path into an isolated store."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.change_day = self.today - dt.timedelta(days=40)
+        self.change_at = local_start(self.change_day) + dt.timedelta(hours=15)
+        self.first = {"before": self.change_day - dt.timedelta(days=28), "after": self.change_day + dt.timedelta(days=1)}
+        # Both receipt roots exist, so source coverage is complete unless a test says otherwise.
+        self.other.mkdir(parents=True, exist_ok=True)
+
+    def move_change(self, day: dt.date) -> None:
+        self.change_day = day
+        self.change_at = local_start(day) + dt.timedelta(hours=15)
+        self.first = {"before": day - dt.timedelta(days=28), "after": day + dt.timedelta(days=1)}
+
+    def anchor(self, side: str, index: int, hour: int = 10) -> dt.datetime:
+        return local_start(self.first[side] + dt.timedelta(days=index % 28)) + dt.timedelta(hours=hour, minutes=index // 28)
+
+    def usage_session(self, sid: str, tokens: int, start: dt.datetime, end: dt.datetime) -> None:
+        """A collected provider session (whole-session usage) bound to exactly one outcome by its receipts."""
+        classes = {key: 0 for key in observatory.TOKEN_COLUMNS}
+        classes["input_tokens"], classes["output_tokens"] = tokens - tokens // 10, tokens // 10
+        self.store.execute(
+            "INSERT INTO sessions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (observatory.session_key("openai", sid), sid, f"pub-{sid}", "openai", "wsl", "proj", "proj", None, "registered", None, None,
+             zulu(start), zulu(end), "correlated", "registered", "[]", json.dumps(classes), 0.0, tokens, 1, None, zulu(end)))
+        self.store.commit()
+
+    def work(self, rid: str, side: str, index: int, *, family: str = "implementation", delivered: bool | None = True,
+             definition: str | None = None, tokens: int | None = None, after: dt.timedelta = dt.timedelta(hours=2),
+             anchor: dt.datetime | None = None) -> list[dict]:
+        """One request (one outcome, one attempt) on ``side``; delivered, failed (False) or without a delivery link (None)."""
+        t0 = anchor or self.anchor(side, index)
+        outcome = f"out-{rid}"
+        extra = {}
+        if tokens is not None:
+            extra["native_session_id"] = f"sess-{rid}"
+            self.usage_session(f"sess-{rid}", tokens, t0 + dt.timedelta(minutes=1), t0 + dt.timedelta(minutes=30))
+        rows = [self.ev("outcome.started", outcome, t0, parent_intent_id=f"intent-{rid}", attempt_id="att-1", actor_origin="agent",
+                        workflow_identity=definition or ("def-old" if side == "before" else "def-new"), workflow_kind=family, **extra)]
+        if delivered is not None:
+            rows.append(timing(self.next_seq(), outcome, t0, t0 + after, "verified" if delivered else "failed"))
+        return rows
+
+    def compare(self, comparison: dict | None = None, request: dict | None = None, *, now: dt.datetime | None = None) -> dict:
+        body = {"version": 1, "change_at": zulu(self.change_at), "changed_dimension": "workflow_definition",
+                "before": "def-old", "after": "def-new", **(comparison or {})}
+        with outcome_quality.read_scope(self.store):
+            view = outcome_quality.feedback_view(self.store, {"version": 1, "comparison": body, **(request or {})},
+                                                 now=now or self.now, attention=self.evidence())
+        self.assertIn("matched_comparison", view, "the feedback read has no matched comparison")
+        return view["matched_comparison"]
+
+    def mix(self, side: str, research: int, implementation: int, *, implementation_rate: float = 0.5, offset: int = 0) -> list[dict]:
+        """``research`` requests that are all delivered and ``implementation`` requests delivered at ``implementation_rate``."""
+        rows = []
+        for n in range(research):
+            rows += self.work(f"{side}-r{n}", side, offset + n, family="research")
+        delivered = round(implementation * implementation_rate)
+        for n in range(implementation):
+            rows += self.work(f"{side}-i{n}", side, offset + research + n, delivered=n < delivered)
+        return rows
+
+
+class MatchedComparisonMixTests(MatchedComparisonCase):
+    def test_an_apparent_win_from_a_workload_mix_reversal_is_no_difference_once_matched(self) -> None:
+        # Before: mostly hard implementation work. After: mostly research that always delivers. Within each workload class
+        # the delivery rate is identical on both sides, so the crude rise is composition only.
+        self.emit(self.mix("before", 2, 8) + self.mix("after", 8, 2))
+        view = self.compare()
+        self.assertEqual(view["status"], "comparable", view["reasons"])
+        verified = view["metrics"]["verified_results"]
+        # Independent recomputation: before 2 + 4 of 10, after 8 + 1 of 10.
+        self.assertEqual((verified["matched"]["before"]["numerator"], verified["matched"]["before"]["denominator"]), (6, 10))
+        self.assertEqual((verified["matched"]["after"]["numerator"], verified["matched"]["after"]["denominator"]), (9, 10))
+        self.assertEqual(verified["matched"]["delta_pp"], 30.0)
+        # Stratum weights are each class's share of both sides: research (2 + 8) / 20, implementation (8 + 2) / 20.
+        weights = {stratum["key"]["workflow_family"]: stratum["weight"] for stratum in view["strata"]}
+        self.assertEqual(weights, {"research": 0.5, "implementation": 0.5})
+        standardized = verified["standardized"]
+        self.assertEqual((standardized["before"], standardized["after"], standardized["delta_pp"]), (0.75, 0.75, 0.0))
+        self.assertEqual(verified["direction"], "equal")
+        self.assertFalse(verified["established"])
+        self.assertTrue(view["composition"]["changed"])
+        self.assertEqual(view["claims"], {"causal": False, "savings": False})
+
+
+def local_at(day: dt.date, hour: int, minute: int = 0) -> dt.datetime:
+    """A Chicago wall-clock time on ``day`` as a UTC instant (DST-aware, unlike midnight plus hours)."""
+    return dt.datetime.combine(day, dt.time(hour, minute), CHICAGO).astimezone(UTC)
+
+
+def local_hours(day: dt.date) -> float:
+    return (local_start(day + dt.timedelta(days=1)) - local_start(day)).total_seconds() / 3600
+
+
+class MatchedComparisonRecomputeTests(MatchedComparisonCase):
+    BEFORE_HOURS = [1, 2, 3, 4, 5, 6, 7, 8, 9]  # delivered before-side requests' time to result
+    AFTER_HOURS = [2, 4, 6, 8, 10, 12]
+
+    def seed(self) -> None:
+        rows = []
+        for n in range(12):
+            delivered = n < len(self.BEFORE_HOURS)
+            rows += self.work(f"b{n}", "before", n, delivered=delivered, tokens=100 + 10 * n,
+                              after=dt.timedelta(hours=self.BEFORE_HOURS[n] if delivered else 3))
+        for n in range(12):
+            delivered = n < len(self.AFTER_HOURS)
+            rows += self.work(f"a{n}", "after", n, delivered=delivered, tokens=50 + 5 * n,
+                              after=dt.timedelta(hours=self.AFTER_HOURS[n] if delivered else 3))
+        # Research only before: no after counterpart, so it stays in the raw view and out of the matched one.
+        for n in range(3):
+            rows += self.work(f"r{n}", "before", 12 + n, family="research", tokens=1000)
+        self.emit(rows)
+
+    def test_matched_counts_medians_pp_and_token_deltas_recompute_independently(self) -> None:
+        self.seed()
+        view = self.compare()
+        self.assertEqual(view["status"], "comparable", view["reasons"])
+        self.assertEqual(view["maturity"], "mature", view["maturity_reasons"])
+        counts = view["counts"]
+        self.assertEqual((counts["before"]["raw"], counts["before"]["matched"], counts["before"]["unmatched"]), (15, 12, 3))
+        self.assertEqual(counts["before"]["unmatched_by_reason"], {"no_counterpart": 3})
+        self.assertEqual((counts["after"]["raw"], counts["after"]["matched"], counts["after"]["unmatched"]), (12, 12, 0))
+        self.assertEqual(counts["before"]["population"], counts["before"]["raw"] + counts["before"]["excluded"])
+        # Rates and percentage points, from the fixture alone.
+        before, after = len(self.BEFORE_HOURS) / 12, len(self.AFTER_HOURS) / 12
+        verified = view["metrics"]["verified_results"]
+        self.assertEqual(verified["matched"]["before"], {"numerator": 9, "denominator": 12, "value": round(before, 4)})
+        self.assertEqual(verified["matched"]["after"], {"numerator": 6, "denominator": 12, "value": round(after, 4)})
+        self.assertEqual(verified["matched"]["delta_pp"], round((after - before) * 100, 2))
+        self.assertEqual(verified["raw"]["before"], {"numerator": 12, "denominator": 15, "value": 0.8})
+        self.assertEqual(verified["standardized"]["delta_pp"], -25.0)
+        spread = 1.96 * (before * (1 - before) / 12 + after * (1 - after) / 12) ** 0.5
+        self.assertEqual(verified["standardized"]["interval_pp"], [round((after - before - spread) * 100, 2), round((after - before + spread) * 100, 2)])
+        self.assertFalse(verified["established"])  # the interval spans zero
+        self.assertEqual(verified["direction"], "lower")
+        # Medians of time to result, in seconds.
+        elapsed = view["elapsed"]["matched"]["time_to_result"]
+        self.assertEqual(elapsed["before"]["median"], statistics.median(self.BEFORE_HOURS) * 3600)
+        self.assertEqual(elapsed["after"]["median"], statistics.median(self.AFTER_HOURS) * 3600)
+        self.assertEqual(elapsed["delta_median_seconds"], (statistics.median(self.AFTER_HOURS) - statistics.median(self.BEFORE_HOURS)) * 3600)
+        self.assertEqual((elapsed["before"]["n"], elapsed["after"]["n"]), (9, 6))
+        # Tokens: every attempt's usage, over the verified results of the same requests.
+        before_tokens, after_tokens = sum(100 + 10 * n for n in range(12)), sum(50 + 5 * n for n in range(12))
+        pools = view["tokens"]["matched"]
+        self.assertEqual((pools["before"]["tokens"], pools["after"]["tokens"]), (before_tokens, after_tokens))
+        self.assertEqual(pools["before"]["tokens_per_verified_result"], round(before_tokens / 9, 2))
+        self.assertEqual(pools["after"]["tokens_per_verified_result"], round(after_tokens / 6, 2))
+        self.assertEqual(pools["delta_tokens_per_verified_result"], round(round(after_tokens / 6, 2) - round(before_tokens / 9, 2), 2))
+        self.assertEqual(pools["delta_tokens_per_request"], round(after_tokens / 12 - before_tokens / 12, 2))
+        self.assertEqual(view["tokens"]["raw"]["before"]["tokens"], before_tokens + 3000)
+        self.assertEqual(view["tokens"]["raw"]["before"]["tokens_per_verified_result"], round((before_tokens + 3000) / 12, 2))
+        # Token classes, unknown cost and coverage are displayed.
+        classes = pools["before"]["classes"][0]["whole_session_classes"]
+        self.assertEqual(sum(classes.values()), before_tokens)
+        self.assertEqual(pools["before"]["coverage"]["outcomes_with_bound_usage"], 12)
+        self.assertEqual(pools["before"]["unpriced_tokens"], before_tokens)
+        self.assertEqual(view["tokens"]["claim"], "descriptive")
+        # Exposure and the unsliced composition keep the research share visible.
+        self.assertEqual(view["exposure"]["before"]["eligible_requests"], 15)
+        self.assertEqual(view["composition"]["by_dimension"]["workflow_family"]["research"], {"before": 3, "after": 0})
+        self.assertEqual(view["strata"], [{"key": {"workflow_family": "implementation", "originating_system": "obsidian-agent", "provider": "openai",
+                                                   "client": "Codex", "workload_class": "implementation"},
+                                           "before": 12, "after": 12, "weight": 1.0, "before_share": 1.0, "after_share": 1.0}])
+
+    def test_retries_and_failed_attempts_join_the_token_pool_once(self) -> None:
+        self.seed()
+        t0 = self.anchor("after", 0)
+        # A failed retry of the first after request on its own session, and a second receipt naming the same session.
+        self.emit([self.ev("outcome.started", "out-a0-retry", t0 + dt.timedelta(minutes=40), parent_intent_id="intent-a0", attempt_id="att-2",
+                           actor_origin="agent", workflow_identity="def-new", workflow_kind="implementation", native_session_id="sess-a0-retry"),
+                   self.ev("session.bound", "out-a0-retry", t0 + dt.timedelta(minutes=41), attempt_id="att-2", native_session_id="sess-a0-retry"),
+                   timing(self.next_seq(), "out-a0-retry", t0 + dt.timedelta(minutes=40), t0 + dt.timedelta(hours=1), "failed")])
+        self.usage_session("sess-a0-retry", 70, t0 + dt.timedelta(minutes=40), t0 + dt.timedelta(minutes=50))
+        view = self.compare()
+        pools = view["tokens"]["matched"]
+        self.assertEqual(view["counts"]["after"]["matched"], 12)  # a retry never adds a request
+        self.assertEqual(pools["after"]["tokens"], sum(50 + 5 * n for n in range(12)) + 70)
+        self.assertEqual(pools["after"]["outcomes"], 13)
+        self.assertEqual(pools["after"]["verified_results"], 6)
+
+
+class MatchedComparisonQualityTests(MatchedComparisonCase):
+    def test_cheaper_tokens_per_request_do_not_hide_a_quality_regression(self) -> None:
+        rows = []
+        for n in range(10):
+            rows += self.work(f"b{n}", "before", n, delivered=n < 9, tokens=100)
+            rows += self.work(f"a{n}", "after", n, delivered=n < 4, tokens=60)
+        self.emit(rows)
+        view = self.compare()
+        verified = view["metrics"]["verified_results"]
+        self.assertEqual(verified["matched"]["delta_pp"], -50.0)
+        self.assertEqual((verified["direction"], verified["claim"]), ("lower", "comparable"))
+        self.assertTrue(verified["established"])
+        pools = view["tokens"]["matched"]
+        self.assertEqual(pools["delta_tokens_per_request"], -40.0)  # cheaper per request
+        self.assertEqual((pools["before"]["tokens_per_verified_result"], pools["after"]["tokens_per_verified_result"]), (111.11, 150.0))
+        self.assertEqual(pools["delta_tokens_per_verified_result"], 38.89)  # dearer per verified result
+        self.assertEqual(view["tokens"]["claim"], "descriptive")
+        self.assertEqual(view["claims"], {"causal": False, "savings": False})
+
+    def test_delivery_after_the_horizon_is_not_a_verified_result(self) -> None:
+        rows = []
+        for n in range(10):
+            rows += self.work(f"b{n}", "before", n)
+            rows += self.work(f"a{n}", "after", n, after=dt.timedelta(hours=2 if n < 5 else 100))
+        self.emit(rows)
+        view = self.compare()
+        verified = view["metrics"]["verified_results"]
+        self.assertEqual((verified["matched"]["before"]["numerator"], verified["matched"]["after"]["numerator"]), (10, 5))
+        states = Counter(row["delivery"] for row in view["detail"] if row["side"] == "after")
+        self.assertEqual(states, {"verified": 5, "not_by_horizon": 5})
+        self.assertEqual(view["elapsed"]["matched"]["time_to_result"]["after"]["max"], 7200.0)
+        # A wider horizon admits the late deliveries and is a different comparison.
+        wide = self.compare({"horizon_hours": 120})
+        self.assertEqual(wide["metrics"]["verified_results"]["matched"]["after"]["numerator"], 10)
+        self.assertNotEqual(wide["comparison_key"], view["comparison_key"])
+
+    def test_worse_delivery_coverage_withholds_the_claim(self) -> None:
+        rows = []
+        for n in range(10):
+            rows += self.work(f"b{n}", "before", n, delivered=n < 8)
+            rows += self.work(f"a{n}", "after", n, delivered=True if n < 5 else None)
+        self.emit(rows)
+        view = self.compare()
+        self.assertEqual(view["coverage"]["changes_pp"]["delivery"], -50.0)
+        for name in ("verified_results", "verified_given_evidence"):
+            metric = view["metrics"][name]
+            self.assertEqual(metric["claim"], "withheld", name)
+            self.assertIn("coverage_changed:delivery", metric["withheld_reasons"])
+            self.assertFalse(metric["established"])
+        # Better-looking evidence-conditional rate (5/5 after 8/10) is shown, never claimed.
+        given = view["metrics"]["verified_given_evidence"]["matched"]
+        self.assertEqual((given["before"]["value"], given["after"]["value"]), (0.8, 1.0))
+        self.assertEqual(view["metrics"]["delivery_coverage"]["matched"]["after"], {"numerator": 5, "denominator": 10, "value": 0.5})
+        self.assertEqual(view["metrics"]["delivery_coverage"]["claim"], "not_applicable")
+        self.assertEqual(sum(view["coverage"]["missing"]["after"]["delivery_unknown_by_reason"].values()), 5)
+
+    def test_no_verified_results_suppresses_tokens_per_verified_result(self) -> None:
+        rows = []
+        for n in range(10):
+            rows += self.work(f"b{n}", "before", n, delivered=False, tokens=100)
+            rows += self.work(f"a{n}", "after", n, delivered=n < 3, tokens=80)
+        self.emit(rows)
+        view = self.compare()
+        pools = view["tokens"]["matched"]
+        self.assertIsNone(pools["before"]["tokens_per_verified_result"])
+        self.assertEqual(pools["before"]["reason"], "no_verified_results")
+        self.assertEqual(pools["before"]["tokens_per_request"], 100.0)
+        self.assertEqual(pools["after"]["tokens_per_verified_result"], round(800 / 3, 2))
+        self.assertIsNone(pools["delta_tokens_per_verified_result"])
+        self.assertEqual(pools["delta_tokens_per_request"], -20.0)
+        self.assertEqual(view["tokens"]["claim"], "withheld")
+
+    def test_usage_that_is_not_bound_leaves_the_ratio_unavailable(self) -> None:
+        rows = []
+        for n in range(10):
+            rows += self.work(f"b{n}", "before", n)
+            rows += self.work(f"a{n}", "after", n)
+        self.emit(rows)
+        pools = self.compare()["tokens"]["matched"]
+        for side in ("before", "after"):
+            self.assertIsNone(pools[side]["tokens_per_verified_result"])
+            self.assertIn(pools[side]["reason"], ("usage_unavailable", "partial_usage"))
+            self.assertEqual(pools[side]["coverage"]["outcomes_with_bound_usage"], 0)
+
+    def test_confirmed_attention_is_coverage_only_and_touches_are_counted(self) -> None:
+        rows = []
+        for n in range(10):
+            rows += self.work(f"b{n}", "before", n)
+            rows += self.work(f"a{n}", "after", n)
+        # One after request has an attested operator interval and one authenticated intervention beyond its own intent.
+        t0 = self.anchor("after", 0)
+        self.timer(interval_id(1), t0 + dt.timedelta(minutes=2), 10)
+        rows += [self.ev("human.intervention", "out-a0", t0 + dt.timedelta(minutes=5), command_id="fix-a0", action="correct",
+                         actor_origin="human-authenticated", parent_intent_id="intent-a0-fix", intervention_category="correction"),
+                 self.bind("out-a0", t0 + dt.timedelta(minutes=20), interval_id(1), intent="intent-a0")]
+        self.emit(rows)
+        view = self.compare()
+        attention = view["metrics"]["attention_coverage"]
+        self.assertEqual(attention["matched"]["after"], {"numerator": 1, "denominator": 10, "value": 0.1})
+        self.assertEqual(attention["matched"]["before"]["numerator"], 0)
+        self.assertEqual((attention["claim"], attention["direction"]), ("not_applicable", None))
+        self.assertEqual(view["attention"]["ledger"], "read")
+        self.assertNotIn("confirmed_attention_seconds", json.dumps(view))  # never a time or time saved
+        touches = view["metrics"]["manual_touches"]["matched"]
+        self.assertEqual((touches["before"]["numerator"], touches["after"]["numerator"], touches["after"]["denominator"]), (0, 1, 10))
+        corrections = view["metrics"]["corrections"]["matched"]["after"]
+        self.assertEqual((corrections["numerator"], corrections["denominator"]), (1, 10))
+        self.assertEqual(view["metrics"]["rework"]["matched"]["after"]["numerator"], 1)
+
+
+class MatchedComparisonMatchingTests(MatchedComparisonCase):
+    def test_strata_without_a_counterpart_leave_the_comparison_insufficient(self) -> None:
+        rows = []
+        for n in range(10):
+            rows += self.work(f"b{n}", "before", n, family="research")
+            rows += self.work(f"a{n}", "after", n, family="implementation")
+        self.emit(rows)
+        view = self.compare()
+        self.assertEqual(view["status"], "insufficient")
+        self.assertEqual(view["reasons"], ["no_matched_strata"])
+        self.assertEqual(view["next_observation"]["reason"], "no_matched_strata")
+        for side in ("before", "after"):
+            self.assertEqual(view["counts"][side]["unmatched_by_reason"], {"no_counterpart": 10})
+            self.assertEqual(view["counts"][side]["matched"], 0)
+        self.assertEqual(view["strata"], [])
+        verified = view["metrics"]["verified_results"]
+        self.assertEqual(verified["raw"]["before"]["denominator"], 10)  # the raw view still shows every request
+        self.assertIsNone(verified["standardized"]["delta_pp"])
+        self.assertEqual(verified["claim"], "withheld")
+        self.assertIn("insufficient_comparison", verified["withheld_reasons"])
+        self.assertEqual(view["tokens"]["claim"], "withheld")
+        self.assertFalse(any(metric["established"] for metric in view["metrics"].values()))
+
+    def test_an_unknown_held_dimension_is_unmatched_by_reason(self) -> None:
+        rows = []
+        for n in range(10):
+            rows += self.work(f"b{n}", "before", n)
+            rows += self.work(f"a{n}", "after", n)
+        rows.append(self.ev("outcome.started", "out-nokind", self.anchor("after", 11), parent_intent_id="intent-nokind", attempt_id="att-1",
+                            actor_origin="agent", workflow_identity="def-new"))
+        self.emit(rows)
+        view = self.compare()
+        self.assertEqual(view["counts"]["after"]["unmatched_by_reason"], {"workflow_family_unknown": 1})
+        self.assertEqual((view["counts"]["after"]["raw"], view["counts"]["after"]["matched"]), (11, 10))
+        self.assertEqual(view["coverage"]["missing"]["after"]["dimensions_unknown"]["workflow_family"], 1)
+        self.assertEqual(view["matching"]["unsupported"], {"project": "no_evidence", "requested_model": "no_evidence",
+                                                           "requested_effort": "no_evidence"})
+
+    def test_the_declared_dimension_changes_and_every_other_observed_one_is_held(self) -> None:
+        rows = []
+        for n in range(10):
+            for side, version in (("before", "v1"), ("after", "v2")):
+                row = self.work(f"{side}{n}", side, n, definition="def-a")
+                row[0]["source_version"] = version
+                rows += row
+        # A definition only seen after the change has no counterpart.
+        extra = self.work("a-other", "after", 11, definition="def-b")
+        extra[0]["source_version"] = "v2"
+        self.emit(rows + extra)
+        view = self.compare({"changed_dimension": "source_version", "before": "v1", "after": "v2"})
+        self.assertEqual(view["status"], "comparable", view["reasons"])
+        self.assertNotIn("source_version", view["matching"]["held_constant"])
+        self.assertIn("workflow_definition", view["matching"]["held_constant"])
+        self.assertEqual(view["counts"]["after"]["unmatched_by_reason"], {"no_counterpart": 1})
+        self.assertEqual(view["pinned"]["source_versions"], {"before": ["v1"], "after": ["v2"]})
+        self.assertEqual(view["change"]["observed_values"], {"before": {"v1": 10}, "after": {"v2": 11}})
+
+    def test_transition_day_mixed_other_and_unknown_versions_are_excluded_by_reason(self) -> None:
+        rows = []
+        for n in range(10):
+            rows += self.work(f"b{n}", "before", n)
+            rows += self.work(f"a{n}", "after", n)
+        t = self.anchor("before", 12)
+        rows += self.work("newbefore", "before", 13, definition="def-new")  # the after value before the change
+        rows += self.work("other", "before", 14, definition="def-other")
+        rows.append(self.ev("outcome.started", "out-nodef", t, parent_intent_id="intent-nodef", attempt_id="att-1", actor_origin="agent",
+                            workflow_kind="implementation"))
+        rows.append(self.ev("outcome.started", "out-m1", t, parent_intent_id="intent-mixed", attempt_id="att-1", actor_origin="agent",
+                            workflow_identity="def-old", workflow_kind="implementation"))
+        rows.append(self.ev("outcome.started", "out-m2", t + dt.timedelta(minutes=5), parent_intent_id="intent-mixed", attempt_id="att-2",
+                            actor_origin="agent", workflow_identity="def-new", workflow_kind="implementation"))
+        rows += self.work("transition", "before", 0, anchor=self.change_at + dt.timedelta(hours=1))
+        rows += self.work("transition-early", "before", 0, anchor=local_at(self.change_day, 0, 30))
+        self.emit(rows)
+        view = self.compare()
+        excluded = view["counts"]["before"]["excluded_by_reason"]
+        self.assertEqual((excluded["mixed_versions"], excluded["other_version"], excluded["changed_dimension_unknown"]), (2, 1, 1))
+        self.assertEqual(view["counts"]["before"]["raw"], 10)
+        self.assertEqual(view["counts"]["before"]["population"], 14)
+        self.assertEqual(view["transition_day"]["requests_excluded"], 2)
+        self.assertEqual(view["transition_day"]["date"], self.change_day.isoformat())
+        self.assertNotIn("intent-transition", {row["request_id"] for row in view["detail"]})
+        self.assertEqual(view["change"]["observed_values"]["before"], {"def-new": 1, "def-old": 10, "def-other": 1, "multiple": 1, "unknown": 1})
+
+
+class MatchedComparisonWindowTests(MatchedComparisonCase):
+    def test_a_small_comparison_stays_descriptive_and_names_the_next_observation(self) -> None:
+        rows = []
+        for n in range(3):
+            rows += self.work(f"b{n}", "before", n)
+            rows += self.work(f"a{n}", "after", n, delivered=False)
+        self.emit(rows)
+        view = self.compare()
+        self.assertEqual(view["status"], "descriptive")
+        self.assertEqual(view["reasons"], ["matched_below_minimum:before", "matched_below_minimum:after"])
+        self.assertEqual(view["next_observation"]["reason"], "matched_below_minimum:before")
+        self.assertEqual(view["next_observation"]["needed"], 7)
+        self.assertIn("before window is closed", view["next_observation"]["what"])
+        verified = view["metrics"]["verified_results"]
+        self.assertEqual(verified["matched"]["delta_pp"], -100.0)
+        self.assertEqual(verified["claim"], "descriptive")
+        self.assertFalse(verified["established"])
+
+    def test_a_partial_current_day_and_unobserved_follow_up_keep_it_provisional(self) -> None:
+        self.move_change(self.today - dt.timedelta(days=10))
+        rows = []
+        for n in range(10):
+            rows += self.work(f"b{n}", "before", n)
+        for n in range(10):
+            day = self.first["after"] + dt.timedelta(days=n // 2)  # today-9 .. today-5
+            rows += self.work(f"a{n}", "after", n, anchor=local_at(day, 10 + n % 2))
+        late = local_at(self.today - dt.timedelta(days=1), 10)
+        rows += self.work("late", "after", 0, anchor=late)
+        midnight = local_start(self.today)
+        rows += self.work("today", "after", 0, anchor=midnight + (self.now - midnight) / 2, delivered=None)
+        self.emit(rows)
+        view = self.compare()
+        window = view["windows"]["after"]
+        self.assertEqual((window["local_dates"], window["complete_dates"], window["partial_date"]), (28, 9, self.today.isoformat()))
+        self.assertEqual(view["exposure"]["after"]["complete_dates"], 9)
+        excluded = view["counts"]["after"]["excluded_by_reason"]
+        self.assertEqual((excluded["partial_current_day"], excluded["follow_up_unobserved"]), (1, 1))
+        self.assertEqual(view["status"], "comparable")
+        self.assertEqual(view["maturity"], "provisional")
+        self.assertEqual(view["maturity_reasons"], ["window_incomplete:after", "follow_up_unobserved:after"])
+        following = {entry["reason"]: entry for entry in view["next_observations"]}
+        self.assertEqual(following["follow_up_unobserved:after"]["at"], zulu(late + dt.timedelta(hours=72)))
+        self.assertEqual(following["window_incomplete:after"]["at"], zulu(local_start(self.today + dt.timedelta(days=1)) + dt.timedelta(hours=72)))
+        self.assertNotIn("intent-late", {row["request_id"] for row in view["detail"]})
+
+    def test_a_change_after_the_cutoff_or_without_its_values_is_insufficient(self) -> None:
+        rows = []
+        for n in range(10):
+            rows += self.work(f"b{n}", "before", n)
+        self.emit(rows)
+        view = self.compare()
+        self.assertEqual(view["status"], "insufficient")
+        self.assertEqual(view["reasons"], ["change_not_observed:after"])
+        self.assertFalse(view["change"]["verified"])
+        self.assertEqual(view["next_observation"]["what"], "an eligible after request declaring workflow_definition def-new")
+        future = self.compare({"change_at": zulu(self.now + dt.timedelta(days=2))})
+        self.assertEqual(future["status"], "insufficient")
+        self.assertIn("change_after_cutoff", future["reasons"])
+        self.assertEqual(future["next_observation"]["reason"], "change_after_cutoff")
+
+    def test_local_dates_across_a_dst_change_keep_their_true_length(self) -> None:
+        # The most recent Chicago date that is not 24 hours long, at least 45 days back, inside a before window.
+        shifted = next(day for back in range(45, 450) if local_hours(day := self.today - dt.timedelta(days=back)) != 24)
+        self.move_change(shifted + dt.timedelta(days=10))
+        rows = []
+        for n in range(10):
+            rows += self.work(f"b{n}", "before", n)
+            rows += self.work(f"a{n}", "after", n)
+        rows += self.work("dst-late", "before", 0, anchor=local_at(shifted, 23, 30))
+        rows += self.work("dst-next", "before", 0, anchor=local_at(shifted + dt.timedelta(days=1), 0, 30))
+        rows += self.work("last-before", "before", 0, anchor=local_at(self.change_day - dt.timedelta(days=1), 23, 30))
+        rows += self.work("first-after", "after", 0, anchor=local_at(self.change_day + dt.timedelta(days=1), 0, 30))
+        self.emit(rows)
+        view = self.compare()
+        window = view["windows"]["before"]
+        self.assertEqual(window["hours"], 28 * 24 + local_hours(shifted) - 24)
+        self.assertEqual(view["exposure"]["before"]["hours"], window["hours"])
+        self.assertEqual(window["start_at"], zulu(local_start(self.change_day - dt.timedelta(days=28))))
+        self.assertEqual(view["windows"]["after"]["hours"], 28 * 24)
+        dates = {row["request_id"]: (row["side"], row["local_date"]) for row in view["detail"]}
+        self.assertEqual(dates["intent-dst-late"], ("before", shifted.isoformat()))
+        self.assertEqual(dates["intent-dst-next"], ("before", (shifted + dt.timedelta(days=1)).isoformat()))
+        self.assertEqual(dates["intent-last-before"], ("before", (self.change_day - dt.timedelta(days=1)).isoformat()))
+        self.assertEqual(dates["intent-first-after"], ("after", (self.change_day + dt.timedelta(days=1)).isoformat()))
+        self.assertEqual(view["timezone"], "America/Chicago")
+
+
+class MatchedComparisonReproductionTests(MatchedComparisonCase):
+    def test_a_fixed_cutoff_reproduces_after_later_receipts_and_a_new_generation(self) -> None:
+        # The after window is still open: requests after the pinned cutoff land inside it.
+        self.move_change(self.today - dt.timedelta(days=20))
+        rows = []
+        for n in range(10):
+            rows += self.work(f"b{n}", "before", n, tokens=100)
+            rows += self.work(f"a{n}", "after", n % 6, delivered=n < 6, tokens=90)
+        self.emit(rows)
+        as_of = zulu(self.now - dt.timedelta(days=5))
+        first = self.compare(request={"as_of": as_of})
+        # Later: a late delivery and a new after request (both timed after as_of) and a new collection run.
+        later = self.now - dt.timedelta(hours=1)
+        self.emit([timing(self.next_seq(), "out-a9", later - dt.timedelta(minutes=5), later, "verified")]
+                  + self.work("new", "after", 0, anchor=local_at(self.today - dt.timedelta(days=4), 10), tokens=40))
+        self.record_run("success", self.now - dt.timedelta(minutes=1))
+        second = self.compare(request={"as_of": as_of})
+
+        def evidence(view: dict) -> dict:
+            view = json.loads(json.dumps(view))
+            view["pinned"].pop("generation")
+            view["coverage"].pop("sources")
+            return view
+
+        self.assertNotEqual(first["pinned"]["generation"], second["pinned"]["generation"])
+        self.assertEqual(evidence(first), evidence(second))
+        self.assertEqual(first["comparison_key"], second["comparison_key"])
+        self.assertEqual(first["pinned"]["definitions"]["matched_comparison"], 1)
+        self.assertEqual(first["pinned"]["rules"]["min_matched_per_side"], 10)
+        self.assertEqual(first["as_of"], as_of)
+        # The current read sees the new evidence and a different population.
+        current = self.compare()
+        self.assertEqual(current["pinned"]["populations"]["before"], first["pinned"]["populations"]["before"])
+        self.assertNotEqual(current["pinned"]["populations"]["after"], first["pinned"]["populations"]["after"])
+        self.assertEqual(current["counts"]["after"]["raw"], first["counts"]["after"]["raw"] + 1)
+        self.assertNotEqual(current["comparison_key"], first["comparison_key"])
+
+    def test_a_bad_comparison_fails_only_that_section(self) -> None:
+        self.emit(self.work("b0", "before", 0))
+        base = {"version": 1, "change_at": zulu(self.change_at), "changed_dimension": "workflow_definition", "before": "def-old", "after": "def-new"}
+        for name, change in (("dimension", {"changed_dimension": "mood"}), ("same", {"after": "def-old"}), ("dates", {"dates": 0}),
+                             ("horizon", {"horizon_hours": True}), ("version", {"version": 2}), ("field", {"extra": 1}),
+                             ("instant", {"change_at": "2026-11-01"}), ("value", {"before": "has space"})):
+            with self.subTest(name=name):
+                with outcome_quality.read_scope(self.store):
+                    view = outcome_quality.feedback_view(self.store, {"version": 1, "comparison": {**base, **change}}, now=self.now)
+                self.assertEqual(view["matched_comparison"]["status"], "error")
+                self.assertTrue(view["matched_comparison"]["error"].startswith("feedback.comparison"))
+                self.assertEqual(view["status"], self.read()["status"])
+                self.assertIsNotNone(view["request_lineage"])
+        with outcome_quality.read_scope(self.store):
+            view = outcome_quality.feedback_view(self.store, {"version": 1, "comparison": "not-an-object"}, now=self.now)
+        self.assertEqual(view["matched_comparison"], {**view["matched_comparison"], "status": "error",
+                                                      "error": "feedback.comparison must be an object"})
+
+    def test_without_a_comparison_the_feedback_read_is_unchanged(self) -> None:
+        rows = []
+        for n in range(10):
+            rows += self.work(f"b{n}", "before", n)
+            rows += self.work(f"a{n}", "after", n)
+        self.emit(rows)
+        plain = self.read()
+        self.assertEqual(plain["matched_comparison"]["status"], "not_requested")
+        compared = self.read({"comparison": {"version": 1, "change_at": zulu(self.change_at), "changed_dimension": "workflow_definition",
+                                             "before": "def-old", "after": "def-new"}})
+        for key in ("request_lineage", "workflow_comparison", "result_evidence", "downstream_use", "detail", "truncation"):
+            self.assertEqual(compared[key], plain[key], key)
+        self.assertIsNone(consumer.feedback_unavailable(self.now, "store_missing")["matched_comparison"])
+
+    def test_the_comparison_metrics_are_declared_and_restricted(self) -> None:
+        rows = {row["metric_id"]: row for row in metric_catalog.CATALOG}
+        for metric in outcome_quality.MATCHED_COMPARISON_METRICS.values():
+            with self.subTest(metric=metric):
+                self.assertEqual(rows[metric]["surface"], "machine-only")
+                self.assertNotIn(metric, metric_catalog.PAGE_METRIC_IDS)
+        doc = (PROJECT_ROOT / "docs" / "ATTENTION_ECONOMICS.md").read_text(encoding="utf-8")
+        self.assertIn("## Matched-period comparison (2026-12-16, AT07)", doc)
+
 
 if __name__ == "__main__":
     unittest.main()

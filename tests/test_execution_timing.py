@@ -343,5 +343,38 @@ class ExecutionTimingTests(unittest.TestCase):
         self.assertEqual(json.loads(rendered.stdout), ["newer", "invalid", "invalid", "newer"])
 
 
+class MatchedComparisonTimingTests(unittest.TestCase):
+    """AT07: a matched-period comparison in the same read leaves the UTC execution timing report unchanged."""
+
+    def test_execution_timing_is_unchanged_by_a_feedback_comparison(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            page, _manifest, report = build_sample(root)
+            # A successful collection run in the isolated store, so the feedback read is measured.
+            with closing(observatory.connect_store(root / "state" / observatory.STORE_NAME)) as connection:
+                connection.execute("INSERT INTO runs(started_at, finished_at, mode, status, semantic_digest) VALUES(?,?,?,?,?)",
+                                   ("2026-12-12T23:58:00Z", "2026-12-12T23:59:00Z", "incremental", "success", "d" * 64))
+                connection.commit()
+            scope = {"execution_timing": {"days": 7, "group_by": ["model", "client", "runner", "workflow"], "sample_limit": 100}}
+            comparison = {"version": 1, "change_at": "2026-12-11T12:00:00Z", "changed_dimension": "workflow_definition",
+                          "before": "def-old", "after": "def-new", "dates": 1, "horizon_hours": 1}
+            plain = consumer.consumer_view(root, root / "state", scope, now=NOW)
+            compared = consumer.consumer_view(root, root / "state", {**scope, "feedback": {
+                "version": 1, "start": "2026-12-12", "end": "2026-12-13", "timezone": "UTC", "comparison": comparison}}, now=NOW)
+            self.assertEqual(plain["execution_timing"], report)
+            self.assertEqual(compared["execution_timing"], report)
+            matched = compared["feedback"]["matched_comparison"]
+            self.assertEqual(matched["status"], "insufficient")  # timing receipts alone are no request on either side
+            self.assertIn("change_not_observed:after", matched["reasons"])
+            self.assertEqual(matched["windows"]["after"]["start_date"], "2026-12-12")
+            self.assertNotIn(SENTINEL, json.dumps(matched))
+            # The page catalog lists every metric definition; no page data carries the comparison.
+            data = json.dumps({key: value for key, value in page.items() if key != "catalog"})
+            for marker in ("matched_comparison", "comparison_key", "def-old", "def-new"):
+                self.assertNotIn(marker, data)
+            surfaces = {row["metric_id"]: row["surface"] for row in page["catalog"]}
+            self.assertEqual({surfaces.get("feedback_matched_comparison"), surfaces.get("feedback_matched_token_efficiency")} - {None},
+                             set() if "feedback_matched_comparison" not in surfaces else {"machine-only"})
+
 if __name__ == "__main__":
     unittest.main()

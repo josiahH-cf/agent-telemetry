@@ -817,7 +817,7 @@ def feedback_unavailable(now: dt.datetime, reason: str) -> dict[str, Any]:
             "status_reasons": [reason], "observed_at": _iso(now), "metric_ids": dict(outcome_quality.FEEDBACK_METRICS),
             "metric_versions": dict(outcome_quality.FEEDBACK_METRIC_VERSIONS), "generation": {"status": reason},
             **{key: None for key in outcome_quality.FEEDBACK_ANCHORS}, "request_lineage": None, "workflow_comparison": None,
-            "involvement": None, "result_evidence": None, "downstream_use": None, "detail": [], "truncation": None}
+            "involvement": None, "result_evidence": None, "downstream_use": None, "matched_comparison": None, "detail": [], "truncation": None}
 
 
 def _add_execution_timing(view, connection, scope, now) -> None:

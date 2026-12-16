@@ -701,5 +701,87 @@ class CrossProjectPrivacyTests(unittest.TestCase):
         self.assertLessEqual(len(extra), 3 + 4 * 2, extra)
 
 
+class MatchedComparisonPrivacyTests(unittest.TestCase):
+    """AT07: the matched comparison is an opt-in, read-only, restricted consumer section."""
+
+    PRIVATE = ('intent-before', 'intent-after', 'run-before', 'run-after', 'def-old', 'def-new', 'project_impl')
+
+    @classmethod
+    def setUpClass(cls):
+        from tests.test_workspace_accounting import (AT06_FEEDBACK, AT06_SESSIONS, AT07_COMPARISON, AT07_SESSIONS, at06_store, at07_rows,
+                                                     implementation_rows, research_rows)
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.config = at06_store(Path(cls.temp.name)/'store', research_rows() + implementation_rows() + at07_rows(),
+                                sessions={**AT06_SESSIONS, **AT07_SESSIONS})
+        cls.feedback = {**AT06_FEEDBACK, 'comparison': AT07_COMPARISON}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def read(self, scope):
+        return consumer.consumer_view(PROJECT_ROOT, state_of(self.config), scope, now=NOW)
+
+    def test_the_comparison_stays_out_of_every_public_output(self):
+        view = self.read({'feedback': self.feedback})['feedback']['matched_comparison']
+        self.assertIn('intent-before', json.dumps(view))  # the restricted response carries its private detail
+        rows, published, dataset, errors = CrossProjectPrivacyTests.public(self, self.config)
+        for value in self.PRIVATE:
+            with self.subTest(value=value):
+                self.assertNotIn(value, json.dumps(rows))
+                self.assertNotIn(value, published)
+                self.assertNotIn(value, errors)
+        self.assertNotIn(view['comparison_key'], published)
+        for key in ('matched_comparison', 'comparison_key', 'tokens_per_verified_result', 'stratum'):
+            with self.subTest(key=key):
+                self.assertNotIn(key, dataset)
+
+    def test_the_comparison_never_writes_and_leaves_the_default_read_unchanged(self):
+        path = state_of(self.config)/observatory.STORE_NAME
+        before = hashlib.sha256(path.read_bytes()).hexdigest()
+        plain = self.read({'days': 7})
+        feedback = self.read({'days': 7, 'feedback': {k: v for k, v in self.feedback.items() if k != 'comparison'}})
+        compared = self.read({'days': 7, 'feedback': self.feedback})
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)  # the read never writes
+        self.assertNotIn('feedback', plain)
+        self.assertEqual({k: v for k, v in compared.items() if k not in ('feedback', 'scope')},
+                         {k: v for k, v in plain.items() if k != 'scope'})
+        self.assertEqual({k: v for k, v in compared['feedback'].items() if k != 'matched_comparison'},
+                         {k: v for k, v in feedback['feedback'].items() if k != 'matched_comparison'})
+        self.assertEqual(feedback['feedback']['matched_comparison']['status'], 'not_requested')
+        self.assertEqual(compared['feedback']['matched_comparison']['counts']['before']['matched'], 1)
+
+    def test_the_comparison_keeps_the_one_receipt_pass(self):
+        import sqlite3
+        from unittest import mock
+        import outcome_quality
+
+        def traced(scope):
+            seen = []
+            connect = sqlite3.connect
+
+            def tracing(*args, **kwargs):
+                connection = connect(*args, **kwargs)
+                connection.set_trace_callback(lambda sql: seen.append(' '.join(sql.split())))
+                return connection
+
+            with mock.patch.object(sqlite3, 'connect', tracing):
+                self.read(scope)
+            return seen
+
+        plain = traced({'feedback': {k: v for k, v in self.feedback.items() if k != 'comparison'}})
+        compared = traced({'feedback': self.feedback})
+        receipt_pass = ' '.join(outcome_quality.RECEIPT_QUERY.split())
+        self.assertEqual(compared.count(receipt_pass), 1)
+        extra = list(compared)
+        for sql in plain:
+            if sql in extra:
+                extra.remove(sql)
+        self.assertEqual([sql for sql in extra if 'outcome_events' in sql], [])
+        self.assertTrue(all(sql.lstrip().upper().startswith(('SELECT', 'WITH', 'PRAGMA')) for sql in extra), extra)
+        # The receipt-root coverage row and bounded per-session lookups for the two pooled sessions.
+        self.assertLessEqual(len(extra), 1 + 2 * 2, extra)
+
+
 if __name__ == '__main__':
     unittest.main()

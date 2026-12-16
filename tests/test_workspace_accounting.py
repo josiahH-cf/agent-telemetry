@@ -554,5 +554,75 @@ class CrossProjectAcquisitionTests(unittest.TestCase):
         self.assertIsNone(view["acquisition"]["reconciliation"]["portfolio_tokens"])
 
 
+# --------------------------------------------------------------------------- AT07 matched-period comparison
+S3 = "33333333-3333-4333-8333-333333333333"
+S4 = "44444444-4444-4444-8444-444444444444"
+AT07_BEFORE = "2026-09-13T"
+AT07_SESSIONS = {S3: [(AT07_BEFORE + "08:10:00Z", 90), (AT07_BEFORE + "08:50:00Z", 30)], S4: [(T + "07:10:00Z", 70)]}
+AT07_COMPARISON = {"version": 1, "change_at": "2026-09-14T12:00:00Z", "changed_dimension": "workflow_definition",
+                   "before": "def-old", "after": "def-new", "dates": 1, "horizon_hours": 12}
+
+
+def at07_rows() -> list[dict[str, object]]:
+    """One request before the change (a failed first attempt and a verified retry sharing one session) and one after it."""
+    started = {"workflow_kind": "implementation", "actor_origin": "agent"}
+    return [
+        receipt(30, "outcome.started", "run-before", "project_impl", session=S3, at=AT07_BEFORE + "08:00:00Z", parent_intent_id="intent-before",
+                attempt_id="att-1", workflow_identity="def-old", **started),
+        owner_timing(31, "run-before", AT07_BEFORE + "08:00:00Z", AT07_BEFORE + "08:30:00Z", "failed"),
+        receipt(32, "outcome.started", "run-before-retry", "project_impl", session=S3, at=AT07_BEFORE + "08:40:00Z",
+                parent_intent_id="intent-before", attempt_id="att-2", workflow_identity="def-old", **started),
+        owner_timing(33, "run-before-retry", AT07_BEFORE + "08:40:00Z", AT07_BEFORE + "09:30:00Z"),
+        receipt(34, "outcome.started", "run-after", "project_impl", session=S4, at=T + "07:00:00Z", parent_intent_id="intent-after",
+                attempt_id="att-1", workflow_identity="def-new", **started),
+        owner_timing(35, "run-after", T + "07:00:00Z", T + "07:45:00Z"),
+    ]
+
+
+class MatchedTokenPoolTests(unittest.TestCase):
+    """AT07: the token pool of a matched comparison through real collection, whole sessions and the restricted receipt path."""
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.config = at06_store(Path(self.temporary.name), at07_rows(), sessions=AT07_SESSIONS)
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def test_a_failed_attempt_and_its_retry_share_one_session_counted_once_with_classes(self) -> None:
+        view = at06_feedback(self.config, {"comparison": AT07_COMPARISON})["matched_comparison"]
+        self.assertEqual(view["counts"]["before"]["matched"], 1)  # two attempts, one request
+        self.assertEqual(view["status"], "descriptive")
+        pools = view["tokens"]["matched"]
+        before, after = pools["before"], pools["after"]
+        self.assertEqual((before["outcomes"], before["tokens"], before["status"]), (2, 120, "exact"))
+        self.assertEqual((after["outcomes"], after["tokens"]), (1, 70))
+        self.assertEqual((before["tokens_per_verified_result"], after["tokens_per_verified_result"]), (120.0, 70.0))
+        self.assertEqual(pools["delta_tokens_per_verified_result"], -50.0)
+        # Classes of the whole collected session: two messages of (tokens - 10) input and 10 output.
+        classes = before["classes"][0]
+        self.assertEqual(classes["vendor"], "anthropic")
+        self.assertEqual(classes["whole_session_classes"]["input_tokens"], 100)
+        self.assertEqual(classes["whole_session_classes"]["output_tokens"], 20)
+        self.assertEqual(classes["tokens_without_classes"], 0)
+        self.assertEqual(before["coverage"]["outcomes_with_bound_usage"], 2)
+        self.assertIsNotNone(before["api_equivalent_cost_usd"])
+        self.assertEqual(view["tokens"]["claim"], "descriptive")  # one request a side is never a saving
+        self.assertEqual(view["claims"], {"causal": False, "savings": False})
+        # The failed first attempt stays failed; the request is verified by its retry.
+        self.assertEqual(view["metrics"]["verified_results"]["matched"]["before"], {"numerator": 1, "denominator": 1, "value": 1.0})
+        self.assertEqual(view["elapsed"]["matched"]["time_to_result"]["before"]["median"], 90 * 60.0)
+
+    def test_the_comparison_leaves_accounting_and_lifetime_totals_unchanged(self) -> None:
+        plain = consumer.consumer_view(PROJECT_ROOT, state_of(self.config), {"feedback": dict(AT06_FEEDBACK)}, now=NOW)
+        compared = consumer.consumer_view(PROJECT_ROOT, state_of(self.config), {"feedback": {**AT06_FEEDBACK, "comparison": AT07_COMPARISON}},
+                                          now=NOW)
+        for key in ("accounting", "oa_attribution", "projects", "period", "economics", "quality"):
+            self.assertEqual(compared[key], plain[key], key)
+        for key in ("request_lineage", "workflow_comparison", "involvement", "result_evidence", "downstream_use"):
+            self.assertEqual(compared["feedback"][key], plain["feedback"][key], key)
+        self.assertEqual(plain["feedback"]["matched_comparison"]["status"], "not_requested")
+
+
 if __name__ == "__main__":
     unittest.main()

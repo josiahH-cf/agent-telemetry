@@ -7,6 +7,7 @@ An exact session join is insufficient to divide a shared session's lifetime cost
 from __future__ import annotations
 
 import json
+import math
 import re
 import hashlib
 import secrets
@@ -553,8 +554,16 @@ def _portions(vendor, record):
 
 
 class ManagedMap(dict):
-    """Managed sessions keyed by (vendor, session_id); ``row_reads`` counts sessions read from raw rows."""
+    """Managed sessions keyed by (vendor, session_id); ``row_reads`` counts sessions read from raw rows.
+
+    ``classes`` keeps each observed session's vendor token classes from the same stored row, apart from the
+    items, so readers that need classes (AT07) never look a session up again and the items stay unchanged.
+    """
     row_reads = 0
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.classes = {}
 
 
 class ManagedSessions:
@@ -626,8 +635,10 @@ def _managed_sessions(connection):
                 days = observatory.managed_usage_days(connection.execute(observatory.MANAGED_ROWS_QUERY, (vendor, sid)))
                 out.row_reads += 1
             item['_usage_days'] = days
+            classes = observatory.vendor_classes(vendor, json.loads(stored['tokens_json']))
+            out.classes[(vendor, sid)] = classes
             item.update(repository=stored['public_label'] or stored['project_code'], registry_id=stored['project_id'], api_equivalent_cost_usd=float(stored['cost_usd']), unpriced_tokens=int(stored['unpriced_tokens']),
-                        tokens=usage.token_total(vendor, observatory.vendor_classes(vendor, json.loads(stored['tokens_json']))))
+                        tokens=usage.token_total(vendor, classes))
         split = _portions(vendor, s)
         item['_split'] = split
         if split is None:
@@ -1426,7 +1437,7 @@ FEEDBACK_DEFAULT_TIMEZONE = 'America/Chicago'
 FEEDBACK_DEFAULT_DATES = 28
 FEEDBACK_MAX_DATES = 366
 FEEDBACK_STALE_AFTER_SECONDS = 2 * 3600
-FEEDBACK_FIELDS = frozenset({'version', 'start', 'end', 'as_of', 'timezone', 'project_id', 'workflow_identity', 'detail_limit'})
+FEEDBACK_FIELDS = frozenset({'version', 'start', 'end', 'as_of', 'timezone', 'project_id', 'workflow_identity', 'detail_limit', 'comparison'})
 FEEDBACK_METRICS = {
     'first_seen_outcomes': 'feedback_first_seen_outcomes',
     'supported_starts': 'feedback_supported_starts',
@@ -1545,8 +1556,9 @@ def feedback_request(connection, request, now):
             raise FeedbackRequestError(f'feedback.{field} names no recorded receipt')
         filters[field] = value
     start_at, end_at = _local_midnight(start, zone), _local_midnight(end, zone)
+    # AT07: the optional matched comparison is validated by its own section, so a bad comparison fails only that section.
     return {'zone': zone, 'timezone': zone_name, 'start': start, 'end': end, 'start_at': start_at, 'end_at': end_at,
-            'as_of': as_of, 'filters': filters, 'detail_limit': limit, 'today': today}
+            'as_of': as_of, 'filters': filters, 'detail_limit': limit, 'today': today, 'comparison': request.get('comparison')}
 
 
 def _feedback_iso(value):
@@ -1776,6 +1788,7 @@ def feedback_view(connection, request, *, now=None, attention=None, managed=None
         view['involvement'] = None
         view['result_evidence'] = None
         view['downstream_use'] = None
+        view['matched_comparison'] = None
         return view
     found = _feedback_population(connection, parsed)
     filters = parsed['filters']
@@ -1849,6 +1862,7 @@ def feedback_view(connection, request, *, now=None, attention=None, managed=None
     view['involvement'] = involvement_view(connection, parsed, attention=attention)
     view['result_evidence'] = result_evidence_view(connection, parsed)
     view['downstream_use'] = downstream_use_view(connection, parsed, managed=managed, portfolio=portfolio)
+    view['matched_comparison'] = matched_comparison_view(connection, parsed, generation=generation, attention=attention, managed=managed)
     ordered = sorted(first, key=lambda item: (-item['first_at'].timestamp(), item['outcome_id']))
     view['detail'] = [_feedback_detail_row(item, zone) for item in ordered[:parsed['detail_limit']]]
     view['truncation'] = {'total': len(first), 'shown': len(view['detail']), 'omitted': len(first) - len(view['detail']),
@@ -1911,7 +1925,10 @@ def _lineage_outcomes(connection, as_of):
                 # AT05: the receipts that can evidence a result stage, in ledger order, with their event time.
                 'result_rows': [],
                 # AT06: the receipts carrying a structured upstream reference or a use identity, in ledger order.
-                'link_rows': []}
+                'link_rows': [],
+                # AT07: declared workload class and producer source versions, the event time of each command record
+                # (aligned with command_records) and of the first actor_origin, so a fixed follow-up horizon can apply.
+                'outcome_kinds': set(), 'source_versions': set(), 'command_record_at': [], 'origin_at': None}
         item['receipts'] += 1
         item['first_at'] = min(item['first_at'], at)
         item['last_at'] = max(item['last_at'], at)
@@ -1920,6 +1937,11 @@ def _lineage_outcomes(connection, as_of):
         actor = value('actor_origin', get('actor_origin'))
         if actor is not None:
             item['origin_observed'] = True
+            item['origin_at'] = at if item['origin_at'] is None else min(item['origin_at'], at)
+        if get('outcome_kind') is not None:
+            item['outcome_kinds'].add(_declared_text(get('outcome_kind')))
+        if get('source_version') is not None:
+            item['source_versions'].add(_declared_text(get('source_version')))
         interval = value('stopped_interval_id', get('stopped_interval_id'))
         if interval:
             item['bindings'].append((interval, actor, intent, at))
@@ -1954,6 +1976,7 @@ def _lineage_outcomes(connection, as_of):
                 item['authenticated'].add(intent)
             item['command_records'].append((str(get('command_id') or get('event_id')), actor, intent,
                                             value('intervention_category', get('intervention_category'))))
+            item['command_record_at'].append(at)
         if value('request_origin', get('request_origin')):
             item['origins'].add(get('request_origin'))
         effect = value('effect_id', get('effect_id'))
@@ -2361,6 +2384,83 @@ def _oa_project(projects, links, public):
     return WORKFLOW_UNKNOWN, 'unmapped_project'
 
 
+def _request_values(connection, keys, found, decided, performance, fields, links, public, cache, request, *, read_sessions=True):
+    """AT03's classification of one request: {dimension: (value, unknown reason)} and the facts its counters need.
+
+    Shared with the AT07 matched comparison so both use one unit of analysis. Without ``read_sessions`` the
+    session-derived dimensions (folder, execution environment, observed model, effort and client) are not read.
+    """
+    roles = {key: _request_role(key, found[key], found, decided)[0] for key in keys}
+    roots = [key for key in keys if roles[key] == 'root'] or list(keys)
+    values = {}
+    # Workflow family: each root outcome's kinds must agree, then the roots must agree.
+    families, reasons = set(), set()
+    kind_receipts, switch = 0, False
+    for key in roots:
+        item = found[key]
+        kind_receipts += bool(item['workflow_kinds'])
+        if len(item['workflow_kinds']) > 1:
+            families.add(WORKFLOW_MULTIPLE)
+        elif item['workflow_kinds']:
+            family, why = outcomes.workflow_family(next(iter(item['workflow_kinds'])))
+            families.add(family)
+            if why:
+                reasons.add(why)
+        else:
+            families.add(WORKFLOW_UNKNOWN)
+            reasons.add('declared_invalid' if item['workflow_kind_invalid'] else 'not_declared')
+    if len(families) > 1:
+        values['workflow_family'] = (WORKFLOW_MULTIPLE, None)
+    else:
+        family = next(iter(families))
+        values['workflow_family'] = (family, (sorted(reasons)[0] if reasons else None) if family == WORKFLOW_UNKNOWN else None)
+    declared_definitions = {d for key in roots for d in found[key]['definitions']}
+    valid_definitions, invalid_definition = _bounded(declared_definitions, outcomes.IDENTIFIER_RE)
+    definition_state = ('multiple' if len(valid_definitions) > 1 else 'declared' if valid_definitions else
+                        'declared_invalid' if invalid_definition else 'not_declared')
+    values['originating_system'] = (request[0], None)
+    values['environment'] = _one({e for key in keys for e in found[key]['environments'] if e in outcomes.ENVIRONMENTS}, 'not_declared')
+    values['provider'] = _one({v for key in keys for v in found[key]['vendors'] if v in outcomes.RECEIPT_VENDORS}, 'not_declared')
+    values['client'] = _declared({c for key in keys for c in found[key]['clients']}, _CLIENT_RE)
+    values['requested_model'] = _declared({m for key in roots for m in found[key]['start_models']}, _MODEL_RE)
+    values['requested_effort'] = _declared({e for key in roots for e in found[key]['start_efforts']}, _EFFORT_RE)
+    values['host'] = _one({h for key in keys for h in found[key]['hosts'] if h in ('wsl', 'windows')}, 'not_declared')
+    channels = {c for key in keys for c in found[key]['channels'] if c in outcomes.EVIDENCE_ENUMS['channel']}
+    if not channels:
+        values['channel'] = (WORKFLOW_UNKNOWN, 'no_source_evidence')
+    elif channels == {'unknown'}:
+        values['channel'] = (WORKFLOW_UNKNOWN, 'declared_unknown')
+    else:
+        values['channel'] = _one(channels - {'unknown'}, None)
+    sessions = {session for key in keys for session in found[key]['sessions']}
+    facts = [f for f in (_session_facts(connection, cache, session) for session in sorted(sessions)) if f is not None] if read_sessions else []
+    no_session = 'no_bound_session' if not sessions else 'session_not_observed'
+    if facts:
+        values['folder_project'] = _one({f['folder'] for f in facts}, None)
+        values['execution_environment'] = _one({f['execution'] for f in facts if f['execution'] != 'unknown'}, 'working_directory_unknown')
+        values['observed_model'] = _declared({m for f in facts for m in f['models']}, _MODEL_RE)
+        values['observed_effort'] = _declared({e for f in facts for e in f['efforts']}, _EFFORT_RE)
+        values['observed_client'] = _declared({c for f in facts for c in f['clients']}, _CLIENT_RE)
+        if values['observed_model'][1] == 'not_declared':
+            values['observed_model'] = (WORKFLOW_UNKNOWN, 'not_observed')
+        if values['observed_effort'][1] == 'not_declared':
+            values['observed_effort'] = (WORKFLOW_UNKNOWN, 'not_observed')
+        if values['observed_client'][1] == 'not_declared':
+            values['observed_client'] = (WORKFLOW_UNKNOWN, 'not_observed')
+        switch = any(f['switches'] or len(f['models']) > 1 for f in facts)
+    elif read_sessions:
+        for name in ('folder_project', 'execution_environment', 'observed_model', 'observed_effort', 'observed_client'):
+            values[name] = (WORKFLOW_UNKNOWN, no_session)
+    values['oa_project'] = _oa_project({p for key in keys for p in found[key]['projects']}, links, public)
+    attributions = set()
+    for key in keys:
+        fact = performance.get(key[1])
+        attributions.add((((fields.get(key[1]) or {}).get('performance') or {}).get('project_attribution') or 'not_classified')
+                         if fact else 'not_classified')
+    values['project_attribution'] = _one(attributions - {'not_classified'}, 'not_classified')
+    return values, {'roles': roles, 'roots': roots, 'kind_receipts': kind_receipts, 'definition_state': definition_state, 'switch': switch}
+
+
 def workflow_comparison_view(connection, parsed):
     """AT03: the request population grouped by workflow family, system and client, each classification with its evidence gap."""
     import consumer  # the existing OA Project links and public labels; consumer imports this module at load time
@@ -2378,73 +2478,11 @@ def workflow_comparison_view(connection, parsed):
     kinds = Counter()
     switches = 0
     for request, keys, _anchor in eligible:
-        roles = {key: _request_role(key, found[key], found, decided)[0] for key in keys}
-        roots = [key for key in keys if roles[key] == 'root'] or list(keys)
-        values = {}
-        # Workflow family: each root outcome's kinds must agree, then the roots must agree.
-        families, reasons = set(), set()
-        for key in roots:
-            item = found[key]
-            kinds['receipts_with_kind'] += bool(item['workflow_kinds'])
-            if len(item['workflow_kinds']) > 1:
-                families.add(WORKFLOW_MULTIPLE)
-            elif item['workflow_kinds']:
-                family, why = outcomes.workflow_family(next(iter(item['workflow_kinds'])))
-                families.add(family)
-                if why:
-                    reasons.add(why)
-            else:
-                families.add(WORKFLOW_UNKNOWN)
-                reasons.add('declared_invalid' if item['workflow_kind_invalid'] else 'not_declared')
-        if len(families) > 1:
-            values['workflow_family'] = (WORKFLOW_MULTIPLE, None)
-        else:
-            family = next(iter(families))
-            values['workflow_family'] = (family, (sorted(reasons)[0] if reasons else None) if family == WORKFLOW_UNKNOWN else None)
-        declared_definitions = {d for key in roots for d in found[key]['definitions']}
-        valid_definitions, invalid_definition = _bounded(declared_definitions, outcomes.IDENTIFIER_RE)
-        definitions['multiple' if len(valid_definitions) > 1 else 'declared' if valid_definitions else
-                    'declared_invalid' if invalid_definition else 'not_declared'] += 1
-        values['originating_system'] = (request[0], None)
-        values['environment'] = _one({e for key in keys for e in found[key]['environments'] if e in outcomes.ENVIRONMENTS}, 'not_declared')
-        values['provider'] = _one({v for key in keys for v in found[key]['vendors'] if v in outcomes.RECEIPT_VENDORS}, 'not_declared')
-        values['client'] = _declared({c for key in keys for c in found[key]['clients']}, _CLIENT_RE)
-        values['requested_model'] = _declared({m for key in roots for m in found[key]['start_models']}, _MODEL_RE)
-        values['requested_effort'] = _declared({e for key in roots for e in found[key]['start_efforts']}, _EFFORT_RE)
-        values['host'] = _one({h for key in keys for h in found[key]['hosts'] if h in ('wsl', 'windows')}, 'not_declared')
-        channels = {c for key in keys for c in found[key]['channels'] if c in outcomes.EVIDENCE_ENUMS['channel']}
-        if not channels:
-            values['channel'] = (WORKFLOW_UNKNOWN, 'no_source_evidence')
-        elif channels == {'unknown'}:
-            values['channel'] = (WORKFLOW_UNKNOWN, 'declared_unknown')
-        else:
-            values['channel'] = _one(channels - {'unknown'}, None)
-        sessions = {session for key in keys for session in found[key]['sessions']}
-        facts = [f for f in (_session_facts(connection, cache, session) for session in sorted(sessions)) if f is not None]
-        no_session = 'no_bound_session' if not sessions else 'session_not_observed'
-        if facts:
-            values['folder_project'] = _one({f['folder'] for f in facts}, None)
-            values['execution_environment'] = _one({f['execution'] for f in facts if f['execution'] != 'unknown'}, 'working_directory_unknown')
-            values['observed_model'] = _declared({m for f in facts for m in f['models']}, _MODEL_RE)
-            values['observed_effort'] = _declared({e for f in facts for e in f['efforts']}, _EFFORT_RE)
-            values['observed_client'] = _declared({c for f in facts for c in f['clients']}, _CLIENT_RE)
-            if values['observed_model'][1] == 'not_declared':
-                values['observed_model'] = (WORKFLOW_UNKNOWN, 'not_observed')
-            if values['observed_effort'][1] == 'not_declared':
-                values['observed_effort'] = (WORKFLOW_UNKNOWN, 'not_observed')
-            if values['observed_client'][1] == 'not_declared':
-                values['observed_client'] = (WORKFLOW_UNKNOWN, 'not_observed')
-            switches += any(f['switches'] or len(f['models']) > 1 for f in facts)
-        else:
-            for name in ('folder_project', 'execution_environment', 'observed_model', 'observed_effort', 'observed_client'):
-                values[name] = (WORKFLOW_UNKNOWN, no_session)
-        values['oa_project'] = _oa_project({p for key in keys for p in found[key]['projects']}, links, public)
-        attributions = set()
-        for key in keys:
-            fact = performance.get(key[1])
-            attributions.add((((fields.get(key[1]) or {}).get('performance') or {}).get('project_attribution') or 'not_classified')
-                             if fact else 'not_classified')
-        values['project_attribution'] = _one(attributions - {'not_classified'}, 'not_classified')
+        values, info = _request_values(connection, keys, found, decided, performance, fields, links, public, cache, request)
+        roles = info['roles']
+        kinds['receipts_with_kind'] += info['kind_receipts']
+        definitions[info['definition_state']] += 1
+        switches += info['switch']
         for name, (value, why) in values.items():
             dimensions[name]['groups'][value] += 1
             if value == WORKFLOW_UNKNOWN:
@@ -2536,11 +2574,17 @@ def _median(values):
     return values[middle] if len(values) % 2 else (values[middle - 1] + values[middle]) / 2
 
 
-def _command_units(found, keys):
-    """Distinct commands of a request: origin (conflicts are unknown), intents and declared categories."""
+def _command_units(found, keys, cutoff=None):
+    """Distinct commands of a request: origin (conflicts are unknown), intents and declared categories.
+
+    With ``cutoff`` (AT07's follow-up horizon) only command receipts timed at or before it are read.
+    """
     commands = {}
     for key in keys:
-        for command, origin, intent, category in found[key]['command_records']:
+        times = found[key]['command_record_at']
+        for index, (command, origin, intent, category) in enumerate(found[key]['command_records']):
+            if cutoff is not None and times[index] > cutoff:
+                continue
             entry = commands.setdefault((key[0], command), {'origins': set(), 'intents': set(), 'categories': set(), 'receipts': 0})
             entry['origins'].add(origin or 'unknown')
             entry['receipts'] += 1
@@ -3554,4 +3598,666 @@ def downstream_use_view(connection, parsed, *, managed=None, portfolio=None):
         'truncation': {'total': len(rows), 'shown': len(detail), 'omitted': len(rows) - len(detail), 'limit': limit,
                        'order': 'state (verified, possible, rejected), then used_at descending, producer, receiving_request_id, '
                                 'upstream_outcome_id and upstream_result_version ascending'},
+    }
+
+
+# --------------------------------------------------------------------------- AT07 matched-period comparison
+
+MATCHED_COMPARISON_VERSION = 1
+MATCHED_COMPARISON_DEFINITION = 'docs/ATTENTION_ECONOMICS.md#matched-period-comparison-2026-12-16-at07'
+MATCHED_COMPARISON_METRICS = {'comparison': 'feedback_matched_comparison', 'tokens': 'feedback_matched_token_efficiency'}
+COMPARISON_FIELDS = frozenset({'version', 'change_at', 'changed_dimension', 'before', 'after', 'dates', 'horizon_hours'})
+COMPARISON_DEFAULT_DATES = 28
+COMPARISON_MAX_DATES = 91
+COMPARISON_DEFAULT_HORIZON_HOURS = 72
+COMPARISON_MAX_HORIZON_HOURS = 28 * 24
+COMPARISON_SIDES = ('before', 'after')
+# The one dimension a comparison declares as changed, and the bounded form each declared value must take.
+COMPARISON_CHANGED = {
+    'workflow_definition': outcomes.IDENTIFIER_RE, 'source_version': outcomes.IDENTIFIER_RE, 'requested_model': _MODEL_RE,
+    'requested_effort': _EFFORT_RE, 'client': _CLIENT_RE, 'provider': re.compile('anthropic|openai|cursor'),
+}
+# Held constant: every supported one except the changed dimension forms the stratum key, in this order.
+COMPARISON_MATCH = ('project', 'workflow_family', 'originating_system', 'provider', 'client', 'workload_class',
+                    'requested_model', 'requested_effort', 'workflow_definition')
+COMPARISON_RULES = {
+    'version': 1, 'min_matched_per_side': 10, 'max_coverage_change_pp': 10.0, 'interval_z': 1.96,
+    'standardization': 'direct: each stratum matched on both sides is weighted by its share of both sides\' matched requests; '
+                       'a metric uses the strata whose denominator is positive on both sides and renormalizes their weights',
+    'interval': 'normal approximation of the standardized difference (binary p(1-p)/n, counts s^2/n per stratum); approximate for '
+                'small strata and never a significance test',
+}
+COMPARISON_EXCLUSIONS = ('project_filter', 'project_filter_ambiguous', 'workflow_filter', 'partial_current_day', 'follow_up_unobserved',
+                         'changed_dimension_unknown', 'mixed_versions', 'other_version')
+DELIVERY_HORIZON_STATES = ('verified', 'failed', 'stopped', 'not_by_horizon', 'unknown')
+# name: (kind, numerator, denominator, coverage gates, basis). Outcome metrics can carry a claim; coverage metrics never do.
+# A gate withholds the claim when its coverage changes beyond the tolerance; without '~' it also needs evidence on some side.
+COMPARISON_METRIC_RULES = {
+    'verified_results': ('rate', 'verified', 'eligible', ('delivery',),
+                         'requests delivered (verified or repaired, by linked owner task timing or the exact OA Run proof) by anchor + horizon, '
+                         'over eligible requests'),
+    'verified_given_evidence': ('rate', 'verified', 'evidenced', ('delivery',),
+                                'verified results over requests with delivery evidence by the horizon (verified, failed, stopped or not by the horizon)'),
+    'rework': ('rate', 'rework', 'eligible', ('~origin', '~review'),
+               'requests with a repair outcome, an authenticated correction or an authenticated needs-changes verdict by the horizon'),
+    'repairs': ('rate', 'repaired', 'eligible', (), 'requests with a repair_of outcome first seen by the horizon'),
+    'corrections': ('rate', 'corrected', 'measured', ('origin',),
+                    'requests with an authenticated correction (AT05 identity) by the horizon, over requests with actor_origin evidence'),
+    'needs_changes': ('rate', 'needs_changes', 'reviewed', ('review',),
+                      'requests with an authenticated needs-changes verdict by the horizon, over requests with any authenticated verdict'),
+    'manual_touches': ('mean', 'touches', 'measured', ('origin',),
+                       'AT04 interventions (distinct authenticated human intents beyond the request\'s own) by the horizon, per request '
+                       'with actor_origin evidence'),
+    'accepted': ('rate', 'accepted', 'reviewed', ('review',), 'requests whose current authenticated verdict by the horizon is accepted, over reviewed requests'),
+    'known_use': ('rate', 'used', 'eligible', ('use',), 'requests with explicit observed use by the horizon (AT05), over eligible requests'),
+    'downstream_use': ('rate', 'downstream', 'eligible', ('links',),
+                       'requests whose outcome is the upstream of a verified AT06 link used by the horizon, over eligible requests'),
+    'delivery_coverage': ('coverage', 'evidenced', 'eligible', (), 'requests with delivery evidence by the horizon'),
+    'origin_coverage': ('coverage', 'measured', 'eligible', (), 'requests with actor_origin evidence by the horizon'),
+    'review_coverage': ('coverage', 'reviewed', 'eligible', (), 'requests with an authenticated verdict by the horizon'),
+    'use_coverage': ('coverage', 'use_evidenced', 'eligible', (), 'requests with explicit observed_use evidence by the horizon'),
+    'attention_coverage': ('coverage', 'attended', 'eligible', (), 'requests with AT04 confirmed attention (at as_of; see attention)'),
+}
+COMPARISON_GATES = {'delivery': 'delivery_coverage', 'origin': 'origin_coverage', 'review': 'review_coverage', 'use': 'use_coverage'}
+MATCHED_COMPARISON_BASIS = (
+    'Both sides use the AT02 request anchor, the same follow-up horizon after each anchor, the same eligibility filters, the same '
+    'time zone and the same as_of cutoff. Each side is a run of complete local dates: by default the 28 before the change day and the '
+    '28 after it. The transition day, a partial current day, requests whose horizon ends after as_of and requests whose changed '
+    'dimension is unknown, mixed or another version are excluded by reason. Only facts timed at or before anchor + horizon count. '
+    'Requests are matched on every supported held-constant dimension; the unsliced (raw) view keeps every eligible request so a '
+    'composition change stays visible. Differences are descriptive: no cause, saving or value is claimed.')
+TOKEN_EFFICIENCY_BASIS = (
+    'The established private phase-usage union over every outcome of the side\'s requests (roots with each retried attempt, failed '
+    'attempts, delegated children and repairs), bounded from the side start to the side\'s last horizon (never after as_of), so a '
+    'session or turn shared by attempts counts once. tokens_per_verified_result divides that union by the verified results of the '
+    'same requests; it is reported only when the union is exact and there is at least one verified result. Classes come from whole '
+    'collected sessions; explicit turn portions are tokens only. Dollars are API-equivalent, never an invoice.')
+
+
+class ComparisonRequestError(ValueError):
+    """A comparison request the reader will not widen or guess; only the matched comparison fails."""
+
+
+def comparison_request(raw, parsed):
+    """The validated comparison: change instant and day, the declared dimension and values, window length and horizon."""
+    if not isinstance(raw, dict):
+        raise ComparisonRequestError('feedback.comparison must be an object')
+    unknown = sorted(str(key) for key in raw if key not in COMPARISON_FIELDS)
+    if unknown:
+        raise ComparisonRequestError(f'feedback.comparison has unsupported fields: {", ".join(unknown)}')
+    version = raw.get('version')
+    if isinstance(version, bool) or version != MATCHED_COMPARISON_VERSION:
+        raise ComparisonRequestError(f'feedback.comparison.version must be {MATCHED_COMPARISON_VERSION}')
+    change_at = _feedback_instant(raw.get('change_at'))
+    if change_at is None:
+        raise ComparisonRequestError('feedback.comparison.change_at must be an ISO 8601 instant with an offset')
+    dimension = raw.get('changed_dimension')
+    if dimension not in COMPARISON_CHANGED:
+        raise ComparisonRequestError(f'feedback.comparison.changed_dimension must be one of: {", ".join(COMPARISON_CHANGED)}')
+    values = {}
+    for side in COMPARISON_SIDES:
+        value = raw.get(side)
+        if not isinstance(value, str) or not COMPARISON_CHANGED[dimension].fullmatch(value):
+            raise ComparisonRequestError(f'feedback.comparison.{side} must be a bounded {dimension} value')
+        values[side] = value
+    if values['before'] == values['after']:
+        raise ComparisonRequestError('feedback.comparison.before and after must differ')
+    numbers = {}
+    for name, default, highest in (('dates', COMPARISON_DEFAULT_DATES, COMPARISON_MAX_DATES),
+                                   ('horizon_hours', COMPARISON_DEFAULT_HORIZON_HOURS, COMPARISON_MAX_HORIZON_HOURS)):
+        value = raw.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= highest:
+            raise ComparisonRequestError(f'feedback.comparison.{name} must be an integer from 1 to {highest}')
+        numbers[name] = value
+    zone = parsed['zone']
+    day = change_at.astimezone(zone).date()
+    dates = numbers['dates']
+    windows = {'before': (day - dt.timedelta(days=dates), day), 'after': (day + dt.timedelta(days=1), day + dt.timedelta(days=1 + dates))}
+    return {'change_at': change_at, 'change_day': day, 'dimension': dimension, 'values': values, 'dates': dates,
+            'horizon': dt.timedelta(hours=numbers['horizon_hours']), 'horizon_hours': numbers['horizon_hours'], 'windows': windows}
+
+
+def _comparison_window(spec, side, parsed):
+    """The side's local dates, its complete dates at as_of and the UTC instants that bound them."""
+    zone, as_of = parsed['zone'], parsed['as_of']
+    first, end = spec['windows'][side]
+    complete = first
+    while complete < end and _local_midnight(complete + dt.timedelta(days=1), zone) <= as_of:
+        complete += dt.timedelta(days=1)
+    start_at, end_at, complete_at = _local_midnight(first, zone), _local_midnight(end, zone), _local_midnight(complete, zone)
+    hours = (complete_at - start_at).total_seconds() / 3600
+    return {'start_date': first.isoformat(), 'end_date': end.isoformat(), 'end_exclusive': True, 'local_dates': (end - first).days,
+            'complete_dates': (complete - first).days, 'complete_end_date': complete.isoformat(),
+            'start_at': start_at, 'end_at': end_at, 'complete_end_at': complete_at,
+            'hours': int(hours) if hours == int(hours) else hours,
+            'partial_date': complete.isoformat() if complete < end and _local_midnight(complete, zone) <= as_of else None}
+
+
+def _distribution(values):
+    """n, nearest-rank p25/p75/p90, the midpoint median and the maximum, in seconds."""
+    values = sorted(values)
+    if not values:
+        return {'n': 0, 'p25': None, 'median': None, 'p75': None, 'p90': None, 'max': None}
+    rank = lambda q: values[max(0, math.ceil(len(values) * q) - 1)]
+    return {'n': len(values), 'p25': rank(0.25), 'median': _median(values), 'p75': rank(0.75), 'p90': rank(0.9), 'max': values[-1]}
+
+
+def _horizon_delivery(keys, found, performance, owners, cutoff):
+    """(state, first verified delivery, unknown reason): the AT05 delivery projection, counted only when timed by ``cutoff``."""
+    states, delivered, unknown = [], [], []
+    for key in keys:
+        state = _outcome_delivery(key, found[key], performance, owners)
+        owner = owners.get(key) or {}
+        at = owner.get('end') or owner.get('start')
+        if state in ('verified', 'repaired', 'failed', 'stopped'):
+            if at is None or at > cutoff:
+                states.append('not_by_horizon')
+            elif state in ('verified', 'repaired'):
+                states.append('verified')
+                delivered.append(at)
+            else:
+                states.append(state)
+        else:
+            states.append('unknown')
+            unknown.append(state)
+    state = next(name for name in DELIVERY_HORIZON_STATES if name in states)
+    return state, (min(delivered) if delivered else None), (sorted(unknown)[0] if state == 'unknown' else None)
+
+
+def _horizon_items(keys, found, cutoff):
+    """Copies of the request's outcomes that keep only result and command evidence timed by ``cutoff``."""
+    output = {}
+    for key in keys:
+        item = found[key]
+        times = item['command_record_at']
+        output[key] = {**item, 'result_rows': [(at, r) for at, r in item['result_rows'] if at <= cutoff],
+                       'command_records': [record for index, record in enumerate(item['command_records']) if times[index] <= cutoff],
+                       'command_record_at': [at for at in times if at <= cutoff]}
+    return output
+
+
+def _last_receipt(keys, found, by_outcome, cutoff):
+    last = None
+    for producer, oid in keys:
+        item = found[(producer, oid)]
+        if item['last_at'] <= cutoff:
+            candidate = item['last_at']
+        else:
+            stamps = [at for r in by_outcome.get(oid, ()) if r.get('producer') == producer
+                      and (at := usage.parse_timestamp(r.get('at'))) is not None and at <= cutoff]
+            candidate = max(stamps) if stamps else None
+        if candidate is not None and (last is None or candidate > last):
+            last = candidate
+    return last
+
+
+def _comparison_value(records, numerator, denominator):
+    members = [r for r in records if r[denominator]]
+    total = sum(int(r[numerator]) for r in members)
+    return {'numerator': total, 'denominator': len(members), 'value': round(total / len(members), 4) if members else None}
+
+
+def _stratum_stats(records, numerator, denominator, kind):
+    members = [r for r in records if r[denominator]]
+    if not members:
+        return None
+    values = [int(r[numerator]) for r in members]
+    n = len(values)
+    mean = sum(values) / n
+    if kind == 'mean':
+        variance = sum((v - mean) ** 2 for v in values) / (n - 1) / n if n > 1 else 0.0
+    else:
+        variance = mean * (1 - mean) / n
+    return mean, variance
+
+
+def _standardized(strata, weights, numerator, denominator, kind):
+    """Directly standardized side values over the strata defined on both sides, with an approximate interval."""
+    used = {}
+    for key, sides in strata.items():
+        stats = {side: _stratum_stats(sides[side], numerator, denominator, kind) for side in COMPARISON_SIDES}
+        if all(stats.values()):
+            used[key] = stats
+    if not used:
+        return {'before': None, 'after': None, 'delta': None, 'interval': None, 'strata_used': 0, 'weight_covered': 0.0}
+    total = sum(weights[key] for key in used)
+    values, variances = {}, {}
+    for side in COMPARISON_SIDES:
+        values[side] = sum(weights[key] / total * used[key][side][0] for key in used)
+        variances[side] = sum((weights[key] / total) ** 2 * used[key][side][1] for key in used)
+    delta = values['after'] - values['before']
+    spread = COMPARISON_RULES['interval_z'] * (variances['before'] + variances['after']) ** 0.5
+    return {'before': round(values['before'], 4), 'after': round(values['after'], 4), 'delta': delta,
+            'interval': (delta - spread, delta + spread), 'strata_used': len(used), 'weight_covered': round(total, 4)}
+
+
+def _unit(kind, value):
+    """A rate difference in percentage points; a per-request mean difference as is."""
+    if value is None:
+        return None
+    return round(value * 100, 2) if kind in ('rate', 'coverage') else round(value, 4)
+
+
+def _token_pool(connection, records, window, as_of, horizon, sessions, receipts):
+    """The nonduplicated usage of every outcome of ``records`` and its classes, coverage and unknown cost."""
+    ids = sorted({oid for r in records for _producer, oid in r['keys']})
+    verified = sum(r['verified'] for r in records)
+    if not ids:
+        return {'outcomes': 0, 'requests': 0, 'verified_results': verified, 'tokens': None, 'status': 'no_requests', 'reasons': [],
+                'tokens_per_verified_result': None, 'reason': 'no_requests', 'tokens_per_request': None, 'api_equivalent_cost_usd': None,
+                'unpriced_tokens': None, 'tokens_without_dollars': None, 'shared_session_tokens': None, 'unallocated_session_tokens': None,
+                'classes': [], 'bounds': None, 'coverage': None}
+    latest = max(r['anchor'] for r in records) + horizon
+    finished = min(latest, as_of)
+    union = phase_usage_union(connection, ids, started_at=_feedback_iso(window['start_at']), finished_at=_feedback_iso(finished),
+                              managed=sessions, receipts=receipts)
+    summary = _summary(union)
+    by_outcome = receipts[0]
+    pairs = {(r['vendor'], r['native_session_id']) for oid in ids for r in by_outcome.get(oid, ())
+             if r.get('vendor') in ('anthropic', 'openai') and r.get('native_session_id')}
+    bound = sum(1 for oid in ids if any(r.get('vendor') in ('anthropic', 'openai') and r.get('native_session_id') for r in by_outcome.get(oid, ())))
+    whole = {hashlib.sha256(f'{vendor}:{sid}'.encode()).hexdigest(): (vendor, sid) for vendor, sid in pairs}
+    classes = []
+    for component in union['components']:
+        totals, whole_tokens = Counter(), 0
+        for digest_key, evidence in component['evidence_sessions'].items():
+            if evidence != 'whole' or digest_key not in whole:
+                continue
+            vendor, sid = whole[digest_key]
+            values = getattr(sessions, 'classes', {}).get((vendor, sid))
+            if values is None:
+                continue  # a whole session without stored classes stays in tokens_without_classes
+            totals.update(values)
+            whole_tokens += usage.token_total(vendor, values)
+        classes.append({'vendor': component['vendor'], 'environment': component['environment'], 'pricing': component['pricing'],
+                        'whole_session_classes': dict(sorted(totals.items())),
+                        'tokens_without_classes': (component['tokens'] - whole_tokens) if component['tokens'] is not None else None})
+    tokens = summary['tokens']
+    if not verified:
+        ratio, reason = None, 'no_verified_results'
+    elif tokens is None:
+        ratio, reason = None, 'usage_unavailable'
+    elif summary['status'] != 'exact':
+        ratio, reason = None, 'partial_usage'
+    else:
+        ratio, reason = round(tokens / verified, 2), None
+    without_dollars = sum(c['tokens'] or 0 for c in union['components'] if c['api_equivalent_cost_usd'] is None)
+    return {'outcomes': len(ids), 'requests': len(records), 'verified_results': verified, 'tokens': tokens, 'status': summary['status'],
+            'reasons': summary['reasons'], 'tokens_per_verified_result': ratio, 'reason': reason,
+            'tokens_per_request': round(tokens / len(records), 2) if tokens is not None and summary['status'] == 'exact' else None,
+            'api_equivalent_cost_usd': summary['api_equivalent_cost_usd'], 'unpriced_tokens': summary['unpriced_tokens'],
+            'tokens_without_dollars': without_dollars, 'shared_session_tokens': summary['shared_session_tokens'],
+            'unallocated_session_tokens': summary['unallocated_session_tokens'], 'classes': classes,
+            'bounds': {'started_at': _feedback_iso(window['start_at']), 'finished_at': _feedback_iso(finished)},
+            'coverage': {'outcomes': len(ids), 'outcomes_with_bound_usage': bound, 'sessions_bound': summary['sessions_bound'],
+                         'sessions_observed': summary['sessions_observed']}}
+
+
+def _not_requested(reason, detail):
+    return {'status': reason, 'version': MATCHED_COMPARISON_VERSION, 'definition': MATCHED_COMPARISON_DEFINITION,
+            'metric_ids': dict(MATCHED_COMPARISON_METRICS), 'detail': detail}
+
+
+def matched_comparison_view(connection, parsed, *, generation=None, attention=None, managed=None):
+    """AT07: useful results, rework and token use on both sides of one declared change, matched and standardized."""
+    raw = parsed.get('comparison')
+    if raw is None:
+        return _not_requested('not_requested', 'add feedback.comparison with change_at, changed_dimension, before and after')
+    try:
+        spec = comparison_request(raw, parsed)
+    except ComparisonRequestError as error:
+        return {**_not_requested('error', None), 'error': str(error)}
+    import consumer  # the existing OA Project links and public labels; consumer imports this module at load time
+    import economics  # economics imports this module at load time
+    as_of, zone, filters, horizon = parsed['as_of'], parsed['zone'], parsed['filters'], spec['horizon']
+    dimension, declared = spec['dimension'], spec['values']
+    performance = performance_rows(connection, as_of)
+    owners = _owner_delivery(connection, as_of)
+    fields = read_memo(connection, ('feedback_outcome_fields', as_of), lambda: economics.outcome_fields(connection, as_of=as_of))
+    found, decided = lineage(connection, as_of)
+    links, public = consumer._oa_project_codes(connection)
+    receipts = _receipts(connection)
+    windows = {side: _comparison_window(spec, side, parsed) for side in COMPARISON_SIDES}
+    transition = (_local_midnight(spec['change_day'], zone), _local_midnight(spec['change_day'] + dt.timedelta(days=1), zone))
+    members = defaultdict(list)
+    for key, (request, _gap) in decided.items():
+        if request is not None:
+            members[request].append(key)
+    # AT04 intervention owners over every request, so an intent named by two requests counts for neither.
+    unit_owners = defaultdict(set)
+    for request, keys in members.items():
+        for unit in _intervention_units(request, _command_units(found, keys))[0]:
+            unit_owners[unit].add(request)
+    # AT06 verified links, any receiving request anchored from the before window to as_of: (producer, upstream) -> first use.
+    downstream_view = downstream_use_view(connection, {**parsed, 'start_at': windows['before']['start_at'], 'end_at': as_of + dt.timedelta(seconds=1),
+                                                       'filters': {}, 'detail_limit': 10 ** 9}, managed=managed, portfolio=None)
+    first_use = {}
+    for row in downstream_view['detail']:
+        if row['state'] == 'verified':
+            used = usage.parse_timestamp(row['used_at'])
+            key = (row['producer'], row['upstream_outcome_id'])
+            first_use[key] = min(used, first_use.get(key, used))
+    link_support = any(entry['status'] == 'observed' for entry in downstream_view['coverage']['producer_support'].values())
+    attended = {}
+    ledger = 'not_provided'
+    for side in COMPARISON_SIDES:
+        window = windows[side]
+        involvement = involvement_view(connection, {**parsed, 'start_at': window['start_at'], 'end_at': window['end_at'], 'detail_limit': 10 ** 9},
+                                       attention=attention)
+        ledger = involvement['attention']['ledger']['status']
+        for row in involvement['detail']:
+            attended[(row['producer'], row['request_id'])] = row['confirmed_attention_seconds'] is not None
+    cache = {}
+    sides, excluded, populations, versions_seen = {}, {}, {}, {}
+    next_unobserved = {}
+    for side in COMPARISON_SIDES:
+        window = windows[side]
+        _members, population, eligible, filtered = _lineage_requests(found, decided, window['start_at'], window['end_at'], filters)
+        populations[side] = population
+        reasons = Counter(filtered)
+        records = []
+        seen = Counter()
+        for request, keys, anchor in sorted(eligible, key=lambda entry: (entry[2], entry[0])):
+            keys = sorted(keys)
+            cutoff = anchor + horizon
+            if anchor >= window['complete_end_at']:
+                reasons['partial_current_day'] += 1
+                continue
+            if cutoff > as_of:
+                reasons['follow_up_unobserved'] += 1
+                next_unobserved[side] = min(cutoff, next_unobserved.get(side, cutoff))
+                continue
+            values, info = _request_values(connection, keys, found, decided, performance, fields, links, public, cache, request,
+                                           read_sessions=False)
+            roots = info['roots']
+            values['project'] = values['oa_project']
+            values['workload_class'] = _declared({k for key in roots for k in found[key]['outcome_kinds']}, outcomes.IDENTIFIER_RE)
+            values['workflow_definition'] = _declared({d for key in roots for d in found[key]['definitions']}, outcomes.IDENTIFIER_RE)
+            values['source_version'] = _declared({v for key in keys for v in found[key]['source_versions']}, outcomes.IDENTIFIER_RE)
+            changed = values[dimension][0]
+            seen[changed] += 1
+            if changed == WORKFLOW_UNKNOWN:
+                reasons['changed_dimension_unknown'] += 1
+                continue
+            if changed == WORKFLOW_MULTIPLE or changed == declared['after' if side == 'before' else 'before']:
+                reasons['mixed_versions'] += 1
+                continue
+            if changed != declared[side]:
+                reasons['other_version'] += 1
+                continue
+            delivery, delivered_at, missing = _horizon_delivery(keys, found, performance, owners, cutoff)
+            bounded = _horizon_items(keys, found, cutoff)
+            facts, history, *_rest = _request_evidence(keys, bounded, performance, owners, cutoff)
+            corrections = _rest[3]
+            units = _intervention_units(request, _command_units(found, keys, cutoff))[0]
+            touches = sum(1 for unit in units if len(unit_owners[unit]) == 1)
+            measured = any(found[key]['origin_at'] is not None and found[key]['origin_at'] <= cutoff for key in keys)
+            repaired = any(info['roles'][key] == 'repair' and found[key]['first_at'] <= cutoff for key in keys)
+            needs_changes = facts['needs_changes']['state'] == 'observed'
+            timed = [at for key in keys if (at := (owners.get(key) or {}).get('end') or (owners.get(key) or {}).get('start')) is not None
+                     and at <= cutoff]
+            last = max([at for at in (_last_receipt(keys, found, receipts[0], cutoff), *timed) if at is not None], default=None)
+            records.append({
+                'request': request, 'keys': keys, 'anchor': anchor, 'cutoff': cutoff, 'values': values, 'eligible': True,
+                'delivery': delivery, 'missing': missing, 'verified': delivery == 'verified', 'evidenced': delivery != 'unknown',
+                'repaired': repaired, 'corrected': corrections > 0, 'needs_changes': needs_changes, 'reviewed': bool(history),
+                'accepted': facts['accepted']['state'] == 'accepted', 'used': facts['used']['state'] == 'used',
+                'use_evidenced': facts['used']['state'] in ('used', 'not-used'), 'measured': measured, 'touches': touches if measured else 0,
+                'rework': repaired or corrections > 0 or needs_changes,
+                'downstream': any(first_use.get(key) is not None and first_use[key] <= cutoff for key in keys),
+                'attended': attended.get(request, False),
+                'time_to_result': (delivered_at - anchor).total_seconds() if delivered_at else None,
+                'span': (last - anchor).total_seconds() if last else 0.0})
+        sides[side], excluded[side], versions_seen[side] = records, reasons, seen
+    # The transition day: requests anchored on the change day belong to neither side.
+    _m, transition_requests, _e, _x = _lineage_requests(found, decided, transition[0], transition[1], filters)
+    # Supported held-constant dimensions: some request on either side declares one value for it.
+    held = [name for name in COMPARISON_MATCH if name != dimension]
+    supported = [name for name in held if any(r['values'][name][0] not in (WORKFLOW_UNKNOWN, WORKFLOW_MULTIPLE)
+                                              for side in COMPARISON_SIDES for r in sides[side])]
+    unsupported = [name for name in held if name not in supported]
+    unmatched = {side: Counter() for side in COMPARISON_SIDES}
+    strata = defaultdict(lambda: {'before': [], 'after': []})
+    for side in COMPARISON_SIDES:
+        for r in sides[side]:
+            reason = None
+            for name in supported:
+                value = r['values'][name][0]
+                if value == WORKFLOW_UNKNOWN:
+                    reason = f'{name}_unknown'
+                elif value == WORKFLOW_MULTIPLE:
+                    reason = f'{name}_multiple'
+                if reason:
+                    break
+            r['stratum'] = None if reason else tuple(r['values'][name][0] for name in supported)
+            if reason:
+                unmatched[side][reason] += 1
+            else:
+                strata[r['stratum']][side].append(r)
+    matched = {side: [] for side in COMPARISON_SIDES}
+    for key, groups in list(strata.items()):
+        if groups['before'] and groups['after']:
+            for side in COMPARISON_SIDES:
+                matched[side].extend(groups[side])
+        else:
+            for side in COMPARISON_SIDES:
+                unmatched[side]['no_counterpart'] += len(groups[side])
+            del strata[key]
+    total_matched = sum(len(matched[side]) for side in COMPARISON_SIDES)
+    weights = {key: (len(groups['before']) + len(groups['after'])) / total_matched for key, groups in strata.items()} if total_matched else {}
+    # Status: what can be compared, how mature it is, and the next useful observation.
+    reasons, maturity, following = [], [], []
+    minimum = COMPARISON_RULES['min_matched_per_side']
+    if spec['change_at'] > as_of:
+        reasons.append('change_after_cutoff')
+        following.append({'reason': 'change_after_cutoff', 'side': 'after', 'at': _feedback_iso(spec['change_at']),
+                          'what': 'a read whose as_of is after the declared change'})
+    for side in COMPARISON_SIDES:
+        window = windows[side]
+        if window['complete_dates'] == 0:
+            reasons.append(f'window_without_complete_dates:{side}')
+        if window['complete_dates'] < window['local_dates']:
+            maturity.append(f'window_incomplete:{side}')
+            following.append({'reason': f'window_incomplete:{side}', 'side': side,
+                              'at': _feedback_iso(_local_midnight(dt.date.fromisoformat(window['complete_end_date']) + dt.timedelta(days=1), zone) + horizon),
+                              'what': f'one more complete local date on the {side} side with its {spec["horizon_hours"]}-hour follow-up observed'})
+        if excluded[side].get('follow_up_unobserved'):
+            maturity.append(f'follow_up_unobserved:{side}')
+            following.append({'reason': f'follow_up_unobserved:{side}', 'side': side, 'at': _feedback_iso(next_unobserved[side]),
+                              'what': f'the earliest excluded {side} request\'s follow-up horizon ends'})
+        if not versions_seen[side].get(declared[side]):
+            reasons.append(f'change_not_observed:{side}')
+            following.append({'reason': f'change_not_observed:{side}', 'side': side, 'at': None,
+                              'what': f'an eligible {side} request declaring {dimension} {declared[side]}'})
+    if not strata and not any(reason.startswith(('change_', 'window_without')) for reason in reasons):
+        reasons.append('no_matched_strata')
+        following.append({'reason': 'no_matched_strata', 'side': 'after', 'at': None,
+                          'what': 'a request on each side in one stratum of the supported held-constant dimensions'})
+    insufficient = bool(reasons)
+    for side in COMPARISON_SIDES:
+        if not insufficient and len(matched[side]) < minimum:
+            reasons.append(f'matched_below_minimum:{side}')
+            mature = _local_midnight(spec['windows'][side][1], zone) + horizon
+            following.append({'reason': f'matched_below_minimum:{side}', 'side': side, 'needed': minimum - len(matched[side]),
+                              'at': _feedback_iso(mature) if side == 'after' and mature > as_of else None,
+                              'what': f'{minimum - len(matched[side])} more matched {side} requests in the existing strata'
+                                      + ('' if side == 'after' else '; the before window is closed, so a later change or longer dates')})
+    status = 'insufficient' if insufficient else 'descriptive' if reasons else 'comparable'
+    if generation and generation.get('freshness') == 'stale':
+        maturity.append('stale_generation')
+    sources = _feedback_sources(connection, {'end_at': windows['after']['end_at'] + horizon, 'as_of': as_of})
+    if any(source['coverage'] != 'complete' for source in sources):
+        maturity.append('partial_source_coverage')
+        following.append({'reason': 'partial_source_coverage', 'side': 'after', 'at': None,
+                          'what': 'a successful collection of every receipt root after the after window\'s last follow-up horizon'})
+    # Metrics: raw (unsliced), matched (crude) and standardized, each with numerator and denominator.
+    metrics = {}
+    crude = {name: {side: _comparison_value(matched[side], rule[1], rule[2]) for side in COMPARISON_SIDES}
+             for name, rule in COMPARISON_METRIC_RULES.items()}
+    tolerance = COMPARISON_RULES['max_coverage_change_pp']
+    coverage_changes = {}
+    for gate, name in COMPARISON_GATES.items():
+        before, after = crude[name]['before']['value'], crude[name]['after']['value']
+        coverage_changes[gate] = None if before is None or after is None else round((after - before) * 100, 2)
+    for name, (kind, numerator, denominator, gates, basis) in COMPARISON_METRIC_RULES.items():
+        rawview = {side: _comparison_value(sides[side], numerator, denominator) for side in COMPARISON_SIDES}
+        std = _standardized(strata, weights, numerator, denominator, kind)
+        withheld = []
+        if kind != 'coverage':
+            if status == 'insufficient':
+                withheld.append('insufficient_comparison')
+            if any(crude[name][side]['denominator'] == 0 for side in COMPARISON_SIDES):
+                withheld.append('no_denominator')
+            for gate in gates:
+                required, gate = not gate.startswith('~'), gate.lstrip('~')
+                if gate == 'links':
+                    if not link_support:
+                        withheld.append('no_evidence:links')
+                    continue
+                coverage = crude[COMPARISON_GATES[gate]]
+                if required and not coverage['before']['numerator'] and not coverage['after']['numerator']:
+                    withheld.append(f'no_evidence:{gate}')
+                elif coverage_changes[gate] is not None and abs(coverage_changes[gate]) > tolerance:
+                    withheld.append(f'coverage_changed:{gate}')
+        claim = 'not_applicable' if kind == 'coverage' else 'withheld' if withheld else 'descriptive' if status == 'descriptive' else 'comparable'
+        delta = std['delta']
+        direction = None if delta is None else 'higher' if round(delta, 9) > 0 else 'lower' if round(delta, 9) < 0 else 'equal'
+        interval = [_unit(kind, bound) for bound in std['interval']] if std['interval'] else None
+        established = claim == 'comparable' and interval is not None and (interval[0] > 0 or interval[1] < 0)
+        metrics[name] = {
+            'kind': kind, 'unit': 'percentage_points' if kind != 'mean' else 'per_request', 'basis': basis,
+            'numerator': numerator, 'denominator': denominator,
+            'raw': {**rawview, 'delta' + ('_pp' if kind != 'mean' else ''): _unit(kind, None if None in (rawview['before']['value'], rawview['after']['value'])
+                                                                                  else rawview['after']['value'] - rawview['before']['value'])},
+            'matched': {**crude[name], 'delta' + ('_pp' if kind != 'mean' else ''): _unit(kind, None if None in (crude[name]['before']['value'], crude[name]['after']['value'])
+                                                                                          else crude[name]['after']['value'] - crude[name]['before']['value'])},
+            'standardized': {'before': std['before'], 'after': std['after'], 'delta' + ('_pp' if kind != 'mean' else ''): _unit(kind, delta),
+                             'interval' + ('_pp' if kind != 'mean' else ''): interval, 'strata_used': std['strata_used'],
+                             'weight_covered': std['weight_covered']},
+            'direction': direction if claim != 'not_applicable' else None, 'established': established, 'claim': claim,
+            'withheld_reasons': withheld}
+    # Elapsed distributions (never attention) and token efficiency over the nonduplicated attempt pool.
+    elapsed = {}
+    for view_name, groups in (('raw', sides), ('matched', matched)):
+        block = {}
+        for measure in ('time_to_result', 'span'):
+            block[measure] = {side: _distribution([r[measure] for r in groups[side] if r[measure] is not None]) for side in COMPARISON_SIDES}
+            medians = [block[measure][side]['median'] for side in COMPARISON_SIDES]
+            block[measure]['delta_median_seconds'] = None if None in medians else medians[1] - medians[0]
+        elapsed[view_name] = block
+    sessions = managed.get() if isinstance(managed, ManagedSessions) else managed
+    if sessions is None:
+        sessions = read_memo(connection, 'downstream_managed_sessions', lambda: _managed_sessions(connection))
+    tokens = {}
+    for view_name, groups in (('raw', sides), ('matched', matched)):
+        pools = {side: _token_pool(connection, groups[side], windows[side], as_of, horizon, sessions, receipts) for side in COMPARISON_SIDES}
+        ratios = [pools[side]['tokens_per_verified_result'] for side in COMPARISON_SIDES]
+        per_request = [pools[side]['tokens_per_request'] for side in COMPARISON_SIDES]
+        pools['delta_tokens_per_verified_result'] = None if None in ratios else round(ratios[1] - ratios[0], 2)
+        pools['delta_tokens_per_request'] = None if None in per_request else round(per_request[1] - per_request[0], 2)
+        tokens[view_name] = pools
+    token_claim = ('withheld' if status == 'insufficient' or tokens['matched']['delta_tokens_per_verified_result'] is None
+                   else 'descriptive')
+    # Composition: the unsliced shares of every held-constant dimension, and the strata with their weights.
+    composition = {}
+    for name in held:
+        counts = {side: Counter(r['values'][name][0] for r in sides[side]) for side in COMPARISON_SIDES}
+        composition[name] = {value: {side: counts[side].get(value, 0) for side in COMPARISON_SIDES}
+                             for value in sorted(set(counts['before']) | set(counts['after']))}
+    shares = []
+    distance = 0.0
+    for key, groups in sorted(strata.items(), key=lambda pair: -weights[pair[0]]):
+        row = {'key': dict(zip(supported, key)), 'before': len(groups['before']), 'after': len(groups['after']),
+               'weight': round(weights[key], 4)}
+        for side in COMPARISON_SIDES:
+            row[f'{side}_share'] = round(len(groups[side]) / len(matched[side]), 4)
+        distance += abs(row['after_share'] - row['before_share']) / 2
+        shares.append(row)
+    limit = parsed['detail_limit']
+    # What blocks the comparison is named before what only matures it.
+    following.sort(key=lambda entry: entry['reason'] not in reasons)
+    missing = {}
+    for side in COMPARISON_SIDES:
+        records = sides[side]
+        missing[side] = {'delivery_unknown_by_reason': dict(sorted(Counter(r['missing'] for r in records if r['missing']).items())),
+                         'origin_unmeasured': sum(not r['measured'] for r in records),
+                         'unreviewed': sum(not r['reviewed'] for r in records),
+                         'use_unknown': sum(not r['use_evidenced'] for r in records),
+                         'attention_unknown': sum(not r['attended'] for r in records),
+                         'dimensions_unknown': {name: sum(r['values'][name][0] == WORKFLOW_UNKNOWN for r in records) for name in held}}
+    definitions = {'matched_comparison': MATCHED_COMPARISON_VERSION, 'rules': COMPARISON_RULES['version'], 'feedback': FEEDBACK_VERSION,
+                   'request_lineage': REQUEST_LINEAGE_VERSION, 'workflow_comparison': WORKFLOW_COMPARISON_VERSION,
+                   'workflow_family_mapping': outcomes.WORKFLOW_FAMILY_MAPPING_VERSION, 'involvement': INVOLVEMENT_VERSION,
+                   'result_evidence': RESULT_EVIDENCE_VERSION, 'downstream_use': DOWNSTREAM_USE_VERSION}
+    bounds = {side: {key: (_feedback_iso(value) if isinstance(value, dt.datetime) else value) for key, value in windows[side].items()}
+              for side in COMPARISON_SIDES}
+    identity = {'contract': FEEDBACK_CONTRACT, 'definitions': definitions, 'timezone': parsed['timezone'], 'as_of': _feedback_iso(as_of),
+                'filters': filters, 'change_at': _feedback_iso(spec['change_at']), 'changed_dimension': dimension, 'values': declared,
+                'dates': spec['dates'], 'horizon_hours': spec['horizon_hours'],
+                'windows': {side: [bounds[side]['start_at'], bounds[side]['end_at']] for side in COMPARISON_SIDES}}
+    key = 'mc1-' + hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+    source_versions = {side: sorted({v for r in sides[side] for key_ in r['keys'] for v in found[key_]['source_versions']
+                                     if isinstance(v, str) and outcomes.IDENTIFIER_RE.fullmatch(v)})[:FEEDBACK_MAX_SOURCE_VERSIONS]
+                       for side in COMPARISON_SIDES}
+    detail = []
+    for side in COMPARISON_SIDES:
+        for r in sides[side]:
+            detail.append({'side': side, 'producer': r['request'][0], 'request_id': r['request'][1], 'anchor_at': _feedback_iso(r['anchor']),
+                           'local_date': r['anchor'].astimezone(zone).date().isoformat(), 'horizon_end_at': _feedback_iso(r['cutoff']),
+                           'matched': r['stratum'] is not None and r['stratum'] in strata, 'delivery': r['delivery'], 'rework': r['rework'],
+                           'touches': r['touches'] if r['measured'] else None, 'time_to_result_seconds': r['time_to_result']})
+    detail.sort(key=lambda row: (COMPARISON_SIDES.index(row['side']), row['anchor_at'], row['producer'], row['request_id']))
+    shown = detail[:limit]
+    return {
+        'status': status, 'reasons': reasons, 'maturity': 'provisional' if maturity else 'mature', 'maturity_reasons': maturity,
+        'next_observation': following[0] if following else None, 'next_observations': following,
+        'version': MATCHED_COMPARISON_VERSION, 'definition': MATCHED_COMPARISON_DEFINITION,
+        'metric_ids': dict(MATCHED_COMPARISON_METRICS), 'metric_versions': {metric: 1 for metric in MATCHED_COMPARISON_METRICS.values()},
+        'basis': MATCHED_COMPARISON_BASIS, 'comparison_key': key,
+        'change': {'at': _feedback_iso(spec['change_at']), 'local_date': spec['change_day'].isoformat(), 'dimension': dimension,
+                   'before': declared['before'], 'after': declared['after'],
+                   'verified': not any(reason.startswith('change_') for reason in reasons),
+                   'observed_values': {side: {('multiple' if v == WORKFLOW_MULTIPLE else v): n for v, n in sorted(versions_seen[side].items())}
+                                       for side in COMPARISON_SIDES}},
+        'windows': bounds, 'transition_day': {'date': spec['change_day'].isoformat(), 'start_at': _feedback_iso(transition[0]),
+                                              'end_at': _feedback_iso(transition[1]), 'requests_excluded': transition_requests},
+        'horizon': {'hours': spec['horizon_hours'], 'anchor': 'the AT02 request anchor', 'basis': 'facts timed at or before anchor + horizon'},
+        'as_of': _feedback_iso(as_of), 'timezone': parsed['timezone'], 'filters': dict(filters),
+        'pinned': {'as_of': _feedback_iso(as_of), 'generation': {key_: (generation or {}).get(key_) for key_ in ('run_id', 'digest', 'finished_at')},
+                   'definitions': definitions, 'rules': dict(COMPARISON_RULES), 'source_versions': source_versions,
+                   'populations': {side: _digest(f'{r["request"][0]}\x1f{r["request"][1]}' for r in sides[side]) for side in COMPARISON_SIDES},
+                   'matched': {side: _digest(f'{r["request"][0]}\x1f{r["request"][1]}' for r in matched[side]) for side in COMPARISON_SIDES},
+                   'reproduce': 'the same request at the same as_of, filters, definitions and rules reads the same populations and '
+                                'values: evidence is cut by event time, so receipts timed after as_of and later generations never '
+                                'enter it; pinned.generation and coverage.sources describe the read, not the evidence, and a '
+                                'backfilled receipt timed before as_of changes the population digests'},
+        'counts': {side: {'population': populations[side], 'excluded': sum(excluded[side].values()),
+                          'excluded_by_reason': {reason: excluded[side].get(reason, 0) for reason in COMPARISON_EXCLUSIONS},
+                          'raw': len(sides[side]), 'matched': len(matched[side]), 'unmatched': sum(unmatched[side].values()),
+                          'unmatched_by_reason': dict(sorted(unmatched[side].items()))} for side in COMPARISON_SIDES},
+        'exposure': {side: {'local_dates': windows[side]['local_dates'], 'complete_dates': windows[side]['complete_dates'],
+                            'hours': windows[side]['hours'], 'eligible_requests': len(sides[side]), 'matched_requests': len(matched[side]),
+                            'horizon_hours': spec['horizon_hours'], 'follow_up_hours': len(sides[side]) * spec['horizon_hours']}
+                     for side in COMPARISON_SIDES},
+        'matching': {'changed_dimension': dimension, 'held_constant': supported, 'unsupported': {name: 'no_evidence' for name in unsupported},
+                     'basis': 'a held-constant dimension is supported when some eligible request on either side declares one value for it; '
+                              'a request unknown or multiple in a supported dimension is unmatched, and a stratum without both sides is '
+                              'no_counterpart'},
+        'strata': shares, 'composition': {'changed': distance > 0, 'distance': round(distance, 4), 'by_dimension': composition,
+                                          'basis': 'distance is half the summed absolute share differences of the matched strata; '
+                                                   'by_dimension counts every eligible (unsliced) request'},
+        'coverage': {'changes_pp': coverage_changes, 'tolerance_pp': tolerance, 'sources': sources, 'link_producers': link_support,
+                     'attention_ledger': ledger, 'missing': missing},
+        'metrics': metrics, 'elapsed': {**elapsed, 'basis': 'time_to_result is anchor to first verified delivery by the horizon; span is '
+                                                            'anchor to the last receipt or owner timing by the horizon. Machine time, never attention.'},
+        'tokens': {**tokens, 'metric_id': MATCHED_COMPARISON_METRICS['tokens'], 'claim': token_claim, 'basis': TOKEN_EFFICIENCY_BASIS},
+        'attention': {'ledger': ledger, 'metric': 'attention_coverage',
+                      'basis': 'coverage only: AT04 confirmed request attention at as_of (the AT04 containment rule, not the horizon); '
+                               'never a rate, a delta claim or time saved'},
+        'claims': {'causal': False, 'savings': False},
+        'not_inferred': ['a cause of any difference', 'savings, value or ROI', 'improvement from better coverage',
+                         'human time from elapsed spans', 'a result for an unmatched or unobserved request'],
+        'detail': shown,
+        'truncation': {'total': len(detail), 'shown': len(shown), 'omitted': len(detail) - len(shown), 'limit': limit,
+                       'order': 'side (before, after), then anchor_at ascending'},
     }

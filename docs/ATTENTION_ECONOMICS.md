@@ -594,3 +594,188 @@ with `accounting.totals.lifetime.tokens` from the same read.
   the upstream producer.
 - Rollback: revert the AT06 commit. It adds a reader, two catalog rows and this
   section. It stores nothing, so no data needs repair.
+
+## Matched-period comparison (2026-12-16, AT07)
+
+The opt-in `feedback` scope accepts `comparison` and adds `matched_comparison`
+(version 1). It compares the requests on each side of one verified change. The
+comparison describes differences and never claims a cause or a saving
+(`claims: {"causal": false, "savings": false}`). It reuses the same as_of
+cutoff, time zone, filters, generation, memoized receipt pass and AT02 request
+anchor as the rest of the feedback read. The feedback `start` and `end` bound the
+other sections. The comparison windows come only from `change_at`. Without
+`comparison`, the section is `{"status": "not_requested"}`. A bad comparison
+returns `{"status": "error", "error": ...}` and fails no other section. The
+no-store response carries `matched_comparison: null`.
+
+```json
+{"feedback": {"version": 1, "timezone": "America/Chicago",
+  "comparison": {"version": 1, "change_at": "2026-11-06T21:00:00Z", "changed_dimension": "workflow_definition",
+                 "before": "def-old", "after": "def-new", "dates": 28, "horizon_hours": 72}}}
+```
+
+`changed_dimension` is one of `workflow_definition`, `source_version`,
+`requested_model`, `requested_effort`, `client` or `provider`. The two values
+must differ and be bounded identifiers. `dates` (1–91, default 28) and
+`horizon_hours` (1–672, default 72) are optional.
+
+### Windows, horizon and exclusions
+
+The change day is the local date of `change_at`. The before side is the `dates`
+complete local dates before the change day. The after side is the same number
+starting the day after. The transition day belongs to neither side, and
+`transition_day.requests_excluded` counts its requests. Windows use local
+midnights, so a DST date keeps its true 23 or 25 hours in `exposure.hours`.
+
+Each request counts only facts timed at or before its anchor plus the horizon.
+That covers delivery, verdicts, corrections, use, links, interventions and
+receipts. An eligible request in a window is excluded by the first reason that
+applies:
+
+| Reason | Meaning |
+| --- | --- |
+| `project_filter`, `project_filter_ambiguous`, `workflow_filter` | the read's filters, as in AT02 |
+| `partial_current_day` | anchored on the local date that contains `as_of` |
+| `follow_up_unobserved` | anchor + horizon is after `as_of` |
+| `changed_dimension_unknown` | the request declares no value for the changed dimension |
+| `mixed_versions` | more than one value, or the other side's value |
+| `other_version` | a value that is neither declared value |
+
+`counts.<side>.population` equals `raw + excluded`. An incomplete window
+(`window_incomplete:<side>`), unobserved follow-up, a stale generation or partial
+receipt-root coverage makes `maturity: provisional`. Each comes with a dated
+next observation where one exists.
+
+### Matching and standardization
+
+The held dimensions are `project` (OA Project), `workflow_family`,
+`originating_system`, `provider`, `client`, `workload_class` (the producer
+`outcome_kind`), `requested_model`, `requested_effort` and
+`workflow_definition`, minus the changed one. A dimension is held constant when
+some eligible request on either side declares a single value for it. Otherwise
+it is listed in `matching.unsupported` as `no_evidence`. A request that is
+unknown or multiple in a held dimension is unmatched (`<dimension>_unknown`,
+`<dimension>_multiple`). A stratum with requests on only one side is
+`no_counterpart`. `raw` keeps every eligible request, so a composition change
+stays visible in `composition.by_dimension` and `composition.distance`, which
+is half the summed share differences of the matched strata.
+
+Each matched stratum's weight is its share of both sides' matched requests.
+`standardized` is the direct standardization over the strata whose denominator
+is positive on both sides, with renormalized weights. Its interval is a normal
+approximation with z = 1.96 (binary p(1−p)/n, counts s²/n). It is
+approximate and never a significance test. `established` requires a comparable
+claim and an interval that excludes zero.
+
+### Status
+
+| Status | When |
+| --- | --- |
+| `insufficient` | `change_after_cutoff`, `window_without_complete_dates:<side>`, `change_not_observed:<side>` or `no_matched_strata` |
+| `descriptive` | fewer than 10 matched requests on a side (`matched_below_minimum:<side>`) |
+| `comparable` | otherwise |
+
+`next_observation` names the first blocker, or else what would mature the
+comparison: an observation time, a count still needed or a missing declaration.
+
+### Metrics
+
+Every metric shows `raw`, `matched` and `standardized`, each with numerator,
+denominator and value. Rates are in percentage points; `manual_touches` is a
+per-request mean.
+
+| Metric | Numerator / denominator | Claim gate |
+| --- | --- | --- |
+| `verified_results` | delivered (verified or repaired) by the horizon / eligible | delivery |
+| `verified_given_evidence` | verified / requests with delivery evidence by the horizon | delivery |
+| `rework` | repair outcome, authenticated correction or needs-changes / eligible | origin and review change only |
+| `repairs` | requests with a `repair_of` outcome / eligible | none |
+| `corrections` | authenticated corrections / requests with `actor_origin` | origin |
+| `needs_changes`, `accepted` | authenticated verdicts / reviewed requests | review |
+| `manual_touches` | AT04 interventions / requests with `actor_origin` | origin |
+| `known_use` | explicit observed use / eligible | use |
+| `downstream_use` | upstream of a verified AT06 link used by the horizon / eligible | producer link support |
+| `*_coverage` | delivery, origin, review, use and attention evidence / eligible | never a claim |
+
+A claim is `withheld` in four cases: the comparison is insufficient, a side has
+no denominator, a gated evidence source is absent on both sides
+(`no_evidence:<gate>`), or a gated coverage changes by more than 10 percentage
+points (`coverage_changed:<gate>`). So better coverage is never reported as
+improvement. Delivery after the horizon is `not_by_horizon`, never a verified
+result.
+
+`elapsed` reports `time_to_result` (anchor to first delivery) and `span`
+(anchor to the last receipt or owner timing). Both use the horizon cut, give
+n, p25, median, p75, p90 and max, and report the median difference. These are
+machine times. Attention is reported only as `attention_coverage` (AT04
+confirmed attention at `as_of`) and is never turned into time saved.
+
+### Token efficiency
+
+`tokens` applies the established private `phase_usage_union` per side to every
+outcome of the side's requests. That includes retried and failed attempts,
+delegated children and repairs. The pool runs from the side start to its last
+anchor plus the horizon, never after `as_of`, so a shared session or turn counts
+once.
+
+`tokens_per_verified_result` is the union divided by the verified results of the
+same requests. It is null unless the union is exact and at least one result is
+verified; the reason is then `no_verified_results`, `usage_unavailable` or
+`partial_usage`. `tokens_per_request` is reported beside it, so a cheaper
+request cannot hide fewer verified results. Each side also shows
+whole-session token classes, `tokens_without_classes`, unpriced and dollar-less
+tokens, and coverage. The token claim is `descriptive` or `withheld`, never a
+saving.
+
+### Pinned reproduction
+
+`pinned` records `as_of`, the generation, every definition version, the rules,
+source versions and population and matched digests. `comparison_key` hashes the
+request identity, definitions and windows. The same request at the same `as_of`
+reads the same populations and values after later receipts and runs. Only
+`pinned.generation` and `coverage.sources`, which describe the read, differ. A
+receipt timed before `as_of` but ingested later (a backfill) changes the
+population digests.
+
+### Synthetic example
+
+Before the change, there are 2 research requests (all delivered) and 8
+implementation requests (half delivered). After it, there are 8 research
+requests and 2 implementation requests at the same per-class rates:
+
+```json
+{"status": "comparable", "strata": [{"key": {"workflow_family": "research"}, "weight": 0.5},
+                                    {"key": {"workflow_family": "implementation"}, "weight": 0.5}],
+ "metrics": {"verified_results": {"matched": {"before": {"numerator": 6, "denominator": 10}, "after": {"numerator": 9, "denominator": 10}, "delta_pp": 30.0},
+                                  "standardized": {"before": 0.75, "after": 0.75, "delta_pp": 0.0}, "direction": "equal", "established": false}},
+ "composition": {"changed": true}, "claims": {"causal": false, "savings": false}}
+```
+
+The crude 30-point rise is a workload-mix change, and the matched comparison
+shows no difference.
+
+### Independent recomputation
+
+Use the restricted store at the same `as_of`. Select the AT02 requests anchored
+in each window and apply the exclusions above. Group the requests by the
+held-constant values. For each metric, count the numerator and denominator per
+side and stratum from receipts timed by anchor plus horizon. Then compare them
+with `matched`, the stratum weights and `standardized`. For tokens, call
+`outcome_quality.phase_usage_union` with every outcome id of a side's requests,
+`started_at` at the side start and `finished_at` at the side's last horizon. The
+test suite does this from its fixtures for counts, medians, percentage points
+and token deltas.
+
+### Preservation, gaps and rollback
+
+- Read-only and opt-in: collection, the receipt adapter, AT02–AT06, pricing,
+  experiments, execution timing (UTC), the established performance projection
+  and the default consumer read are unchanged. No timer, watch, review or
+  replay is started, and no human time is inferred.
+- The section stays in the restricted consumer response. Public datasets carry
+  none of it. The two metric catalog rows are `machine-only`.
+- Requested model and effort come from root `outcome.started` receipts. Observed
+  model and execution environment are not matched because they need transcript
+  reads. Explicit turn portions are tokens without classes.
+- Rollback: revert the AT07 commit. It adds a reader, two catalog rows and this
+  section. It stores nothing, so no data needs repair.
