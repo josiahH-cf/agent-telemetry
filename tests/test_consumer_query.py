@@ -367,5 +367,72 @@ class GenerationProbeTests(FixtureStore):
         self.assertEqual((value["contract"], value["status"]), (consumer.CONTRACT, "error"))
 
 
+
+# AT01: the opt-in feedback scope. The fixture store is fixed (September 2026), so these requests name their dates.
+FEEDBACK = {"version": 1, "start": "2026-09-14", "end": "2026-09-16", "timezone": "America/Chicago"}
+
+
+class FeedbackScopeTests(FixtureStore):
+    def view(self, scope: dict[str, object], state: Path | None = None) -> dict[str, object]:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return consumer.consumer_view(self.project, state or self.state, scope, now=fixture.NOW)
+
+    def test_without_the_scope_every_recorded_view_keeps_its_bytes_and_has_no_feedback(self) -> None:
+        for name, scope in fixture.SCOPES.items():
+            with self.subTest(scope=name):
+                text, _ = printed(self.project, self.state, scope)
+                self.assertParity(name, text)
+                self.assertNotIn("feedback", json.loads(text))
+
+    def test_the_scope_adds_one_slice_and_leaves_every_other_key_identical(self) -> None:
+        for name in ("default", "sessions", "reporting"):
+            with self.subTest(scope=name):
+                plain = self.view(fixture.SCOPES[name])
+                added = self.view({**fixture.SCOPES[name], "feedback": FEEDBACK})
+                feedback = added.pop("feedback")
+                self.assertEqual(added.pop("scope"), {**plain.pop("scope"), "feedback": FEEDBACK})
+                self.assertEqual(json.dumps(added, sort_keys=True), json.dumps(plain, sort_keys=True))
+                self.assertEqual(feedback["contract"], "telemetry-feedback-v1")
+                self.assertEqual(feedback["generation"]["run_id"], plain["generation"]["run_id"])
+
+    def test_the_fixture_baseline_reads_its_receipts_with_their_gaps(self) -> None:
+        feedback = self.view({"feedback": FEEDBACK})["feedback"]
+        self.assertEqual(feedback["status"], "current", feedback["status_reasons"])
+        first = feedback["first_seen_outcomes"]
+        # run-one..run-five, all first seen 2026-09-15 local; none carries an owner delivery link.
+        self.assertEqual((first["population"], first["eligible"], first["observed"]), (5, 5, 0))
+        self.assertEqual(first["missing_by_reason"], {"missing_delivery_link": 5})
+        self.assertEqual(feedback["supported_starts"]["eligible"], 5)
+        self.assertEqual(feedback["truncation"], {"total": 5, "shown": 5, "omitted": 0, "limit": 100, "order": "first_seen_at descending, then outcome_id ascending"})
+
+    def test_a_bad_request_fails_only_the_feedback_slice(self) -> None:
+        plain = self.view({"days": 30})
+        bad = self.view({"days": 30, "feedback": {**FEEDBACK, "version": 2}})
+        self.assertEqual((bad["feedback"]["status"], bad["feedback"]["error"]), ("error", "feedback.version must be 1"))
+        for key in ("projects", "quality", "accounting", "coverage", "generation", "economics"):
+            self.assertEqual(bad[key], plain[key], key)
+
+    def test_the_no_store_path_is_unchanged_and_reports_feedback_as_unavailable(self) -> None:
+        empty = self.base / "no-store"
+        empty.mkdir()
+        plain = self.view({}, empty)
+        self.assertNotIn("feedback", plain)
+        self.assertEqual((plain["status"], plain["generation"]), ("not-configured", {"status": "no-store"}))
+        added = self.view({"feedback": FEEDBACK}, empty)
+        feedback = added.pop("feedback")
+        added.pop("scope"), plain.pop("scope")
+        self.assertEqual(added, plain)
+        self.assertEqual((feedback["status"], feedback["status_reasons"], feedback["first_seen_outcomes"]), ("unavailable", ["no-store"], None))
+        self.assertFalse((empty / observatory.STORE_NAME).exists())
+
+    def test_the_command_line_prints_the_slice(self) -> None:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.object(consumer, "utc_now", return_value=fixture.NOW):
+            status = consumer.main(["--json", "--project-root", str(self.project), "--state-root", str(self.state), "--scope", json.dumps({"feedback": FEEDBACK})])
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(output.getvalue())["feedback"]["first_seen_outcomes"]["eligible"], 5)
+
+
 if __name__ == "__main__":
     unittest.main()

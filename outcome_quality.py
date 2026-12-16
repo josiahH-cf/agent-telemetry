@@ -1409,3 +1409,434 @@ def experiment_view(connection, request):
             'excluded': {k: sorted(f['feature_id'] for f in v) for k, v in excluded.items()},
             'milestone_shared_tokens': shared,
             'milestones': [m['milestone_outcome_id'] for m in history['milestones']]}
+
+
+# --------------------------------------------------------------------------- AT01 feedback baseline
+# The opt-in ``feedback`` scope of telemetry-consumer-v1 (version 1). One reproducible baseline over a
+# stated local-date window: every count is computed from the full eligible set before the detail limit,
+# and every population keeps its own anchor. Definitions live in metric_catalog.py.
+
+FEEDBACK_CONTRACT = 'telemetry-feedback-v1'
+FEEDBACK_VERSION = 1
+FEEDBACK_DEFAULT_TIMEZONE = 'America/Chicago'
+FEEDBACK_DEFAULT_DATES = 28
+FEEDBACK_MAX_DATES = 366
+FEEDBACK_STALE_AFTER_SECONDS = 2 * 3600
+FEEDBACK_FIELDS = frozenset({'version', 'start', 'end', 'as_of', 'timezone', 'project_id', 'workflow_identity', 'detail_limit'})
+FEEDBACK_METRICS = {
+    'first_seen_outcomes': 'feedback_first_seen_outcomes',
+    'supported_starts': 'feedback_supported_starts',
+    'linked_original_requests': 'feedback_linked_original_requests',
+    'coverage': 'feedback_baseline_coverage',
+}
+FEEDBACK_METRIC_VERSIONS = {metric: 1 for metric in FEEDBACK_METRICS.values()}
+FEEDBACK_STATUSES = ('delivered', 'repaired', 'failed', 'incomplete', 'unknown', 'not_classified')
+FEEDBACK_OBSERVED = ('delivered', 'repaired', 'failed', 'incomplete')
+FEEDBACK_ATTRIBUTIONS = ('exact', 'correlated', 'shared', 'unattributed', 'not_classified')
+FEEDBACK_MAX_SOURCE_VERSIONS = 20
+FEEDBACK_ANCHORS = {
+    'first_seen_outcomes': 'the earliest receipt of the outcome, of any kind, timed at or before as_of',
+    'supported_starts': 'the earliest outcome.started receipt of the outcome timed at or before as_of',
+    'linked_original_requests': 'the earliest receipt carrying the parent_intent_id, timed at or before as_of',
+}
+FEEDBACK_BASIS = ('Counts come from validated outcome receipts timed at or before as_of, before any detail limit. Each population keeps its '
+                  'own anchor, so the three counts are parallel and never subtracted from one another. A missing delivery link leaves the '
+                  'delivery outcome unknown; it is neither a failure nor a delivery. Upstream creation counts and emitter loss need '
+                  'producer evidence that outcome-receipts-v1 does not carry, so they stay unavailable.')
+FEEDBACK_CUTOFF = {
+    'basis': 'receipt event time at or before as_of',
+    'ingestion_history': 'not consulted',
+    'late_arrivals': ('A receipt timed before as_of but ingested after an earlier read joins a later read at the same as_of. Compare '
+                      'population_digest and generation.run_id to see it; earlier responses are never rewritten.'),
+    'reconstructable': 'by event time only; the store cannot say what an earlier generation had ingested',
+}
+
+
+class FeedbackRequestError(ValueError):
+    """A feedback request the reader will not widen or guess; only the feedback slice fails."""
+
+
+def _feedback_date(value, name):
+    try:
+        if isinstance(value, str) and len(value) == 10 and dt.date.fromisoformat(value).isoformat() == value:
+            return dt.date.fromisoformat(value)
+    except ValueError:
+        pass
+    raise FeedbackRequestError(f'feedback.{name} must be a local calendar date (YYYY-MM-DD)')
+
+
+def _feedback_instant(value):
+    """An explicit instant: a date and time with an offset. A bare date or a naive time is refused, never assumed UTC."""
+    if not isinstance(value, str) or 'T' not in value or len(value) > 40:
+        return None
+    text = value.strip()
+    try:
+        parsed = dt.datetime.fromisoformat(text[:-1] + '+00:00' if text.endswith('Z') else text)
+    except ValueError:
+        return None
+    return parsed.astimezone(dt.timezone.utc) if parsed.tzinfo is not None else None
+
+
+def _feedback_zone(name):
+    if not isinstance(name, str) or not name or len(name) > 64:
+        raise FeedbackRequestError('feedback.timezone must be an IANA name')
+    if name == 'UTC':
+        return dt.timezone.utc
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError) as error:
+        raise FeedbackRequestError('feedback.timezone is not a known IANA name') from error
+
+
+def _local_midnight(day, zone):
+    """The UTC instant at which ``day`` begins in ``zone`` (midnight is never skipped or repeated there)."""
+    return dt.datetime.combine(day, dt.time(), zone).astimezone(dt.timezone.utc)
+
+
+def _feedback_known(connection, field, value):
+    """Whether any stored receipt names ``value`` in ``field``; a filter on an unseen value is refused, not emptied."""
+    return any(r.get(field) == value for rows in _receipts(connection)[0].values() for r in rows)
+
+
+def feedback_request(connection, request, now):
+    """The validated request: bounds, cutoff, zone, filters and limit. Raises FeedbackRequestError."""
+    if not isinstance(request, dict):
+        raise FeedbackRequestError('feedback must be an object')
+    unknown = sorted(str(key) for key in request if key not in FEEDBACK_FIELDS)
+    if unknown:
+        raise FeedbackRequestError(f'feedback has unsupported fields: {", ".join(unknown)}')
+    version = request.get('version')
+    if isinstance(version, bool) or version != FEEDBACK_VERSION:
+        raise FeedbackRequestError(f'feedback.version must be {FEEDBACK_VERSION}')
+    zone_name = request.get('timezone', FEEDBACK_DEFAULT_TIMEZONE)
+    zone = _feedback_zone(zone_name)
+    now = now.astimezone(dt.timezone.utc)
+    if 'as_of' in request:
+        as_of = _feedback_instant(request['as_of'])
+        if as_of is None:
+            raise FeedbackRequestError('feedback.as_of must be an ISO 8601 instant with an offset')
+        if as_of > now:
+            raise FeedbackRequestError('feedback.as_of is later than the read time')
+    else:
+        as_of = now
+    today = now.astimezone(zone).date()
+    end = _feedback_date(request['end'], 'end') if 'end' in request else today
+    start = _feedback_date(request['start'], 'start') if 'start' in request else end - dt.timedelta(days=FEEDBACK_DEFAULT_DATES)
+    if start >= end:
+        raise FeedbackRequestError('feedback.start must be earlier than the exclusive feedback.end')
+    if (end - start).days > FEEDBACK_MAX_DATES:
+        raise FeedbackRequestError(f'feedback spans at most {FEEDBACK_MAX_DATES} local dates')
+    limit = request.get('detail_limit', DETAIL_LIMIT)
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 0 <= limit <= DETAIL_LIMIT:
+        raise FeedbackRequestError(f'feedback.detail_limit must be an integer from 0 to {DETAIL_LIMIT}')
+    filters = {}
+    for field in ('project_id', 'workflow_identity'):
+        if field not in request:
+            continue
+        value = request[field]
+        if not isinstance(value, str) or not outcomes.IDENTIFIER_RE.fullmatch(value):
+            raise FeedbackRequestError(f'feedback.{field} must be a bounded identifier')
+        if not _feedback_known(connection, field, value):
+            raise FeedbackRequestError(f'feedback.{field} names no recorded receipt')
+        filters[field] = value
+    start_at, end_at = _local_midnight(start, zone), _local_midnight(end, zone)
+    return {'zone': zone, 'timezone': zone_name, 'start': start, 'end': end, 'start_at': start_at, 'end_at': end_at,
+            'as_of': as_of, 'filters': filters, 'detail_limit': limit, 'today': today}
+
+
+def _feedback_iso(value):
+    return value.astimezone(dt.timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z') if value else None
+
+
+def _digest(values):
+    return hashlib.sha256('\n'.join(sorted(values)).encode('utf-8')).hexdigest()
+
+
+def feedback_comparison_key(parsed):
+    """A stable key for one question: the same bounds, cutoff, zone, filters and definitions give the same key.
+
+    It omits the generation and the detail limit, so a later re-read of the same question compares with an earlier one.
+    """
+    identity = {'contract': FEEDBACK_CONTRACT, 'version': FEEDBACK_VERSION, 'metric_versions': FEEDBACK_METRIC_VERSIONS,
+                'timezone': parsed['timezone'], 'start': parsed['start'].isoformat(), 'end': parsed['end'].isoformat(),
+                'start_at': _feedback_iso(parsed['start_at']), 'end_at': _feedback_iso(parsed['end_at']),
+                'as_of': _feedback_iso(parsed['as_of']), 'filters': parsed['filters']}
+    return 'fb1-' + hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def _feedback_generation(connection, now):
+    """The read's generation, its age and any newer run that did not finish successfully."""
+    runs = observatory.newest_runs(connection)
+    success, newest = runs.get('success'), runs.get('any')
+    if success is None:
+        return {'run_id': None, 'finished_at': None, 'digest': None, 'status': 'never-collected', 'age_seconds': None,
+                'freshness': 'unavailable', 'newer_run': None}
+    finished = usage.parse_timestamp(success['finished_at'])
+    age = int((now - finished).total_seconds()) if finished else None
+    newer = None
+    if newest is not None and newest['run_id'] != success['run_id']:
+        started = usage.parse_timestamp(newest['started_at'])
+        newer = {'run_id': int(newest['run_id']), 'status': str(newest['status']), 'started_at': _feedback_iso(started),
+                 'age_seconds': int((now - started).total_seconds()) if started else None}
+    return {'run_id': int(success['run_id']), 'finished_at': _feedback_iso(finished), 'digest': success['semantic_digest'], 'status': 'ok',
+            'age_seconds': age, 'freshness': 'stale' if age is None or age > FEEDBACK_STALE_AFTER_SECONDS else 'current',
+            'newer_run': newer}
+
+
+def _feedback_sources(connection, parsed):
+    """Each receipt root's collection state, and whether its last successful scan reached the window's observable end."""
+    if not observatory.has_table(connection, 'receipt_roots'):
+        return []
+    reach = min(parsed['end_at'], parsed['as_of'])
+    rows = []
+    for row in connection.execute('SELECT root_id, producer, status, last_scan_at, last_success_at, events_ingested, events_rejected, detail_code '
+                                  'FROM receipt_roots ORDER BY root_id'):
+        success = usage.parse_timestamp(row['last_success_at'])
+        rejections = {}
+        for part in str(row['detail_code'] or '').split(','):
+            name, _, count = part.partition(':')
+            if name and count.isdigit() and outcomes.IDENTIFIER_RE.fullmatch(name):
+                rejections[name] = int(count)
+        if success is None:
+            state, reason = 'missing', 'never_collected' if row['status'] != 'absent' else 'receipt_root_unavailable'
+        elif row['status'] == 'absent':
+            state, reason = 'partial', 'receipt_root_unavailable'
+        elif success < reach:
+            state, reason = 'partial', 'collected_before_window_end'
+        else:
+            state, reason = 'complete', None
+        rows.append({'root_id': str(row['root_id']), 'producer': str(row['producer']), 'status': str(row['status']),
+                     'last_success_at': _feedback_iso(success), 'coverage': state, 'reason': reason,
+                     'events_ingested': int(row['events_ingested'] or 0), 'events_rejected': int(row['events_rejected'] or 0),
+                     'last_scan_rejections': dict(sorted(rejections.items()))})
+    return rows
+
+
+def _feedback_population(connection, parsed):
+    """Every outcome visible at as_of, with the facts each population needs; one pass over the read's receipts."""
+    as_of = parsed['as_of']
+    performance = performance_rows(connection, as_of)
+    import economics  # economics imports this module at load time
+    fields = read_memo(connection, ('feedback_outcome_fields', as_of), lambda: economics.outcome_fields(connection, as_of=as_of))
+    found = []
+    for oid, rows in _receipts(connection)[0].items():
+        visible = [(at, r) for r in rows if (at := usage.parse_timestamp(r['at'])) is not None and at <= as_of]
+        if not visible:
+            continue
+        first = min(at for at, _ in visible)
+        starts = [at for at, r in visible if r['kind'] == 'outcome.started']
+        projects = {r['project_id'] for _, r in visible if r.get('project_id')}
+        workflows = [r['workflow_identity'] for _, r in visible if r.get('workflow_identity') is not None]
+        intents = {}
+        for at, r in visible:
+            if r.get('parent_intent_id'):
+                intents[r['parent_intent_id']] = min(at, intents.get(r['parent_intent_id'], at))
+        fact = performance.get(oid)
+        attribution = ((fields.get(oid) or {}).get('performance') or {}) if fact else {}
+        versions = {(str(r['producer']), str(r['source_version'])) for _, r in visible if isinstance(r.get('source_version'), str)}
+        found.append({
+            'outcome_id': oid, 'first_at': first, 'started_at': min(starts) if starts else None, 'start_receipts': len(starts),
+            'outcome_kind': next((r.get('outcome_kind') for _, r in visible if r.get('outcome_kind')), None),
+            'project_id': next(iter(projects)) if len(projects) == 1 else None, 'project_ids': projects,
+            'workflow_identity': workflows[-1] if workflows else None, 'workflows': set(workflows), 'intents': intents,
+            'status': fact['status'] if fact else 'not_classified',
+            'reason': (fact['reason'] if fact else 'no_performance_receipt'),
+            'project_code': attribution.get('project_id'),
+            'project_attribution': (attribution.get('project_attribution') or 'not_classified') if fact else 'not_classified',
+            'versions': versions,
+        })
+    return found
+
+
+def _feedback_excluded(item, filters):
+    if 'project_id' in filters and filters['project_id'] not in item['project_ids']:
+        return 'project_filter'
+    if 'project_id' in filters and len(item['project_ids']) > 1:
+        return 'project_filter_ambiguous'
+    if 'workflow_identity' in filters and filters['workflow_identity'] not in item['workflows']:
+        return 'workflow_filter'
+    return None
+
+
+def _feedback_partition(items):
+    """Exclusive partitions of one eligible set: each sums to the set's size."""
+    status = {key: 0 for key in FEEDBACK_STATUSES}
+    attribution = {key: 0 for key in FEEDBACK_ATTRIBUTIONS}
+    missing, incomplete = Counter(), Counter()
+    for item in items:
+        status[item['status']] = status.get(item['status'], 0) + 1
+        attribution[item['project_attribution']] = attribution.get(item['project_attribution'], 0) + 1
+        if item['status'] in ('unknown', 'not_classified'):
+            missing[item['reason'] or 'unknown'] += 1
+        elif item['status'] == 'incomplete':
+            incomplete[item['reason'] or 'unknown'] += 1
+    return {'eligible': len(items), 'observed': sum(status[key] for key in FEEDBACK_OBSERVED),
+            'missing': sum(missing.values()), 'missing_by_reason': dict(sorted(missing.items())),
+            'by_status': status, 'incomplete_by_reason': dict(sorted(incomplete.items())), 'by_attribution': attribution}
+
+
+def _feedback_select(found, filters, anchor, start_at, end_at):
+    """(eligible, excluded-by-reason, population size) of the outcomes whose ``anchor`` falls in [start_at, end_at)."""
+    eligible, excluded, population = [], Counter(), 0
+    for item in found:
+        at = item[anchor]
+        if at is None or not start_at <= at < end_at:
+            continue
+        population += 1
+        reason = _feedback_excluded(item, filters)
+        if reason:
+            excluded[reason] += 1
+        else:
+            eligible.append(item)
+    return eligible, dict(sorted(excluded.items())), population
+
+
+def _feedback_detail_row(item, zone):
+    return {'outcome_id': item['outcome_id'], 'outcome_kind': item['outcome_kind'], 'first_seen_at': _feedback_iso(item['first_at']),
+            'local_date': item['first_at'].astimezone(zone).date().isoformat(), 'project_id': item['project_id'],
+            'project_code': item['project_code'], 'project_attribution': item['project_attribution'],
+            'workflow_identity': item['workflow_identity'], 'status': item['status'], 'reason': item['reason'],
+            'started': item['started_at'] is not None, 'request_linked': bool(item['intents'])}
+
+
+def feedback_view(connection, request, *, now=None):
+    """The AT01 baseline: precise bounds, generation, coverage, parallel populations and bounded detail.
+
+    A bad request fails only this slice. Without a successful generation or any collected receipt source the
+    populations are unmeasured (null), never zero.
+    """
+    now = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+    base = {'contract': FEEDBACK_CONTRACT, 'version': FEEDBACK_VERSION, 'metric_ids': dict(FEEDBACK_METRICS),
+            'metric_versions': dict(FEEDBACK_METRIC_VERSIONS), 'observed_at': _feedback_iso(now)}
+    try:
+        parsed = feedback_request(connection, request, now)
+    except FeedbackRequestError as error:
+        return {**base, 'status': 'error', 'error': str(error)}
+    zone, start_at, end_at, as_of = parsed['zone'], parsed['start_at'], parsed['end_at'], parsed['as_of']
+    generation = _feedback_generation(connection, now)
+    sources = _feedback_sources(connection, parsed)
+    measured = generation['status'] == 'ok' and any(source['last_success_at'] for source in sources)
+    reasons = []
+    if generation['status'] != 'ok':
+        reasons.append('never-collected')
+    if not sources:
+        reasons.append('no_receipt_source')
+    elif not any(source['last_success_at'] for source in sources):
+        reasons.append('receipt_source_never_collected')
+    if generation['freshness'] == 'stale' and generation['status'] == 'ok':
+        reasons.append('stale_generation')
+    newer = generation.get('newer_run')
+    if newer and (newer['status'] == 'failure' or newer['age_seconds'] is None or newer['age_seconds'] > FEEDBACK_STALE_AFTER_SECONDS):
+        reasons.append('interrupted_generation')
+    elif newer:
+        reasons.append('collection_in_progress')
+    if end_at > as_of:
+        reasons.append('window_open_at_as_of')
+    if any(source['coverage'] != 'complete' for source in sources):
+        reasons.append('partial_source_coverage')
+    if not measured:
+        status = 'unavailable'
+    elif 'stale_generation' in reasons:
+        status = 'stale'
+    elif 'interrupted_generation' in reasons:
+        status = 'interrupted'
+    elif {'window_open_at_as_of', 'partial_source_coverage'} & set(reasons):
+        status = 'provisional'
+    else:
+        status = 'current'
+    hours = (end_at - start_at).total_seconds() / 3600
+    view = {**base, 'status': status, 'status_reasons': reasons, 'comparison_key': feedback_comparison_key(parsed),
+            'bounds': {'timezone': parsed['timezone'], 'start_date': parsed['start'].isoformat(), 'end_date': parsed['end'].isoformat(),
+                       'end_exclusive': True, 'local_dates': (parsed['end'] - parsed['start']).days,
+                       'start_at': _feedback_iso(start_at), 'end_at': _feedback_iso(end_at),
+                       'hours': int(hours) if hours == int(hours) else hours,
+                       'includes_today': parsed['end'] > parsed['today'],
+                       'utc_accounting': 'UTC dates and windows elsewhere in this view are unchanged; these bounds are local'},
+            'as_of': _feedback_iso(as_of), 'cutoff': dict(FEEDBACK_CUTOFF), 'generation': generation,
+            'filters': dict(parsed['filters']), 'anchors': dict(FEEDBACK_ANCHORS), 'basis': FEEDBACK_BASIS}
+    boundaries = {'emitter': {'status': 'unavailable', 'upstream_creations': None, 'emitter_loss': None,
+                              'reason': 'no_producer_creation_evidence',
+                              'detail': 'outcome-receipts-v1 carries no producer creation count; emitter loss cannot be stated'}}
+    view['coverage'] = {'status': 'missing' if not measured else 'complete' if not any(s['coverage'] != 'complete' for s in sources) else 'partial',
+                        'sources': sources, 'boundaries': boundaries}
+    if not measured:
+        for key in FEEDBACK_ANCHORS:
+            view[key] = None
+        view['detail'] = []
+        view['truncation'] = {'total': None, 'shown': 0, 'omitted': None, 'limit': parsed['detail_limit']}
+        boundaries['collection'] = {'status': 'unavailable'}
+        boundaries['oa_join'] = {'status': 'unavailable'}
+        return view
+    found = _feedback_population(connection, parsed)
+    filters = parsed['filters']
+    first, first_excluded, first_population = _feedback_select(found, filters, 'first_at', start_at, end_at)
+    starts, start_excluded, start_population = _feedback_select(found, filters, 'started_at', start_at, end_at)
+    # Original requests: each parent intent once, anchored where any outcome first carries it. A request whose
+    # every carrying outcome is filtered out is excluded with that outcome's reason.
+    request_at, request_outcomes, request_reason = {}, defaultdict(set), {}
+    for item in found:
+        reason = _feedback_excluded(item, filters)
+        for intent, at in item['intents'].items():
+            request_at[intent] = min(at, request_at.get(intent, at))
+            if reason:
+                request_reason.setdefault(intent, reason)
+            else:
+                request_outcomes[intent].add(item['outcome_id'])
+    requested = [intent for intent, at in request_at.items() if start_at <= at < end_at]
+    in_window = sorted(intent for intent in requested if request_outcomes[intent])
+    excluded_requests = Counter(request_reason[intent] for intent in requested if not request_outcomes[intent])
+    days = {}
+    for offset in range((parsed['end'] - parsed['start']).days):
+        days[(parsed['start'] + dt.timedelta(days=offset)).isoformat()] = 0
+    for item in first:
+        days[item['first_at'].astimezone(zone).date().isoformat()] += 1
+    groups = {}
+    for item in first:
+        groups.setdefault(item['outcome_kind'], []).append(item)
+    versions = defaultdict(set)
+    for item in first:
+        for producer, version in item['versions']:
+            versions[producer].add(version)
+    view['source_versions'] = {'receipt_interface': outcomes.RECEIPT_INTERFACE,
+                               'producers': {producer: sorted(values)[:FEEDBACK_MAX_SOURCE_VERSIONS] for producer, values in sorted(versions.items())},
+                               'truncated': any(len(values) > FEEDBACK_MAX_SOURCE_VERSIONS for values in versions.values())}
+    view['first_seen_outcomes'] = {
+        'metric_id': FEEDBACK_METRICS['first_seen_outcomes'], 'anchor': FEEDBACK_ANCHORS['first_seen_outcomes'],
+        'population': first_population, 'excluded': sum(first_excluded.values()), 'excluded_by_reason': first_excluded,
+        **_feedback_partition(first), 'started': sum(item['started_at'] is not None for item in first),
+        'request_linked': sum(bool(item['intents']) for item in first),
+        'population_digest': _digest(item['outcome_id'] for item in first),
+        'groups': [{'outcome_kind': kind, **_feedback_partition(items)} for kind, items in sorted(groups.items(), key=lambda pair: (pair[0] is None, pair[0] or ''))],
+        'by_local_date': [{'date': day, 'eligible': count} for day, count in days.items()],
+    }
+    view['supported_starts'] = {
+        'metric_id': FEEDBACK_METRICS['supported_starts'], 'anchor': FEEDBACK_ANCHORS['supported_starts'],
+        'population': start_population, 'excluded': sum(start_excluded.values()), 'excluded_by_reason': start_excluded,
+        **_feedback_partition(starts), 'start_receipts': sum(item['start_receipts'] for item in starts),
+        'first_seen_before_start': sum(item['first_at'] < item['started_at'] for item in starts),
+        'first_seen_before_window': sum(item['first_at'] < start_at for item in starts),
+        'population_digest': _digest(item['outcome_id'] for item in starts),
+        'upstream_creations': None, 'upstream_reason': 'no_producer_creation_evidence',
+    }
+    view['linked_original_requests'] = {
+        'metric_id': FEEDBACK_METRICS['linked_original_requests'], 'anchor': FEEDBACK_ANCHORS['linked_original_requests'],
+        'population': len(requested), 'requests': len(in_window), 'linked_outcomes': len({oid for intent in in_window for oid in request_outcomes[intent]}),
+        'excluded': sum(excluded_requests.values()), 'excluded_by_reason': dict(sorted(excluded_requests.items())),
+        'first_seen_without_request_link': sum(not item['intents'] for item in first),
+        'population_digest': _digest(in_window),
+        'basis': 'distinct producer parent_intent_id values; an outcome without one is not linked to an original request, never assumed to be one',
+    }
+    starts_by_status = view['supported_starts']['by_status']
+    boundaries['collection'] = {'status': 'complete' if view['coverage']['status'] == 'complete' else 'partial',
+                                'events_rejected': sum(source['events_rejected'] for source in sources),
+                                'detail': 'cumulative rejected receipt lines per root since it was configured; not windowed'}
+    boundaries['oa_join'] = {'status': 'observed', 'starts_without_delivery_link': view['supported_starts']['missing_by_reason'].get('missing_delivery_link', 0),
+                             'starts_with_conflicting_link': view['supported_starts']['missing_by_reason'].get('conflicting_delivery_link', 0),
+                             'starts_with_delivery_evidence': sum(starts_by_status[key] for key in FEEDBACK_OBSERVED),
+                             'detail': 'ingested starts whose owner timing or exact OA Run proof is absent or conflicting at as_of'}
+    ordered = sorted(first, key=lambda item: (-item['first_at'].timestamp(), item['outcome_id']))
+    view['detail'] = [_feedback_detail_row(item, zone) for item in ordered[:parsed['detail_limit']]]
+    view['truncation'] = {'total': len(first), 'shown': len(view['detail']), 'omitted': len(first) - len(view['detail']),
+                          'limit': parsed['detail_limit'], 'order': 'first_seen_at descending, then outcome_id ascending'}
+    return view

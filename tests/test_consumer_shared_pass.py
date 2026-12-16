@@ -369,5 +369,44 @@ class ParseAndCollectorTests(unittest.TestCase):
             connection.close()
 
 
+
+class FeedbackPassTests(OrderingStore):
+    FEEDBACK = {"version": 1, "start": "2026-09-14", "end": "2026-09-17", "timezone": "America/Chicago"}
+
+    def scans(self, scope: dict[str, object]) -> tuple[dict[str, int], list[str]]:
+        full_read = re.compile(r"SCAN (\w+)(?: AS \w+)?(?: USING (?:COVERING )?INDEX .+)?")
+        counted: dict[str, int] = {}
+        statements = [normalize_sql(sql) for sql in self.traced(scope)]
+        for sql in statements:
+            if not re.match(r"(?i)\s*(select|with)\b", sql):
+                continue
+            for line in self.plan(sql):
+                match = full_read.fullmatch(line)
+                if match:
+                    counted[match.group(1)] = counted.get(match.group(1), 0) + 1
+        return counted, statements
+
+    def test_the_feedback_read_shares_the_one_receipt_pass_and_adds_no_large_scan(self) -> None:
+        for name in ("default", "reporting"):
+            with self.subTest(scope=name):
+                before, plain = self.scans(fixture.SCOPES[name])
+                after, statements = self.scans({**fixture.SCOPES[name], "feedback": self.FEEDBACK})
+                self.assertEqual(statements.count(normalize_sql(outcome_quality.RECEIPT_QUERY)), 1)
+                for table in ("outcome_events", "sessions", "usage_observations", "execution_timing_receipts"):
+                    self.assertEqual(after.get(table, 0), before.get(table, 0), table)
+                # Only the small receipt-root table is read once more, for per-source coverage.
+                self.assertEqual({t: c - before.get(t, 0) for t, c in after.items() if c != before.get(t, 0)}, {"receipt_roots": 1})
+                self.assertLessEqual(len(statements) - len(plain), 3)
+
+    def test_the_ordering_receipts_partition_exactly(self) -> None:
+        text, error = printed(self.project, self.state, {"feedback": self.FEEDBACK})
+        self.assertEqual(error, "")
+        first = json.loads(text)["feedback"]["first_seen_outcomes"]
+        self.assertEqual(first["eligible"], 7)  # run-one..run-five, run-order, run-late
+        self.assertEqual(sum(first["by_status"].values()), first["eligible"])
+        self.assertEqual(first["observed"] + first["missing"], first["eligible"])
+        self.assertEqual(sum(day["eligible"] for day in first["by_local_date"]), first["eligible"])
+
+
 if __name__ == "__main__":
     unittest.main()

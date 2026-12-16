@@ -473,3 +473,158 @@ reason naming the arm). Telemetry never assigns arms.
   (usage without a date, or rows a collection added before its derived
   rebuild). `reason` is null when dollars are given. A session the store has
   not recorded yet also has a null `project`.
+
+## Feedback baseline (2026-12-16, AT01)
+
+`telemetry-consumer-v1` adds an opt-in `feedback` scope, version 1, read in the
+same transaction and memoized receipt pass as the rest of the view. Without the
+scope the response keeps its existing shape, bytes and statements; the no-store
+path is unchanged and gains `feedback` (`status: unavailable`, reason
+`no-store`, null populations) only when the scope is requested. Definitions are
+the machine-only catalog rows `feedback_first_seen_outcomes`,
+`feedback_supported_starts`, `feedback_linked_original_requests` and
+`feedback_baseline_coverage`.
+
+### Request
+
+```bash
+python3 consumer.py --json --scope '{"feedback": {"version": 1}}'
+python3 consumer.py --json --scope '{"feedback": {"version": 1, "start": "2026-11-17", "end": "2026-12-15",
+  "as_of": "2026-12-16T01:30:05Z", "timezone": "America/Chicago", "project_id": "project_example",
+  "workflow_identity": "wf-example", "detail_limit": 25}}'
+```
+
+- `version` is required and must be `1`. Any other field is refused; nothing
+  unknown can widen a query.
+- `start` and `end` are local calendar dates in `timezone`; `end` is exclusive.
+  The default is the 28 complete dates before the read date (today excluded).
+  At most 366 dates.
+- `timezone` is an IANA name, default `America/Chicago`. A date starts at local
+  midnight, so a DST date lasts 23 or 25 hours. UTC dates elsewhere in the view
+  (quality, accounting, performance) keep their existing meaning.
+- `as_of` is an instant with an offset, at or before the read time; default the
+  read time. Only receipts timed at or before it are used.
+- `project_id` (the producer's Project) and `workflow_identity` filter on values
+  some stored receipt carries; an unseen or free-text value is an error rather
+  than an empty answer.
+- `detail_limit` is 0 to 100, default 100.
+
+A bad request answers `{"status": "error", "error": "..."}` in `feedback` only;
+every other key of the view is unchanged.
+
+### Response
+
+- `status`: `unavailable` (no successful generation, no receipt source, or none
+  ever collected: populations are null, never zero), `stale` (generation older
+  than two hours), `interrupted` (a newer run failed, or is unfinished after two
+  hours), `provisional` (window still open at `as_of`, or a receipt source's last
+  successful scan is earlier than the window's observable end or its root is now
+  absent), else `current`. `status_reasons` lists every condition that applied,
+  including `collection_in_progress`.
+- `bounds` (local dates, UTC `start_at`/`end_at`, `hours`, `includes_today`),
+  `as_of`, `observed_at`, `generation` (run id, finish, digest, age, freshness,
+  `newer_run`), `filters`, `metric_ids`, `metric_versions`, `source_versions`
+  (receipt interface and each producer's `source_version` values in the
+  population), `anchors`, `cutoff` and `basis`.
+- Three parallel populations, each with its own anchor. They are never
+  subtracted from one another:
+  - `first_seen_outcomes`: the outcome's earliest receipt of any kind.
+  - `supported_starts`: its earliest `outcome.started` receipt, with
+    `start_receipts`, `first_seen_before_start` and `first_seen_before_window`
+    showing where the two anchors part.
+  - `linked_original_requests`: each producer `parent_intent_id` once, at its
+    earliest receipt; `linked_outcomes` and `first_seen_without_request_link`.
+- Each outcome population gives `population`, `excluded` and
+  `excluded_by_reason`, `eligible`, and exact partitions of the eligible set:
+  `by_status` (`delivered`, `repaired`, `failed`, `incomplete`, `unknown`,
+  `not_classified`), `observed` plus `missing` with `missing_by_reason`,
+  `incomplete_by_reason`, and `by_attribution` (`exact`, `correlated`, `shared`,
+  `unattributed`, `not_classified`). First-seen outcomes add `groups` by
+  outcome kind and `by_local_date`.
+- `coverage.sources` gives each receipt root's state, last success, cumulative
+  ingested and rejected lines and the last scan's rejection reasons.
+  `coverage.boundaries` keeps the three places evidence can end apart:
+  `emitter` is always `unavailable` with null `upstream_creations` and
+  `emitter_loss`, because outcome-receipts-v1 carries no creation count;
+  `collection` reports rejected receipt lines (not windowed); `oa_join` counts
+  ingested starts without, or with conflicting, owner delivery links.
+- Counts come from the full eligible set before `detail`. `detail` lists at most
+  `detail_limit` eligible first-seen outcomes, newest first receipt first, then
+  outcome id; `truncation` gives `total`, `shown`, `omitted` and the order. A
+  row carries identifiers, enums, times and booleans only.
+- `comparison_key` (`fb1-` plus SHA-256 of the canonical bounds, cutoff, zone,
+  filters and definitions, without generation or detail limit) names the
+  question. Each population's `population_digest` is SHA-256 of its sorted
+  identifiers joined by newlines, so OA can compare its own set member for
+  member.
+
+A missing delivery link leaves the outcome unknown; it is neither delivery nor
+failure, and no delivery or missing review establishes human value. The cutoff
+uses receipt event time: a receipt timed before `as_of` but ingested after an
+earlier read joins a later read with the same key, which the changed
+`population_digest` and `generation.run_id` show. Earlier responses are never
+rewritten, and the store cannot say what an earlier generation had ingested.
+Losses before ingestion, such as scheduled promotions a writer dropped during a
+restart, are outside these receipts and stay with the producer's own records.
+
+### Synthetic example
+
+Three outcomes and one intent, read for local dates 2026-11-01 to 2026-11-03
+(exclusive) in America/Chicago with `as_of` 2026-11-04T00:00:00Z. The DST change
+makes the window 49 hours: `start_at` 2026-11-01T05:00:00Z, `end_at`
+2026-11-03T06:00:00Z.
+
+| Outcome | Earliest receipt | `outcome.started` | Owner link | Intent on the start receipt |
+| --- | --- | --- | --- | --- |
+| `syn-a` | 2026-11-01T05:00:00Z | same | verified | `intent-x` |
+| `syn-b` | 2026-10-31T23:00:00Z | 2026-11-02T15:00:00Z | none | `intent-x` |
+| `syn-c` | 2026-11-03T05:30:00Z | same | none | none |
+
+`syn-c` falls on 2026-11-02 local (23:30 CST), so all three are inside the
+window by their own anchors except `syn-b`'s first receipt (2026-10-31 local).
+The response, abbreviated to its non-zero counts:
+
+```json
+{"first_seen_outcomes": {"population": 2, "eligible": 2, "observed": 1, "missing": 1,
+  "missing_by_reason": {"missing_delivery_link": 1}, "started": 2,
+  "by_local_date": [{"date": "2026-11-01", "eligible": 1}, {"date": "2026-11-02", "eligible": 1}]},
+ "supported_starts": {"eligible": 3, "first_seen_before_window": 1,
+  "by_status": {"delivered": 1, "unknown": 2}},
+ "linked_original_requests": {"requests": 1, "linked_outcomes": 2, "first_seen_without_request_link": 1},
+ "coverage": {"boundaries": {"emitter": {"status": "unavailable", "upstream_creations": null},
+  "oa_join": {"starts_without_delivery_link": 2}}},
+ "truncation": {"total": 2, "shown": 2, "omitted": 0}}
+```
+
+### Independent recomputation
+
+Recompute first-seen counts from the restricted store without `consumer.py`,
+opening it read-only and returning counts only:
+
+```python
+import datetime as dt, sqlite3, collections
+from zoneinfo import ZoneInfo
+
+zone = ZoneInfo("America/Chicago")
+start = dt.datetime(2026, 11, 1, tzinfo=zone)
+end = dt.datetime(2026, 11, 3, tzinfo=zone)
+as_of = dt.datetime(2026, 11, 4, tzinfo=dt.timezone.utc)
+parse = lambda text: dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+with sqlite3.connect("file:STORE?mode=ro", uri=True) as connection:  # STORE: the local observatory.sqlite3
+    first = {}
+    for outcome_id, at in connection.execute("SELECT outcome_id, at FROM outcome_events WHERE outcome_id IS NOT NULL"):
+        if parse(at) <= as_of:
+            first[outcome_id] = min(parse(at), first.get(outcome_id, parse(at)))
+kept = {o for o, at in first.items() if start <= at < end}
+print(len(kept), collections.Counter(first[o].astimezone(zone).date().isoformat() for o in kept))
+```
+
+Its total equals `first_seen_outcomes.population` and its date counts equal
+`by_local_date` when no filter applies; SHA-256 of the sorted kept identifiers
+joined by newlines equals `population_digest`. The public tier reproduces the
+same population for a published snapshot: filter `outcomes.jsonl` rows by parsed
+`first_at` and group by `outcome_kind` and `performance.status`, `reason` and
+`project_attribution`. The public `performance` object was computed at that
+snapshot's generation time, so compare it with a read whose `as_of` is the
+manifest's `generated_at`. A test performs this recomputation on synthetic
+receipts.
