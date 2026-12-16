@@ -605,6 +605,44 @@ def _attention_intervals(project_root: Path, state_root: Path, now: dt.datetime)
             for i in parsed.intervals for s in attention_ledger.split_interval_utc(i)]
 
 
+def attention_evidence(project_root: Path, state_root: Path, now: dt.datetime) -> dict[str, Any]:
+    """AT04: the timer ledger keyed by event id for exact request bindings; read-only, content-free, never a new timer.
+
+    Valid stopped intervals come from the ledger's own parser (cancelled, overlapping, duplicate and malformed rows are
+    excluded there). Each excluded event id keeps one reason so a binding to it is rejected by name, and the active
+    timer's id is open. Nothing here joins an interval to a request; that needs a producer reference.
+    """
+    try:
+        project_map = attention_ledger.load_public_project_map(project_root)
+        raw = list(attention_ledger._iter_ledger_objects(state_root))
+        active = attention_ledger.read_active_state(state_root)
+    except attention_ledger.AttentionError as error:
+        return {"status": "unavailable", "reason": error.reason}
+    lines = [json.dumps(value, sort_keys=True) for value in raw]
+    parsed = attention_ledger.parse_ledger_lines(lines, project_map, now=now)
+    intervals = {i.event_id: {"project_id": i.project_id, "mode": i.mode, "started_at": i.started_at, "ended_at": i.ended_at,
+                              "seconds": i.attention_seconds} for i in parsed.intervals}
+    seen: dict[str, int] = {}
+    for value in raw:
+        if isinstance(value.get("event_id"), str):
+            seen[value["event_id"]] = seen.get(value["event_id"], 0) + 1
+    excluded: dict[str, str] = {}
+    for value, line in zip(raw, lines):
+        event_id = value.get("event_id")
+        if not isinstance(event_id, str) or event_id in intervals or event_id in excluded:
+            continue
+        if seen[event_id] > 1:
+            excluded[event_id] = "invalid_interval"
+        elif value.get("status") == "cancelled":
+            excluded[event_id] = "cancelled"
+        else:
+            # Valid on its own but not in the full ledger: only the overlap check removes it.
+            alone = attention_ledger.parse_ledger_lines([line], project_map, now=now)
+            excluded[event_id] = "overlapping" if alone.intervals else "invalid_interval"
+    return {"status": "read", "reason": None, "intervals": intervals, "excluded": excluded,
+            "active_event_id": active.get("event_id") if isinstance(active, dict) else None}
+
+
 def _age_seconds(value: Any, now: dt.datetime) -> int | None:
     parsed = usage.parse_timestamp(value)
     return None if parsed is None else int((now - parsed.astimezone(dt.timezone.utc)).total_seconds())
@@ -761,7 +799,8 @@ def consumer_view(project_root: Path, state_root: Path, scope: dict[str, Any] | 
                 except ValueError as error:
                     view["top_sessions"] = {"status": "error", "error": str(error)}
             if "feedback" in scope:
-                view["feedback"] = outcome_quality.feedback_view(connection, scope.get("feedback"), now=now)
+                view["feedback"] = outcome_quality.feedback_view(connection, scope.get("feedback"), now=now,
+                                                                 attention=attention_evidence(project_root, state_root, now))
             _add_execution_timing(view, connection, scope, now)
             view["freshness"] = freshness_view(project_root, state_root, view["capacity"], view["collection"], view["publication"], now)
     finally:
@@ -774,7 +813,8 @@ def feedback_unavailable(now: dt.datetime, reason: str) -> dict[str, Any]:
     return {"contract": outcome_quality.FEEDBACK_CONTRACT, "version": outcome_quality.FEEDBACK_VERSION, "status": "unavailable",
             "status_reasons": [reason], "observed_at": _iso(now), "metric_ids": dict(outcome_quality.FEEDBACK_METRICS),
             "metric_versions": dict(outcome_quality.FEEDBACK_METRIC_VERSIONS), "generation": {"status": reason},
-            **{key: None for key in outcome_quality.FEEDBACK_ANCHORS}, "request_lineage": None, "workflow_comparison": None, "detail": [], "truncation": None}
+            **{key: None for key in outcome_quality.FEEDBACK_ANCHORS}, "request_lineage": None, "workflow_comparison": None,
+            "involvement": None, "detail": [], "truncation": None}
 
 
 def _add_execution_timing(view, connection, scope, now) -> None:

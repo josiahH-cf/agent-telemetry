@@ -543,5 +543,45 @@ class NativeAccountingTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)
 
 
+    def test_request_attention_bindings_leave_existing_attention_aggregates_unchanged(self):
+        """AT04: an attested request interval is read privately; economics, accounting and public attention keep their values."""
+        interval = str(__import__('uuid').uuid4())
+        bound = [receipt(1, 'outcome.started', 'a', 'console-project', parent_intent_id='intent-a', actor_origin='coordinator'),
+                 receipt(2, 'outcome.disposition', 'a', 'console-project', disposition='satisfied', at='2026-09-15T10:30:00Z',
+                         stopped_interval_id=interval, parent_intent_id='intent-a', actor_origin='coordinator')]
+        unbound = [{k: v for k, v in row.items() if k != 'stopped_interval_id'} for row in bound]
+        raw = {'schema_version': 1, 'event_id': interval, 'project_id': 'obsidian-agent', 'mode': 'rework',
+               'started_at': '2026-09-15T09:00:00Z', 'ended_at': '2026-09-15T09:10:00Z', 'status': 'completed'}
+        feedback = {'version': 1, 'start': '2026-09-01', 'end': '2026-09-16'}
+
+        def read(rows, scope):
+            write_lines(self.receipts/'a.jsonl', rows)
+            observatory.collect_observatory(self.config, PROJECT_ROOT, {}, NOW)
+            state = state_of(self.config)
+            # collect.py records the successful run that qualifies the feedback read; collect_observatory alone does not.
+            con = observatory.connect_store(state/observatory.STORE_NAME)
+            con.execute('INSERT INTO runs(started_at, finished_at, mode, status, semantic_digest) VALUES(?,?,?,?,?)',
+                        ('2026-09-16T11:50:00Z', '2026-09-16T11:55:00Z', 'incremental', 'success', 'd' * 64))
+            con.commit()
+            con.close()
+            write_lines(state/attention.LEDGER_FILE, [raw])
+            os.chmod(state/attention.LEDGER_FILE, 0o600)
+            return consumer.consumer_view(PROJECT_ROOT, state, scope, now=NOW)
+
+        baseline = read(unbound, {'days': 7})
+        view = read(bound, {'days': 7, 'feedback': feedback})
+        for key in ('attention',):
+            self.assertEqual(view[key], baseline[key])
+        self.assertEqual(view['economics']['report'], baseline['economics']['report'])
+        self.assertEqual(view['accounting']['totals'], baseline['accounting']['totals'])
+        attention_block = view['feedback']['involvement']['attention']
+        self.assertEqual(attention_block['confirmed'], {'seconds': 600, 'intervals': 1, 'requests': 1})
+        self.assertEqual(attention_block['project_scope']['intervals'], 0)
+        con = observatory.connect_store(state_of(self.config)/observatory.STORE_NAME)
+        public = outcomes.public_rows(con)[0]
+        con.close()
+        self.assertNotIn(interval, json.dumps(public))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -294,3 +294,115 @@ including return on investment and human value. No timer, form or review is
 required; missing effort stays unknown, never inferred from tokens, runtime,
 latency or churn. The account is evidence for the operator's own judgement, not
 human acceptance of usefulness.
+
+## Human involvement and rework (2026-12-16, AT04)
+
+The opt-in `feedback` scope of `telemetry-consumer-v1` (see
+[OUTCOME_ADAPTER.md](OUTCOME_ADAPTER.md#request-lineage-2026-12-16-at02)) adds
+`involvement` (version 1). It uses the same bounds, `as_of` cutoff, filters,
+generation and AT02 requests as the rest of the feedback read, from the same
+memoized receipt pass. Its `eligible` count and `requests_digest` equal those of
+`request_lineage` and `workflow_comparison` in the same response, so retries,
+children and repairs add no request. Without the scope the consumer does not read it, and the
+no-store response carries `involvement: null`. Three blocks stay apart:
+interventions, confirmed attention and observed timing.
+
+### Interventions
+
+The existing trusted-origin and parent-intent rules decide who acted. Commands
+are distinct `command_id` values (else `event_id`), so a replay counts once. A
+command seen with two `actor_origin` values is `unknown` and never human. One
+**intervention** is one distinct producer `parent_intent_id` carried by a
+`human-authenticated` command inside the request, other than the request's own
+intent. A correction that fans out to coordinator child commands and a watcher
+is therefore one intervention. An intent named in two requests counts for
+neither (`interventions_in_multiple_requests`).
+
+A category counts only from an explicit `intervention_category` on that
+intent's authenticated commands: `correction`, `repeated-explanation`,
+`manual-transfer`, `intervention`, `stop` or `resume`. Without one the
+intervention keeps a separate unknown reason: `no_category`, `declared_unknown`
+or `conflicting_category`. A category on a watcher, agent or coordinator command
+names nothing (`categories_without_authenticated_owner`). A turn, repair, pause,
+wait or negative verdict never names a category. Nothing is read from prose, and
+no channel or voice is inferred.
+
+A request is **measured** when some receipt of it carries `actor_origin`. Then
+zero interventions is an observed zero (`requests_measured_zero`, for example an
+operator-silent automated run); otherwise the request is `requests_unmeasured`
+and its detail row shows `interventions: null`. `numerator` sums interventions
+over measured requests, `denominator` counts measured requests, and
+`per_measured_request` is null when the denominator is zero. `deduplication`
+states the basis.
+
+### Confirmed attention
+
+The content-free timer is project-only. Its intervals are never joined to a
+request by time overlap, project, session or folder. A request's attention is
+confirmed only by an existing interval that is:
+
+- explicitly recorded by the operator and **stopped** (completed in the ledger,
+  not active, not cancelled) and valid by the ledger's own parser, which drops
+  overlapping, duplicate and malformed rows;
+- named by `stopped_interval_id` on a receipt of this request whose
+  `actor_origin` is `human-authenticated` or `coordinator` (a trusted producer
+  reference) and whose `parent_intent_id` is the request's intent or one of its
+  authenticated intervention intents;
+- **contained**: it ended at or before both `as_of` and the attesting receipt;
+- **unambiguous**: no other request names it.
+
+Each request counts each accepted interval once; further attestations are
+`repeated_attestations`. Every other reference is rejected by name:
+`untrusted_reference`, `no_request_reference`, `unmatched_request_reference`,
+`ledger_unavailable`, `open`, `cancelled`, `overlapping`, `invalid_interval`,
+`unmatched`, `not_contained`, `ambiguous`, or `no_request` (a reference on an
+outcome that reaches no request).
+
+`confirmed` gives seconds, intervals and requests; `coverage` gives requests with
+confirmed attention, eligible requests and `requests_unknown`. A request without
+a confirmed interval has unknown attention, never zero. When the ledger was not
+read (`not_provided` or `unavailable` with its reason) `confirmed.seconds` and
+`project_scope` are null. `project_scope` sums valid stopped intervals that ended
+in the window and were confirmed for no request. That time stays with its
+project code only.
+
+### Observed timing (not attention)
+
+`observed` reports the request's receipt span (last minus first receipt at
+`as_of`, total and median), closed waits and open waits, distinct native turns
+and bound sessions named by the receipts. Model time is not joined here; use the
+`execution_timing` scope. These describe the run, not human effort.
+
+### Synthetic example
+
+Request `intent-r` starts with a human-authenticated `go` command. The operator
+then sends one authenticated command with intent `intent-r-fix` and
+`intervention_category: correction`. The coordinator admits two child outcomes
+with that intent, and a watcher observes it. A ten-minute timer interval is
+stopped and later attested by a coordinator receipt carrying
+`stopped_interval_id` and `parent_intent_id: intent-r` (abbreviated):
+
+```json
+{"interventions": {"numerator": 1, "denominator": 1, "by_category": {"correction": 1, "...": 0},
+  "unknown_reason": 0, "commands": {"distinct": 5, "by_origin": {"coordinator": 2, "human-authenticated": 2, "watcher": 1}}},
+ "attention": {"confirmed": {"seconds": 600, "intervals": 1, "requests": 1},
+  "coverage": {"requests_with_confirmed_attention": 1, "eligible_requests": 1, "requests_unknown": 0}}}
+```
+
+Without the attesting receipt the correction is still counted and attention is
+unknown; the interval appears only under `project_scope`.
+
+### Preservation and gaps
+
+- Read-only: the ledger, active timer, published `attention_days` rows, the
+  economics report and workspace accounting are unchanged. No timer is started,
+  no survey or rating is requested and no time saved is inferred.
+- The fields stay in the restricted store and the consumer response. The public
+  `outcomes` dataset and schemas are unchanged.
+- No producer emits `intervention_category` or `stopped_interval_id` yet. Until
+  a separate producer release, the categories count as unknown reasons, and
+  attention is unknown for every request. Verify that release by ingestion and
+  readback against the same generation and cutoff.
+- `coordinator` attestations are trusted because the coordinator owns the
+  request. A different owner needs its own trust decision before its references
+  count.

@@ -1701,7 +1701,7 @@ def _feedback_detail_row(item, zone):
             'started': item['started_at'] is not None, 'request_linked': bool(item['intents'])}
 
 
-def feedback_view(connection, request, *, now=None):
+def feedback_view(connection, request, *, now=None, attention=None):
     """The AT01 baseline: precise bounds, generation, coverage, parallel populations and bounded detail.
 
     A bad request fails only this slice. Without a successful generation or any collected receipt source the
@@ -1770,6 +1770,7 @@ def feedback_view(connection, request, *, now=None):
         boundaries['oa_join'] = {'status': 'unavailable'}
         view['request_lineage'] = None
         view['workflow_comparison'] = None
+        view['involvement'] = None
         return view
     found = _feedback_population(connection, parsed)
     filters = parsed['filters']
@@ -1840,6 +1841,7 @@ def feedback_view(connection, request, *, now=None):
                              'detail': 'ingested starts whose owner timing or exact OA Run proof is absent or conflicting at as_of'}
     view['request_lineage'] = request_lineage_view(connection, parsed)
     view['workflow_comparison'] = workflow_comparison_view(connection, parsed)
+    view['involvement'] = involvement_view(connection, parsed, attention=attention)
     ordered = sorted(first, key=lambda item: (-item['first_at'].timestamp(), item['outcome_id']))
     view['detail'] = [_feedback_detail_row(item, zone) for item in ordered[:parsed['detail_limit']]]
     view['truncation'] = {'total': len(first), 'shown': len(view['detail']), 'omitted': len(first) - len(view['detail']),
@@ -1895,11 +1897,25 @@ def _lineage_outcomes(connection, as_of):
                 'workflows': set(), 'evidence': Counter(), 'receipts': 0,
                 # AT03 classification facts: declared by the producer's receipts, never inferred.
                 'workflow_kinds': set(), 'workflow_kind_invalid': 0, 'definitions': set(), 'clients': set(), 'vendors': set(),
-                'hosts': set(), 'channels': set(), 'start_models': set(), 'start_efforts': set(), 'sessions': set()}
+                'hosts': set(), 'channels': set(), 'start_models': set(), 'start_efforts': set(), 'sessions': set(),
+                # AT04: per-command origin/intent/category, stopped-interval references and observed (non-attention) timing.
+                'command_records': [], 'bindings': [], 'origin_observed': False, 'last_at': at, 'turns': set(),
+                'wait_rows': []}
         item['receipts'] += 1
         item['first_at'] = min(item['first_at'], at)
+        item['last_at'] = max(item['last_at'], at)
         kind, get = r.get('kind'), r.get
         intent = value('parent_intent_id', get('parent_intent_id'))
+        actor = value('actor_origin', get('actor_origin'))
+        if actor is not None:
+            item['origin_observed'] = True
+        interval = value('stopped_interval_id', get('stopped_interval_id'))
+        if interval:
+            item['bindings'].append((interval, actor, intent, at))
+        if get('native_session_id') and get('vendor') and get('native_turn_id'):
+            item['turns'].add((str(get('vendor')), str(get('native_session_id')), str(get('native_turn_id'))))
+        if kind in ('question.opened', 'question.answered', 'outcome.disposition'):
+            item['wait_rows'].append(r)
         if intent:
             item['intents'].add(intent)
             if item['first_intent'] is None:
@@ -1921,6 +1937,8 @@ def _lineage_outcomes(connection, as_of):
             item['commands'].add(str(get('command_id') or get('event_id')))
             if get('actor_origin') == 'human-authenticated' and intent:
                 item['authenticated'].add(intent)
+            item['command_records'].append((str(get('command_id') or get('event_id')), actor, intent,
+                                            value('intervention_category', get('intervention_category'))))
         if value('request_origin', get('request_origin')):
             item['origins'].add(get('request_origin'))
         effect = value('effect_id', get('effect_id'))
@@ -2457,4 +2475,294 @@ def workflow_comparison_view(connection, parsed):
         'groups': rows[:limit], 'group_key': list(WORKFLOW_GROUP_KEY),
         'truncation': {'total': len(rows), 'shown': min(limit, len(rows)), 'omitted': max(0, len(rows) - limit), 'limit': limit,
                        'order': 'requests descending, then the group key ascending'},
+    }
+
+
+# --------------------------------------------------------------------------- AT04 human involvement and rework
+INVOLVEMENT_VERSION = 1
+INVOLVEMENT_DEFINITION = 'docs/ATTENTION_ECONOMICS.md#human-involvement-and-rework-2026-12-16-at04'
+INVOLVEMENT_METRICS = {
+    'interventions': 'feedback_human_interventions',
+    'attention': 'feedback_confirmed_request_attention',
+    'observed': 'feedback_request_observed_timing',
+}
+INTERVENTION_CATEGORIES = ('correction', 'repeated-explanation', 'manual-transfer', 'intervention', 'stop', 'resume')
+INTERVENTION_UNKNOWN = ('no_category', 'declared_unknown', 'conflicting_category')
+# Only the operator's authenticated command or the owning coordinator may attest that a stopped interval belongs to a request.
+ATTESTING_ORIGINS = frozenset({'human-authenticated', 'coordinator'})
+BINDING_REJECTIONS = ('untrusted_reference', 'no_request_reference', 'unmatched_request_reference', 'ledger_unavailable', 'open',
+                      'cancelled', 'overlapping', 'invalid_interval', 'unmatched', 'not_contained', 'ambiguous', 'no_request')
+INTERVENTION_BASIS = (
+    'One intervention is one distinct producer parent_intent_id carried by a human.intervention whose command has the single trusted '
+    'actor_origin human-authenticated, inside one request and other than the request\'s own intent. Commands are distinct command_id '
+    'values (else event_id): a replay counts once, and a command seen with two origins is unknown and never human. Coordinator, watcher '
+    'and agent commands fanned out from the same intent add no intervention. A category (correction, repeated-explanation, '
+    'manual-transfer, intervention, stop, resume) counts only from an explicit intervention_category on that intent\'s authenticated '
+    'commands; otherwise the intervention is unknown-reason. A turn, repair, pause, wait or negative verdict never names a category. '
+    'A request is measured only when some receipt of it carries actor_origin evidence; then zero is an observed zero, else unknown.')
+ATTENTION_BASIS = (
+    'Confirmed attention is the union of explicitly opted-in operator timer intervals that were stopped (completed, not cancelled or '
+    'active), survived the ledger\'s overlap and validity checks, ended at or before both as_of and the attesting receipt, and are named '
+    'by stopped_interval_id on a receipt of this request whose actor_origin is human-authenticated or coordinator and whose '
+    'parent_intent_id is the request\'s intent or one of its authenticated intervention intents. An interval named for two requests is '
+    'ambiguous and counts for neither. Time overlap, project, session or folder never join an interval to a request; unbound intervals '
+    'stay at project scope. A request without a confirmed interval has unknown attention, never zero.')
+OBSERVED_BASIS = (
+    'Observed producer timing, not human attention: receipt span is last minus first receipt of the request at as_of; waits are closed '
+    'question or waiting-disposition intervals merged per outcome; turns and sessions are distinct native identifiers the receipts name. '
+    'Model time is not joined here; see the execution_timing scope.')
+
+
+def _median(values):
+    values = sorted(values)
+    if not values:
+        return None
+    middle = len(values) // 2
+    return values[middle] if len(values) % 2 else (values[middle - 1] + values[middle]) / 2
+
+
+def _command_units(found, keys):
+    """Distinct commands of a request: origin (conflicts are unknown), intents and declared categories."""
+    commands = {}
+    for key in keys:
+        for command, origin, intent, category in found[key]['command_records']:
+            entry = commands.setdefault((key[0], command), {'origins': set(), 'intents': set(), 'categories': set(), 'receipts': 0})
+            entry['origins'].add(origin or 'unknown')
+            entry['receipts'] += 1
+            if intent:
+                entry['intents'].add(intent)
+            if category:
+                entry['categories'].add(category)
+    for entry in commands.values():
+        entry['origin'] = next(iter(entry['origins'])) if len(entry['origins']) == 1 else 'unknown'
+        entry['conflicting_origin'] = len(entry['origins']) > 1
+    return commands
+
+
+def _intervention_units(request, commands):
+    """Authenticated human intents beyond the request's own, each with its categories; and owner-less categories."""
+    units, owned_categories, ownerless = {}, 0, 0
+    for (producer, command), entry in commands.items():
+        if entry['origin'] != 'human-authenticated':
+            ownerless += bool(entry['categories'])
+            continue
+        for intent in entry['intents'] or {command}:
+            if (producer, intent) == request:
+                owned_categories += bool(entry['categories'])
+                continue
+            unit = units.setdefault((producer, intent), {'categories': set(), 'commands': set()})
+            unit['categories'] |= entry['categories']
+            unit['commands'].add(command)
+    return units, owned_categories, ownerless
+
+
+def _unit_category(categories):
+    if not categories:
+        return None, 'no_category'
+    if len(categories) > 1:
+        return None, 'conflicting_category'
+    category = next(iter(categories))
+    return (None, 'declared_unknown') if category == 'unknown' else (category, None)
+
+
+def _ledger_lookup(attention, interval_id):
+    """None when the interval is a stopped, valid ledger interval; otherwise the rejection reason."""
+    if attention.get('active_event_id') == interval_id:
+        return 'open'
+    if interval_id in attention['intervals']:
+        return None
+    return attention['excluded'].get(interval_id, 'unmatched')
+
+
+def involvement_view(connection, parsed, *, attention=None):
+    """AT04: attributable human interventions per request, confirmed request attention and observed timing, kept apart."""
+    as_of, zone, start_at, end_at = parsed['as_of'], parsed['zone'], parsed['start_at'], parsed['end_at']
+    found, decided = lineage(connection, as_of)
+    members, population, eligible, excluded = _lineage_requests(found, decided, start_at, end_at, parsed['filters'])
+    ledger_read = isinstance(attention, dict) and attention.get('status') == 'read'
+    ledger_status = 'read' if ledger_read else attention.get('status', 'unavailable') if isinstance(attention, dict) else 'not_provided'
+
+    # Intent -> requests, over every request (not only the window), so an intent or interval shared by two requests is ambiguous.
+    unit_owners, command_cache = defaultdict(set), {}
+    for request, keys in members.items():
+        commands = command_cache[request] = _command_units(found, keys)
+        units, _owned, _ownerless = _intervention_units(request, commands)
+        for unit in units:
+            unit_owners[unit].add(request)
+
+    def references(request, keys):
+        """(interval id, reason or None, receipt time) for each stopped-interval reference on the request's receipts."""
+        units = _intervention_units(request, command_cache[request])[0]
+        valid_intents = {request[1]} | {intent for (_producer, intent) in units}
+        output = []
+        for key in keys:
+            for interval, actor, intent, at in found[key]['bindings']:
+                if actor not in ATTESTING_ORIGINS:
+                    output.append((interval, 'untrusted_reference', at))
+                elif not intent:
+                    output.append((interval, 'no_request_reference', at))
+                elif intent not in valid_intents:
+                    output.append((interval, 'unmatched_request_reference', at))
+                else:
+                    output.append((interval, None, at))
+        return output
+
+    interval_owners = defaultdict(set)
+    request_refs = {}
+    for request, keys in members.items():
+        refs = request_refs[request] = references(request, keys)
+        for interval, reason, _at in refs:
+            if reason is None:
+                interval_owners[interval].add(request)
+
+    by_category = {name: 0 for name in INTERVENTION_CATEGORIES}
+    unknown_by_reason = {name: 0 for name in INTERVENTION_UNKNOWN}
+    commands_by_origin = Counter()
+    totals = Counter()
+    rejected = Counter()
+    confirmed_ids = set()
+    spans, rows = [], []
+    for request, keys, anchor in eligible:
+        commands = command_cache[request]
+        units, owned_categories, ownerless = _intervention_units(request, commands)
+        for entry in commands.values():
+            commands_by_origin[entry['origin']] += 1
+        measured = any(found[key]['origin_observed'] for key in keys)
+        counted = 0
+        request_categories = Counter()
+        for unit, data in units.items():
+            if len(unit_owners[unit]) > 1:
+                totals['interventions_in_multiple_requests'] += 1
+                continue
+            counted += 1
+            category, why = _unit_category(data['categories'])
+            if category:
+                by_category[category] += 1
+                request_categories[category] += 1
+            else:
+                unknown_by_reason[why] += 1
+                request_categories['unknown'] += 1
+        totals.update({'commands': len(commands), 'command_receipts': sum(e['receipts'] for e in commands.values()),
+                       'commands_with_conflicting_origin': sum(e['conflicting_origin'] for e in commands.values()),
+                       'categories_on_request_intent': owned_categories, 'categories_without_authenticated_owner': ownerless})
+        if measured:
+            totals['measured_requests'] += 1
+            totals['interventions'] += counted
+            totals['requests_with_interventions'] += counted > 0
+            totals['requests_measured_zero'] += counted == 0
+        # Attention: one union of distinct confirmed intervals for the request.
+        request_intervals = {}
+        for interval, reason, at in request_refs[request]:
+            totals['interval_references'] += 1
+            if reason is None:
+                if not ledger_read:
+                    reason = 'ledger_unavailable'
+                else:
+                    reason = _ledger_lookup(attention, interval)
+                    if reason is None:
+                        stopped = attention['intervals'][interval]
+                        if stopped['ended_at'] > as_of or stopped['ended_at'] > at:
+                            reason = 'not_contained'
+                        elif len(interval_owners[interval]) > 1:
+                            reason = 'ambiguous'
+            if reason:
+                rejected[reason] += 1
+            elif interval in request_intervals:
+                totals['repeated_attestations'] += 1
+            else:
+                request_intervals[interval] = attention['intervals'][interval]
+        confirmed_ids.update(request_intervals)
+        attention_seconds = sum(i['seconds'] for i in request_intervals.values()) if request_intervals else None
+        if request_intervals:
+            totals['requests_with_confirmed_attention'] += 1
+            totals['confirmed_seconds'] += attention_seconds
+            totals['confirmed_intervals'] += len(request_intervals)
+        # Observed producer timing (never attention).
+        first = min(found[key]['first_at'] for key in keys)
+        last = max(found[key]['last_at'] for key in keys)
+        span = (last - first).total_seconds()
+        spans.append(span)
+        waits = [_waiting(found[key]['wait_rows']) for key in keys if found[key]['wait_rows']]
+        wait_seconds = sum(w for w, _open in waits if w is not None) if any(w is not None for w, _open in waits) else None
+        totals['open_waits'] += sum(open_count for _w, open_count in waits)
+        if wait_seconds is not None:
+            totals['requests_with_closed_waits'] += 1
+            totals['closed_wait_seconds'] += wait_seconds
+        turns = set().union(*(found[key]['turns'] for key in keys))
+        sessions = set().union(*(found[key]['sessions'] for key in keys))
+        totals['native_turns'] += len(turns)
+        totals['bound_sessions'] += len(sessions)
+        rows.append({'request_id': request[1], 'producer': request[0], 'anchor_at': anchor, 'measured': measured,
+                     'interventions': counted if measured else None, 'by_category': dict(sorted(request_categories.items())),
+                     'commands': len(commands), 'confirmed_attention_seconds': attention_seconds,
+                     'confirmed_intervals': len(request_intervals), 'receipt_span_seconds': span, 'closed_wait_seconds': wait_seconds,
+                     'native_turns': len(turns), 'bound_sessions': len(sessions)})
+    # Bindings on outcomes that reach no request cannot name an exact request.
+    for key, (request, _gap) in decided.items():
+        item = found[key]
+        if request is None and start_at <= item['first_at'] < end_at and item['bindings']:
+            rejected['no_request'] += len(item['bindings'])
+            totals['interval_references'] += len(item['bindings'])
+    # Project scope: stopped, valid intervals that ended in the window at or before as_of and confirmed for no request.
+    project_scope = None
+    if ledger_read:
+        unbound = [i for event_id, i in attention['intervals'].items()
+                   if event_id not in confirmed_ids and start_at <= i['ended_at'] < end_at and i['ended_at'] <= as_of]
+        by_project = Counter()
+        for i in unbound:
+            by_project[i['project_id']] += i['seconds']
+        project_scope = {'intervals': len(unbound), 'seconds': sum(i['seconds'] for i in unbound), 'seconds_by_project': dict(sorted(by_project.items())),
+                         'basis': 'stopped timer intervals that ended in the window and were confirmed for no request; the timer is project-only, '
+                                  'so this time is never assigned to a request, outcome or session'}
+    measured_requests = totals['measured_requests']
+    numerator = totals['interventions']
+    rows.sort(key=lambda row: (-row['anchor_at'].timestamp(), row['producer'], row['request_id']))
+    limit = parsed['detail_limit']
+    detail = [{**row, 'anchor_at': _feedback_iso(row['anchor_at']), 'local_date': row['anchor_at'].astimezone(zone).date().isoformat()}
+              for row in rows[:limit]]
+    confirmed = totals['requests_with_confirmed_attention']
+    return {
+        'status': 'observed', 'version': INVOLVEMENT_VERSION, 'definition': INVOLVEMENT_DEFINITION,
+        'metric_ids': dict(INVOLVEMENT_METRICS), 'metric_versions': {metric: 1 for metric in INVOLVEMENT_METRICS.values()},
+        'population': population, 'eligible': len(eligible), 'excluded': sum(excluded.values()), 'excluded_by_reason': dict(sorted(excluded.items())),
+        'requests_digest': _digest(f'{request[0]}\x1f{request[1]}' for request, _keys, _anchor in eligible),
+        'interventions': {
+            'numerator': numerator if measured_requests else None, 'denominator': measured_requests,
+            'per_measured_request': round(numerator / measured_requests, 4) if measured_requests else None,
+            'eligible_requests': len(eligible), 'requests_unmeasured': len(eligible) - measured_requests,
+            'requests_with_interventions': totals['requests_with_interventions'], 'requests_measured_zero': totals['requests_measured_zero'],
+            'by_category': by_category, 'unknown_reason': sum(unknown_by_reason.values()), 'unknown_by_reason': unknown_by_reason,
+            'interventions_in_multiple_requests': totals['interventions_in_multiple_requests'],
+            'categories_on_request_intent': totals['categories_on_request_intent'],
+            'categories_without_authenticated_owner': totals['categories_without_authenticated_owner'],
+            'commands': {'distinct': totals['commands'], 'receipts': totals['command_receipts'], 'by_origin': dict(sorted(commands_by_origin.items())),
+                         'conflicting_origin': totals['commands_with_conflicting_origin']},
+            'deduplication': 'distinct (producer, parent_intent_id) of human-authenticated commands per request, excluding the request\'s own '
+                             'intent (a command without an intent is its own unit); commands by distinct command_id; an intent named in two '
+                             'requests counts for neither',
+            'basis': INTERVENTION_BASIS},
+        'attention': {
+            'status': 'observed' if ledger_read else ledger_status,
+            'ledger': {'status': ledger_status, 'reason': attention.get('reason') if isinstance(attention, dict) else 'not_provided'},
+            'confirmed': {'seconds': totals['confirmed_seconds'] if ledger_read else None, 'intervals': totals['confirmed_intervals'],
+                          'requests': confirmed},
+            'coverage': {'requests_with_confirmed_attention': confirmed, 'eligible_requests': len(eligible),
+                         'requests_unknown': len(eligible) - confirmed},
+            'references': {'total': totals['interval_references'], 'accepted': totals['confirmed_intervals'] + totals['repeated_attestations'],
+                           'repeated_attestations': totals['repeated_attestations'],
+                           'rejected_by_reason': {name: rejected.get(name, 0) for name in BINDING_REJECTIONS}},
+            'project_scope': project_scope,
+            'not_attention': ['receipt spans', 'waits', 'turns', 'model time', 'session elapsed time'],
+            'basis': ATTENTION_BASIS},
+        'observed': {
+            'receipt_span_seconds': {'total': sum(spans), 'median': _median(spans), 'requests': len(spans)},
+            'waits': {'closed_seconds': totals['closed_wait_seconds'] if totals['requests_with_closed_waits'] else None,
+                      'requests_with_closed_waits': totals['requests_with_closed_waits'], 'open_waits': totals['open_waits']},
+            'native_turns': totals['native_turns'], 'bound_sessions': totals['bound_sessions'],
+            'model_time': {'seconds': None, 'reason': 'not_joined_here; see the execution_timing scope'},
+            'basis': OBSERVED_BASIS},
+        'not_inferred': ['time saved', 'voice or channel from prose', 'attention from overlap, session span, turns or project'],
+        'detail': detail,
+        'truncation': {'total': len(rows), 'shown': len(detail), 'omitted': len(rows) - len(detail), 'limit': limit,
+                       'order': 'anchor_at descending, then producer and request_id ascending'},
     }

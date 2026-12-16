@@ -1134,5 +1134,378 @@ class RequestLineageIngestionTests(RequestLineageCase):
             self.assertNotIn(private, text)
 
 
+
+# --------------------------------------------------------------------------- AT04 human involvement and rework
+from tests.test_attention import ledger_record as attention_record, write_projects  # noqa: E402
+from tools import attention as attention_ledger  # noqa: E402
+
+TIMER_PROJECT = "proj-public-a"
+
+
+def interval_id(number: int) -> str:
+    return f"{number:08d}-2222-4222-8222-{number:012d}"
+
+
+class InvolvementCase(RequestLineageCase):
+    """Synthetic receipts through the real receipt path; timer intervals through the real local timer or ledger format."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # The ledger needs native 0600/0700 modes; the WSL TEMP may be drvfs.
+        self.timer_dir = tempfile.TemporaryDirectory(dir="/tmp")
+        base = Path(self.timer_dir.name)
+        self.project_root = base / "repo"
+        self.state_root = base / "state" / "agent-telemetry"
+        write_projects(self.project_root, TIMER_PROJECT, "proj-public-b")
+
+    def tearDown(self) -> None:
+        self.timer_dir.cleanup()
+        super().tearDown()
+
+    def timer(self, event_id: str, start: dt.datetime, minutes: int) -> None:
+        """An explicitly opted-in operator interval, started and stopped with the existing timer."""
+        attention_ledger.start_timer(self.project_root, self.state_root, TIMER_PROJECT, "rework", now=start, event_id=event_id)
+        attention_ledger.stop_timer(self.state_root, now=start + dt.timedelta(minutes=minutes))
+
+    def raw_ledger(self, *records: dict) -> None:
+        self.state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = self.state_root / attention_ledger.LEDGER_FILE
+        with path.open("a", encoding="utf-8") as handle:
+            for record in records:
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
+        path.chmod(0o600)
+
+    def evidence(self) -> dict:
+        return consumer.attention_evidence(self.project_root, self.state_root, self.now)
+
+    def involvement(self, request: dict | None = None, *, attention: object = "ledger") -> dict:
+        evidence = self.evidence() if attention == "ledger" else attention
+        with outcome_quality.read_scope(self.store):
+            view = outcome_quality.feedback_view(self.store, {"version": 1, **(request or {})}, now=self.now, attention=evidence)
+        self.assertIn("involvement", view, "the feedback read has no involvement section")
+        return view["involvement"]
+
+    def correction(self, t0: dt.datetime, intent: str = "intent-r", outcome: str = "req-parent") -> list[dict]:
+        """A manual request, then one authenticated correction fanned out to two coordinator child commands and a watcher."""
+        minutes = lambda n: t0 + dt.timedelta(minutes=n)
+        return [
+            self.ev("outcome.started", outcome, t0, parent_intent_id=intent, request_origin="manual", attempt_id="att-1"),
+            self.ev("human.intervention", outcome, minutes(1), command_id=f"{outcome}-go", action="begin",
+                    actor_origin="human-authenticated", parent_intent_id=intent),
+            self.ev("human.intervention", outcome, minutes(5), command_id=f"{outcome}-fix", action="correct",
+                    actor_origin="human-authenticated", parent_intent_id=f"{intent}-fix", intervention_category="correction"),
+            self.ev("outcome.started", f"{outcome}-c1", minutes(6), parent_intent_id=intent, parent_outcome_id=outcome, child_kind="delegated"),
+            self.ev("human.intervention", f"{outcome}-c1", minutes(6), command_id=f"{outcome}-child-1", action="admit",
+                    actor_origin="coordinator", parent_intent_id=f"{intent}-fix"),
+            self.ev("outcome.started", f"{outcome}-c2", minutes(7), parent_intent_id=intent, parent_outcome_id=outcome, child_kind="delegated"),
+            self.ev("human.intervention", f"{outcome}-c2", minutes(7), command_id=f"{outcome}-child-2", action="admit",
+                    actor_origin="coordinator", parent_intent_id=f"{intent}-fix"),
+            self.ev("human.intervention", outcome, minutes(8), command_id=f"{outcome}-watch", action="observe",
+                    actor_origin="watcher", parent_intent_id=f"{intent}-fix"),
+        ]
+
+    def bind(self, outcome: str, at: dt.datetime, interval: str, *, intent: str | None = "intent-r", origin: str | None = "coordinator") -> dict:
+        extra = {"stopped_interval_id": interval}
+        if intent:
+            extra["parent_intent_id"] = intent
+        if origin:
+            extra["actor_origin"] = origin
+        return self.ev("outcome.disposition", outcome, at, disposition="active", **extra)
+
+
+class InvolvementInterventionTests(InvolvementCase):
+    def test_one_correction_fanned_out_to_two_child_commands_and_a_watcher_is_one_authenticated_intent(self) -> None:
+        self.emit(self.correction(self.day))
+        view = self.read()
+        # The request view sees five commands and two intents for what is one human correction.
+        self.assertEqual(view["request_lineage"]["identities"]["commands"], 5)
+        self.assertEqual(view["request_lineage"]["identities"]["requests"], 1)
+        involvement = self.involvement()
+        self.assertEqual(involvement["status"], "observed")
+        interventions = involvement["interventions"]
+        self.assertEqual((interventions["numerator"], interventions["denominator"], interventions["eligible_requests"]), (1, 1, 1))
+        self.assertEqual(interventions["by_category"]["correction"], 1)
+        self.assertEqual(sum(interventions["by_category"].values()), 1)
+        self.assertEqual(interventions["unknown_reason"], 0)
+        self.assertEqual(interventions["commands"]["distinct"], 5)
+        self.assertEqual(interventions["commands"]["by_origin"], {"coordinator": 2, "human-authenticated": 2, "watcher": 1})
+        self.assertIn("parent_intent_id", interventions["deduplication"])
+        row = involvement["detail"][0]
+        self.assertEqual((row["request_id"], row["interventions"], row["by_category"]), ("intent-r", 1, {"correction": 1}))
+        # No attested duration: the correction is shown and attention stays unknown.
+        self.assertIsNone(row["confirmed_attention_seconds"])
+        self.assertEqual(involvement["attention"]["coverage"]["requests_unknown"], 1)
+
+    def test_repeated_commands_count_once_and_conflicting_origins_are_never_human(self) -> None:
+        t0 = self.day
+        rows = self.correction(t0)
+        replay = dict(rows[2], event_id=digest("replayed-fix")[:32], ledger_seq=self.next_seq(), at=zulu(t0 + dt.timedelta(minutes=9)))
+        replay["evidence_digest"] = digest("replay")
+        rows += [replay,
+                 self.ev("human.intervention", "req-parent", t0 + dt.timedelta(minutes=10), command_id="cmd-split", actor_origin="human-authenticated",
+                         parent_intent_id="intent-split", intervention_category="stop"),
+                 self.ev("human.intervention", "req-parent", t0 + dt.timedelta(minutes=11), command_id="cmd-split", actor_origin="agent",
+                         parent_intent_id="intent-split", intervention_category="stop")]
+        self.emit(rows)
+        interventions = self.involvement()["interventions"]
+        self.assertEqual(interventions["numerator"], 1)
+        self.assertEqual(interventions["by_category"]["stop"], 0)
+        self.assertEqual(interventions["commands"]["conflicting_origin"], 1)
+        self.assertEqual(interventions["commands"]["distinct"], 6)
+        self.assertEqual(interventions["commands"]["receipts"], 8)
+
+    def test_distinct_interventions_each_count_by_their_explicit_category(self) -> None:
+        t0 = self.day
+        rows = self.correction(t0)
+        for offset, (intent, category) in enumerate((("explain", "repeated-explanation"), ("transfer", "manual-transfer"),
+                                                     ("steer", "intervention"), ("halt", "stop"), ("go-on", "resume")), start=20):
+            rows.append(self.ev("human.intervention", "req-parent", t0 + dt.timedelta(minutes=offset), command_id=f"cmd-{intent}",
+                                actor_origin="human-authenticated", parent_intent_id=f"intent-{intent}", intervention_category=category))
+        self.emit(rows)
+        interventions = self.involvement()["interventions"]
+        self.assertEqual(interventions["numerator"], 6)
+        self.assertEqual(interventions["by_category"], {"correction": 1, "repeated-explanation": 1, "manual-transfer": 1,
+                                                        "intervention": 1, "stop": 1, "resume": 1})
+        self.assertEqual(interventions["unknown_reason"], 0)
+
+    def test_unlabeled_manual_actions_keep_a_separate_unknown_reason_count(self) -> None:
+        t0 = self.day
+        rows = [self.ev("outcome.started", "req-u", t0, parent_intent_id="intent-u", actor_origin="coordinator"),
+                self.ev("human.intervention", "req-u", t0 + dt.timedelta(minutes=1), command_id="cmd-bare", actor_origin="human-authenticated",
+                        parent_intent_id="intent-bare"),
+                self.ev("human.intervention", "req-u", t0 + dt.timedelta(minutes=2), command_id="cmd-unknown", actor_origin="human-authenticated",
+                        parent_intent_id="intent-unknown", intervention_category="unknown"),
+                self.ev("human.intervention", "req-u", t0 + dt.timedelta(minutes=3), command_id="cmd-two-a", actor_origin="human-authenticated",
+                        parent_intent_id="intent-two", intervention_category="correction"),
+                self.ev("human.intervention", "req-u", t0 + dt.timedelta(minutes=4), command_id="cmd-two-b", actor_origin="human-authenticated",
+                        parent_intent_id="intent-two", intervention_category="manual-transfer"),
+                # A watcher's label has no authenticated owner and names nothing.
+                self.ev("human.intervention", "req-u", t0 + dt.timedelta(minutes=5), command_id="cmd-watch", actor_origin="watcher",
+                        parent_intent_id="intent-watch", intervention_category="correction"),
+                # Prose-like or invalid labels are dropped at ingestion.
+                self.ev("human.intervention", "req-u", t0 + dt.timedelta(minutes=6), command_id="cmd-prose", actor_origin="human-authenticated",
+                        parent_intent_id="intent-prose", intervention_category="he dictated a correction")]
+        self.emit(rows)
+        interventions = self.involvement()["interventions"]
+        self.assertEqual(interventions["numerator"], 4)
+        self.assertEqual(sum(interventions["by_category"].values()), 0)
+        self.assertEqual(interventions["unknown_by_reason"], {"no_category": 2, "declared_unknown": 1, "conflicting_category": 1})
+        self.assertEqual(interventions["unknown_reason"], 4)
+        self.assertEqual(interventions["categories_without_authenticated_owner"], 1)
+
+    def test_turns_repairs_pauses_and_negative_verdicts_name_no_category(self) -> None:
+        t0 = self.day
+        self.emit([
+            self.ev("outcome.started", "req-q", t0, parent_intent_id="intent-q", actor_origin="coordinator", vendor="openai",
+                    native_session_id="sess-q", native_turn_id="turn-1"),
+            self.ev("outcome.started", "req-q", t0 + dt.timedelta(minutes=1), parent_intent_id="intent-q", actor_origin="coordinator", vendor="openai",
+                    native_session_id="sess-q", native_turn_id="turn-2"),
+            self.ev("question.opened", "req-q", t0 + dt.timedelta(minutes=2), question_id="q-1"),
+            self.ev("question.answered", "req-q", t0 + dt.timedelta(minutes=12), question_id="q-1"),
+            self.ev("review.recorded", "req-q", t0 + dt.timedelta(minutes=13), verdict="needs_changes", feedback_id="fb-1"),
+            self.ev("outcome.started", "req-q-repair", t0 + dt.timedelta(minutes=14), repair_of="req-q", actor_origin="coordinator"),
+        ])
+        involvement = self.involvement()
+        interventions = involvement["interventions"]
+        self.assertEqual((interventions["numerator"], interventions["denominator"], interventions["requests_measured_zero"]), (0, 1, 1))
+        self.assertEqual(sum(interventions["by_category"].values()), 0)
+        self.assertEqual(interventions["unknown_reason"], 0)
+        observed = involvement["observed"]
+        self.assertEqual(observed["native_turns"], 2)
+        self.assertEqual(observed["waits"]["closed_seconds"], 600)
+        self.assertEqual(observed["receipt_span_seconds"]["total"], 14 * 60)
+        self.assertIsNone(involvement["attention"]["confirmed"]["seconds"] or None)
+        self.assertEqual(involvement["attention"]["coverage"]["requests_unknown"], 1)
+
+    def test_an_operator_silent_run_is_measured_zero_and_a_run_without_origin_evidence_is_unknown(self) -> None:
+        t0 = self.day
+        self.emit([
+            self.ev("outcome.started", "req-silent", t0, parent_intent_id="intent-silent", request_origin="automation"),
+            self.ev("human.intervention", "req-silent", t0 + dt.timedelta(minutes=1), command_id="cmd-auto", actor_origin="coordinator",
+                    parent_intent_id="intent-silent"),
+            self.ev("outcome.started", "req-blind", t0 + dt.timedelta(hours=1), parent_intent_id="intent-blind"),
+            self.ev("human.intervention", "req-blind", t0 + dt.timedelta(hours=1, minutes=1), command_id="cmd-none", parent_intent_id="intent-other"),
+        ])
+        interventions = self.involvement()["interventions"]
+        self.assertEqual((interventions["numerator"], interventions["denominator"]), (0, 1))
+        self.assertEqual((interventions["eligible_requests"], interventions["requests_unmeasured"], interventions["requests_measured_zero"]), (2, 1, 1))
+        self.assertEqual(interventions["per_measured_request"], 0.0)
+        rows = {row["request_id"]: row for row in self.involvement()["detail"]}
+        self.assertEqual(rows["intent-silent"]["interventions"], 0)
+        self.assertIsNone(rows["intent-blind"]["interventions"])
+
+    def test_no_measured_request_leaves_the_rate_unavailable(self) -> None:
+        self.emit([self.ev("outcome.started", "req-blind", self.day, parent_intent_id="intent-blind")])
+        interventions = self.involvement()["interventions"]
+        self.assertEqual((interventions["numerator"], interventions["denominator"], interventions["per_measured_request"]), (None, 0, None))
+
+    def test_one_intervention_intent_named_by_two_requests_counts_for_neither(self) -> None:
+        t0 = self.day
+        rows = self.correction(t0)
+        rows.append(self.ev("outcome.started", "req-other", t0 + dt.timedelta(hours=2), parent_intent_id="intent-o", actor_origin="coordinator"))
+        rows.append(self.ev("human.intervention", "req-other", t0 + dt.timedelta(hours=2, minutes=1), command_id="cmd-shared",
+                            actor_origin="human-authenticated", parent_intent_id="intent-r-fix", intervention_category="correction"))
+        self.emit(rows)
+        interventions = self.involvement()["interventions"]
+        self.assertEqual(interventions["numerator"], 0)
+        self.assertEqual(interventions["interventions_in_multiple_requests"], 2)
+
+    def test_involvement_lineage_and_workflow_comparison_share_one_request_population(self) -> None:
+        """The integrated read: AT04 counts the same requests (and digest) as AT02's lineage and AT03's comparison."""
+        t0 = self.day
+        rows = self.correction(t0) + self.correction(t0 + dt.timedelta(hours=3), intent="intent-s", outcome="req-second")
+        rows.append(self.ev("outcome.started", "req-blind", t0 + dt.timedelta(hours=5), parent_intent_id="intent-blind"))
+        # An outcome with no request link stays outside every request population.
+        rows.append(self.ev("outcome.disposition", "orphan", t0 + dt.timedelta(hours=6), disposition="active"))
+        self.emit(rows)
+        attention = self.evidence()
+        with outcome_quality.read_scope(self.store):
+            view = outcome_quality.feedback_view(self.store, {"version": 1}, now=self.now, attention=attention)
+        lineage, comparison, involvement = view["request_lineage"], view["workflow_comparison"], view["involvement"]
+        self.assertEqual(lineage["eligible"], 3)
+        self.assertEqual((comparison["requests"], involvement["eligible"]), (3, 3))
+        self.assertEqual({lineage["requests_digest"], comparison["requests_digest"], involvement["requests_digest"]},
+                         {lineage["requests_digest"]})
+        self.assertEqual(lineage["outcomes_without_request"]["total"], 1)
+        interventions = involvement["interventions"]
+        self.assertEqual((interventions["numerator"], interventions["denominator"], interventions["requests_unmeasured"]), (2, 2, 1))
+        self.assertEqual(interventions["eligible_requests"], interventions["denominator"] + interventions["requests_unmeasured"])
+        self.assertEqual(sum(interventions["by_category"].values()) + interventions["unknown_reason"], interventions["numerator"])
+        # Each AT03 dimension still partitions the same requests.
+        for dimension in comparison["dimensions"].values():
+            self.assertEqual(sum(dimension["groups"].values()), 3)
+
+
+class InvolvementAttentionTests(InvolvementCase):
+    def test_an_attested_matching_ten_minute_interval_counts_once(self) -> None:
+        t0 = self.day
+        self.timer(interval_id(1), t0 + dt.timedelta(minutes=2), 10)
+        rows = self.correction(t0)
+        rows += [self.bind("req-parent", t0 + dt.timedelta(minutes=20), interval_id(1)),
+                 # The same interval attested again by the operator and on a child: still one interval.
+                 self.bind("req-parent", t0 + dt.timedelta(minutes=21), interval_id(1), origin="human-authenticated"),
+                 self.bind("req-parent-c1", t0 + dt.timedelta(minutes=22), interval_id(1), intent="intent-r-fix")]
+        self.emit(rows)
+        attention = self.involvement()["attention"]
+        self.assertEqual(attention["status"], "observed")
+        self.assertEqual(attention["confirmed"], {"seconds": 600, "intervals": 1, "requests": 1})
+        self.assertEqual(attention["references"]["repeated_attestations"], 2)
+        self.assertEqual(sum(attention["references"]["rejected_by_reason"].values()), 0)
+        self.assertEqual(attention["coverage"], {"requests_with_confirmed_attention": 1, "eligible_requests": 1, "requests_unknown": 0})
+        self.assertEqual(attention["project_scope"]["intervals"], 0)
+        self.assertEqual(self.involvement()["detail"][0]["confirmed_attention_seconds"], 600)
+
+    def test_open_overlapping_cancelled_unmatched_untrusted_and_unreferenced_bindings_are_rejected(self) -> None:
+        t0 = self.day
+        at = lambda minutes: t0 + dt.timedelta(minutes=minutes)
+        overlap_a = {**attention_record(3, TIMER_PROJECT, "rework", at(30), at(45)), "event_id": interval_id(3)}
+        overlap_b = {**attention_record(4, TIMER_PROJECT, "rework", at(40), at(50)), "event_id": interval_id(4)}
+        cancelled = {**attention_record(5, TIMER_PROJECT, "rework", at(60), at(70), status="cancelled"), "event_id": interval_id(5)}
+        self.raw_ledger(overlap_a, overlap_b, cancelled)
+        self.timer(interval_id(6), at(80), 10)
+        attention_ledger.start_timer(self.project_root, self.state_root, TIMER_PROJECT, "review", now=at(100), event_id=interval_id(7))
+        rows = self.correction(t0)
+        rows += [self.bind("req-parent", at(110), interval_id(3)),                        # overlapping
+                 self.bind("req-parent", at(110), interval_id(5)),                        # cancelled
+                 self.bind("req-parent", at(110), interval_id(7)),                        # open (still running)
+                 self.bind("req-parent", at(110), interval_id(9)),                        # unmatched: no such interval
+                 self.bind("req-parent", at(110), interval_id(6), origin="agent"),        # untrusted
+                 self.bind("req-parent", at(110), interval_id(6), origin="watcher"),      # untrusted
+                 self.bind("req-parent", at(110), interval_id(6), origin=None),           # no origin: untrusted
+                 self.bind("req-parent", at(110), interval_id(6), intent=None),           # no request reference
+                 self.bind("req-parent", at(110), interval_id(6), intent="intent-elsewhere"),
+                 self.bind("req-parent", at(85), interval_id(6))]                         # attested before it stopped
+        self.emit(rows)
+        attention = self.involvement()["attention"]
+        rejected = attention["references"]["rejected_by_reason"]
+        self.assertEqual({k: v for k, v in rejected.items() if v}, {
+            "overlapping": 1, "cancelled": 1, "open": 1, "unmatched": 1, "untrusted_reference": 3, "no_request_reference": 1,
+            "unmatched_request_reference": 1, "not_contained": 1})
+        self.assertEqual(attention["confirmed"], {"seconds": 0, "intervals": 0, "requests": 0})
+        self.assertEqual(attention["coverage"]["requests_unknown"], 1)
+        # The stopped interval named only by rejected references stays at project scope.
+        self.assertEqual((attention["project_scope"]["intervals"], attention["project_scope"]["seconds"]), (1, 600))
+        self.assertEqual(attention["project_scope"]["seconds_by_project"], {TIMER_PROJECT: 600})
+
+    def test_project_only_and_overlapping_time_never_join_a_request(self) -> None:
+        t0 = self.day
+        # The interval sits inside the request's span, in the same project, with no producer reference.
+        self.timer(interval_id(11), t0 + dt.timedelta(minutes=2), 10)
+        self.emit(self.correction(t0))
+        involvement = self.involvement()
+        self.assertEqual(involvement["attention"]["confirmed"]["requests"], 0)
+        self.assertEqual(involvement["attention"]["project_scope"]["intervals"], 1)
+        self.assertIsNone(involvement["detail"][0]["confirmed_attention_seconds"])
+
+    def test_one_interval_named_for_two_requests_is_ambiguous_and_an_orphan_has_no_request(self) -> None:
+        t0 = self.day
+        self.timer(interval_id(21), t0 + dt.timedelta(minutes=2), 10)
+        rows = self.correction(t0) + self.correction(t0 + dt.timedelta(hours=3), intent="intent-s", outcome="req-second")
+        rows += [self.bind("req-parent", t0 + dt.timedelta(minutes=30), interval_id(21)),
+                 self.bind("req-second", t0 + dt.timedelta(hours=3, minutes=30), interval_id(21), intent="intent-s"),
+                 self.ev("outcome.disposition", "orphan", t0 + dt.timedelta(minutes=40), disposition="active",
+                         stopped_interval_id=interval_id(21), actor_origin="coordinator")]
+        self.emit(rows)
+        attention = self.involvement()["attention"]
+        rejected = attention["references"]["rejected_by_reason"]
+        self.assertEqual((rejected["ambiguous"], rejected["no_request"]), (2, 1))
+        self.assertEqual(attention["confirmed"]["requests"], 0)
+
+    def test_missing_ledger_evidence_stays_unknown_and_a_read_empty_ledger_is_measured(self) -> None:
+        t0 = self.day
+        self.emit(self.correction(t0) + [self.bind("req-parent", t0 + dt.timedelta(minutes=30), interval_id(31))])
+        unprovided = self.involvement(attention=None)["attention"]
+        self.assertEqual(unprovided["status"], "not_provided")
+        self.assertIsNone(unprovided["confirmed"]["seconds"])
+        self.assertIsNone(unprovided["project_scope"])
+        self.assertEqual(unprovided["references"]["rejected_by_reason"]["ledger_unavailable"], 1)
+        unreadable = self.involvement(attention={"status": "unavailable", "reason": "ledger_permissions_invalid"})["attention"]
+        self.assertEqual((unreadable["status"], unreadable["ledger"]["reason"]), ("unavailable", "ledger_permissions_invalid"))
+        measured = self.involvement()["attention"]
+        self.assertEqual(measured["status"], "observed")
+        self.assertEqual(measured["confirmed"]["seconds"], 0)
+        self.assertEqual(measured["references"]["rejected_by_reason"]["unmatched"], 1)
+        self.assertEqual(measured["coverage"]["requests_unknown"], 1)
+
+    def test_the_binding_survives_ingestion_replay_and_reads_are_stable(self) -> None:
+        t0 = self.day
+        self.timer(interval_id(41), t0 + dt.timedelta(minutes=2), 10)
+        rows = self.correction(t0) + [self.bind("req-parent", t0 + dt.timedelta(minutes=20), interval_id(41))]
+        self.emit(rows)
+        first = self.involvement()
+        self.emit(list(reversed(rows)))
+        self.assertEqual(self.involvement(), first)
+        stored = [json.loads(text) for (text,) in self.store.execute("SELECT record_json FROM outcome_events")]
+        self.assertEqual(sum(r.get("stopped_interval_id") == interval_id(41) for r in stored), 1)
+
+    def test_every_involvement_metric_is_declared_and_the_view_is_private(self) -> None:
+        import metric_catalog
+
+        t0 = self.day
+        self.timer(interval_id(51), t0 + dt.timedelta(minutes=2), 10)
+        self.emit(self.correction(t0) + [self.bind("req-parent", t0 + dt.timedelta(minutes=20), interval_id(51))])
+        involvement = self.involvement()
+        catalog = {row["metric_id"]: row for row in metric_catalog.catalog_rows()}
+        for metric_id in involvement["metric_ids"].values():
+            row = catalog[metric_id]
+            self.assertEqual(row["surface"], "machine-only")
+            self.assertTrue(row["unit"] and row["sources"] and row["derivation"].startswith("Version 1.") and row["caveats"])
+        text = json.dumps(involvement, default=str)
+        self.assertNotIn(str(self.state_root), text)
+        self.assertNotIn(str(self.receipts), text)
+        public, _local = outcomes.public_rows(self.store)
+        public_text = json.dumps(public)
+        for private in (interval_id(51), "intent-r-fix", "correction", "req-parent-c1"):
+            self.assertNotIn(private, public_text)
+
+    def test_without_the_feedback_scope_the_consumer_reads_no_bindings(self) -> None:
+        with mock.patch.object(consumer, "attention_evidence", side_effect=AssertionError("read")) as evidence:
+            view = consumer.consumer_view(self.project_root, self.root / "state", {}, now=self.now)
+        evidence.assert_not_called()
+        self.assertNotIn("feedback", view)
+        no_store = consumer.consumer_view(self.project_root, self.root / "absent", {"feedback": {"version": 1}}, now=self.now)
+        self.assertIsNone(no_store["feedback"]["involvement"])
+
+
 if __name__ == "__main__":
     unittest.main()

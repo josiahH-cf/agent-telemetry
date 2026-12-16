@@ -558,5 +558,68 @@ class AttentionAggregationTests(unittest.TestCase):
         )
 
 
+
+class RequestBindingEvidenceTests(unittest.TestCase):
+    """AT04: the consumer reads the ledger for exact request bindings without changing it or any public aggregate."""
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory(dir="/tmp")
+        base = Path(self.temporary.name)
+        self.project_root = base / "repo"
+        self.state_root = base / "state" / "agent-telemetry"
+        write_projects(self.project_root, "proj-a", "proj-b")
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def write_ledger(self, lines: list[str]) -> Path:
+        self.state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = self.state_root / attention.LEDGER_FILE
+        path.write_text("".join(lines), encoding="utf-8")
+        path.chmod(0o600)
+        return path
+
+    def test_bindings_see_the_ledger_parser_intervals_and_name_each_exclusion(self) -> None:
+        import consumer
+
+        path = self.write_ledger([
+            line(ledger_record(10, "proj-a", "plan", instant(20, 0), instant(20, 0, 10))),
+            line(ledger_record(11, "proj-a", "guide", instant(20, 1), instant(20, 1, 5), "cancelled")),
+            line(ledger_record(16, "proj-a", "direct", instant(20, 4), instant(20, 4, 30))),
+            line(ledger_record(17, "proj-b", "guide", instant(20, 4, 20), instant(20, 4, 40))),
+            line(ledger_record(18, "proj-a", "plan", instant(20, 5), instant(20, 5, 5))),
+            line(ledger_record(18, "proj-a", "plan", instant(20, 5), instant(20, 5, 5))),
+            line(ledger_record(19, "not-public", "plan", instant(20, 6), instant(20, 6, 5))),
+        ])
+        attention.start_timer(self.project_root, self.state_root, "proj-a", "review", now=instant(21), event_id=event(30))
+        before = path.read_bytes()
+        parsed = attention.parse_ledger(self.state_root, {"proj-a", "proj-b"}, now=instant(22))
+        rows_before = attention.aggregate_attention_days(parsed.intervals)
+
+        evidence = consumer.attention_evidence(self.project_root, self.state_root, instant(22))
+
+        self.assertEqual(evidence["status"], "read")
+        self.assertEqual(set(evidence["intervals"]), {item.event_id for item in parsed.intervals})
+        self.assertEqual(evidence["intervals"][event(10)]["seconds"], 600)
+        self.assertEqual(evidence["excluded"], {event(11): "cancelled", event(16): "overlapping", event(17): "overlapping",
+                                                event(18): "invalid_interval", event(19): "invalid_interval"})
+        self.assertEqual(evidence["active_event_id"], event(30))
+        # Read-only: the ledger bytes, the active timer and the public aggregates are unchanged.
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(attention.timer_status(self.state_root, now=instant(22))["status"], "active")
+        again = attention.parse_ledger(self.state_root, {"proj-a", "proj-b"}, now=instant(22))
+        self.assertEqual(attention.aggregate_attention_days(again.intervals), rows_before)
+
+    def test_a_missing_ledger_is_an_empty_read_and_an_unsafe_one_is_unavailable(self) -> None:
+        import consumer
+
+        empty = consumer.attention_evidence(self.project_root, self.state_root, instant(22))
+        self.assertEqual((empty["status"], empty["intervals"], empty["excluded"], empty["active_event_id"]), ("read", {}, {}, None))
+        path = self.write_ledger([line(ledger_record(10, "proj-a", "plan", instant(20, 0), instant(20, 0, 10)))])
+        path.chmod(0o644)
+        unsafe = consumer.attention_evidence(self.project_root, self.state_root, instant(22))
+        self.assertEqual(unsafe, {"status": "unavailable", "reason": "ledger_permissions_invalid"})
+
+
 if __name__ == "__main__":
     unittest.main()
