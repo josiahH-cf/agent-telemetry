@@ -11,6 +11,7 @@ from pathlib import Path
 
 import observatory
 import outcomes
+from tests import consumer_fixture  # noqa: F401  installs the live-state guard
 
 UTC = dt.timezone.utc
 NOW = dt.datetime(2026, 9, 9, 1, 0, tzinfo=UTC)
@@ -353,7 +354,7 @@ class OutcomeReceiptTests(unittest.TestCase):
         outcomes.ingest_receipt_roots(self.store, self.config, NOW)
         observations = self.store.execute("SELECT vendor, session_id, model, input_tokens, output_tokens FROM usage_observations ORDER BY timestamp_utc").fetchall()
         self.assertEqual([(o["vendor"], o["session_id"], o["model"]) for o in observations], [("cursor", "cursor-session-1", "claude-sonnet-5")] * 2)
-        registry = observatory.normalize_registry({"observatory": {"registry_paths": []}}, Path(__file__).resolve().parents[1], "salt")
+        registry = observatory.normalize_registry({"cache_root": str(self.root / "state"), "observatory": {"registry_paths": []}}, Path(__file__).resolve().parents[1], "salt")
         observatory.regenerate_derived(self.store, registry, "salt", {"models": {"claude-sonnet-5": {"vendor": "anthropic", "input": 3.0, "output": 15.0}}}, NOW)
         session = self.store.execute("SELECT vendor, host_os, cost_usd, unpriced_tokens, tokens_json FROM sessions WHERE session_id='cursor-session-1'").fetchone()
         self.assertEqual(session["vendor"], "cursor")

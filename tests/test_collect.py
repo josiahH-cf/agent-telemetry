@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 import collect
+from tests.consumer_fixture import LiveStateGuardTests  # noqa: F401  installs the live-state guard; discovery runs its tests here
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -409,7 +410,8 @@ class HistoryAndPrivacyTests(unittest.TestCase):
             prior = collect.default_daily("2026-08-01", "2026-08-01T12:00:00+00:00")
             first = self.minimal_snapshot("2026-08-01", {"2026-08-01": prior})
             collect.write_outputs(first, root)
-            config = {"default_timeout_seconds": 1, "sources": {name: {"enabled": False, "root": "<DISABLED>"} for name in collect.SOURCE_NAMES}}
+            config = {"default_timeout_seconds": 1, "cache_root": str(root / "state"),
+                      "sources": {name: {"enabled": False, "root": "<DISABLED>"} for name in collect.SOURCE_NAMES}}
             snapshot, _results = collect.collect_snapshot(config, dt.datetime(2026, 8, 2, tzinfo=UTC))
             collect.write_outputs(snapshot, root)
             self.assertEqual(snapshot["collection"]["sources_enabled"], 0)

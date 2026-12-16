@@ -5,17 +5,28 @@ start commit's modules can build the same store and record the expected consumer
 Every value is synthetic. The store holds managed sessions with one event duplicated across
 two files, one event id under two session ids, one row without a day and one session that
 spans days, plus forecast observations so forecasting reads the managed-session map too.
+
+Rule for every test (AT09): give each collector, observatory, stability or tool call an explicit temporary
+state root (``cache_root`` in its config, ``--state-root``, or ``AGENT_TELEMETRY_STATE_DIR`` for a subprocess)
+and never let it fall back to ``~/.local/state/agent-telemetry``. Importing this module installs a guard for the
+whole run that fails, by name, any test that resolves or opens that real default root.
 """
 
 from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import functools
 import hashlib
+import importlib
 import io
 import json
+import os
+import pathlib
 import sqlite3
+import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -347,3 +358,335 @@ class FixtureStore(unittest.TestCase):
                 connection.execute(sql, params)
         finally:
             connection.close()
+
+
+# --- Live collector state guard (AT09) -------------------------------------------------------------------------
+# The real default state roots are fixed from this process's environment when the guard installs, so the guard
+# works whether or not the caller isolated HOME. Three layers share one report: every ``Path.home()`` call in the
+# modules below (each is a default-root resolution), the three resolver functions (their XDG_STATE_HOME and
+# AGENT_TELEMETRY_STATE_DIR branches too), and an audit hook that blocks any open or write under a real root reached
+# some other way. A violation raises at once, so nothing under the root is touched, and the test's last cleanup fails
+# it by name if production code swallowed the error.
+
+_STATE_ROOT_SOURCES = tuple(os.sep + os.path.join(*name.split("/")) for name in (
+    "collect.py", "observatory.py", "stability.py", "tools/attention.py", "tools/consumer_profile.py"))
+_STATE_ROOT_FUNCTIONS = (("observatory", "configured_state_root"), ("tools.attention", "default_state_root"),
+                         ("tools.consumer_profile", "default_state_root"))
+_AUDITED_EVENTS = frozenset({
+    "open", "os.mkdir", "os.rename", "os.remove", "os.rmdir", "os.listdir", "os.scandir", "os.chmod", "os.chown",
+    "os.utime", "os.truncate", "os.link", "os.symlink", "os.chdir", "shutil.copyfile", "shutil.copytree",
+    "shutil.move", "shutil.rmtree", "sqlite3.connect"})
+_TWO_PATH_EVENTS = frozenset({"os.rename", "os.link", "os.symlink", "shutil.copyfile", "shutil.copytree", "shutil.move"})
+_TESTS_DIR = os.path.dirname(os.path.realpath(__file__))
+_LIVE_ROOTS: set[str] = set()
+_RUNNING: list[unittest.TestCase] = []
+_VIOLATIONS: dict[str, list[str]] = {}
+_AUDITING = threading.local()
+
+
+class LiveStateRootError(AssertionError):
+    """A test resolved or opened the collector's real default state root."""
+
+
+def _normal(path: object) -> str:
+    return os.path.realpath(os.path.abspath(os.path.expanduser(os.fsdecode(path))))  # type: ignore[arg-type]
+
+
+def _default_roots() -> set[str]:
+    """Every root the collector or its tools would use outside a test, from this process's environment."""
+    homes = {os.path.expanduser("~")}
+    with contextlib.suppress(ImportError, KeyError, OSError):
+        import pwd
+
+        homes.add(pwd.getpwuid(os.getuid()).pw_dir)  # the account's own home, even when HOME points elsewhere
+    roots = {os.path.join(home, ".local", "state", "agent-telemetry") for home in homes if home and home != "~"}
+    if os.environ.get("XDG_STATE_HOME"):
+        roots.add(os.path.join(os.environ["XDG_STATE_HOME"], "agent-telemetry"))
+    if os.environ.get("AGENT_TELEMETRY_STATE_DIR"):
+        roots.add(os.environ["AGENT_TELEMETRY_STATE_DIR"])
+    return {_normal(root) for root in roots}
+
+
+def _live_entry(value: object) -> str | None:
+    """The entry under a real root that ``value`` names, or None. File descriptors were checked when opened."""
+    if not isinstance(value, (str, bytes, os.PathLike)):
+        return None
+    text = os.fsdecode(value)
+    if text.startswith("file:"):
+        text = text[5:].split("?", 1)[0]
+    if text in ("", ":memory:"):
+        return None
+    path = _normal(text)
+    for root in _LIVE_ROOTS:
+        if path == root or path.startswith(root + os.sep):
+            return os.path.relpath(path, root)
+    return None
+
+
+def _name_from_stack() -> str:
+    """The innermost test, test class or test module on the stack; else the running test (another thread)."""
+    frame = sys._getframe(2)
+    while frame is not None:
+        local = frame.f_locals
+        owner = local.get("self", local.get("cls"))
+        if isinstance(owner, unittest.TestCase):
+            return owner.id()
+        if isinstance(owner, type) and issubclass(owner, unittest.TestCase):
+            return f"{owner.__module__}.{owner.__qualname__}"
+        if frame.f_code.co_name == "<module>" and os.path.dirname(os.path.realpath(frame.f_code.co_filename)) == _TESTS_DIR:
+            return str(frame.f_globals.get("__name__"))
+        frame = frame.f_back
+    return _RUNNING[-1].id() if _RUNNING else "a test outside any running test"
+
+
+def _message(name: str, sites: list[str]) -> str:
+    return (f"{name} resolved or opened the real default collector state root ({'; '.join(sites)}). Give the test an "
+            "explicit temporary state root: cache_root in its config, --state-root, or AGENT_TELEMETRY_STATE_DIR.")
+
+
+def _violation(site: str) -> None:
+    name = _name_from_stack()
+    _VIOLATIONS.setdefault(name, []).append(site)
+    raise LiveStateRootError(_message(name, [site]))
+
+
+def _guarded_home(cls: type[Path]) -> Path:
+    home = _ORIGINAL_HOME.__func__(cls)
+    caller = sys._getframe(1)
+    filename = caller.f_code.co_filename
+    if filename.endswith(_STATE_ROOT_SOURCES) and _normal(home / ".local" / "state" / "agent-telemetry") in _LIVE_ROOTS:
+        source = next(name for name in _STATE_ROOT_SOURCES if filename.endswith(name)).lstrip(os.sep)
+        _violation(f"{source.replace(os.sep, '/')}:{caller.f_lineno} {caller.f_code.co_name}")
+    return home
+
+
+def _guard_function(module_name: str, attribute: str) -> None:
+    try:
+        module = importlib.import_module(module_name)
+    except ImportError:
+        return
+    original = getattr(module, attribute, None)
+    if original is None or getattr(original, "live_state_guard", False):
+        return
+
+    @functools.wraps(original)
+    def guarded(*args: object, **kwargs: object) -> Path:
+        root = original(*args, **kwargs)
+        if _normal(root) in _LIVE_ROOTS:
+            _violation(f"{module_name}.{attribute}")
+        return root
+
+    guarded.live_state_guard = True  # type: ignore[attr-defined]
+    setattr(module, attribute, guarded)
+
+
+def _audit(event: str, args: tuple[object, ...]) -> None:
+    if event not in _AUDITED_EVENTS or not _LIVE_ROOTS or getattr(_AUDITING, "busy", False):
+        return
+    _AUDITING.busy = True
+    try:
+        for value in args[:2] if event in _TWO_PATH_EVENTS else args[:1]:
+            entry = _live_entry(value)
+            if entry is not None:
+                _violation(f"{event} {entry}")
+    finally:
+        _AUDITING.busy = False
+
+
+def _report(test: unittest.TestCase) -> None:
+    """Last cleanup of every test: fail it by name for a violation that production code swallowed."""
+    name = test.id()
+    sites = _VIOLATIONS.pop(name, [])
+    for key in [key for key in _VIOLATIONS if name.startswith(key + ".")]:  # its class or module fixtures
+        sites += [f"{site} in {key} fixtures" for site in _VIOLATIONS.pop(key)]
+    if not sites:
+        return
+    result = getattr(getattr(test, "_outcome", None), "result", None)
+    reported = [*getattr(result, "failures", ()), *getattr(result, "errors", ())]
+    if any((case.test_case if isinstance(case, unittest.case._SubTest) else case) is test and LiveStateRootError.__name__ in text for case, text in reported):
+        return
+    raise LiveStateRootError(_message(name, sites))
+
+
+def _guarded_run(self: unittest.TestCase, result: unittest.TestResult | None = None) -> unittest.TestResult | None:
+    self.addCleanup(_report, self)  # registered first, so it runs after the test's own cleanups
+    _RUNNING.append(self)
+    try:
+        return _ORIGINAL_RUN(self, result)
+    finally:
+        _RUNNING.pop()
+
+
+_guarded_run.live_state_guard = True  # type: ignore[attr-defined]
+_ORIGINAL_HOME = pathlib.Path.__dict__["home"]
+_ORIGINAL_RUN = unittest.TestCase.run
+
+
+@contextlib.contextmanager
+def watched(root: Path):
+    """Treat ``root`` as a real default state root for the guard's own tests."""
+    added = _normal(root) not in _LIVE_ROOTS
+    _LIVE_ROOTS.add(_normal(root))
+    try:
+        yield
+    finally:
+        if added:
+            _LIVE_ROOTS.discard(_normal(root))
+
+
+def install_live_state_guard() -> None:
+    """Idempotent; the first import of this module installs it for the whole process."""
+    if getattr(unittest.TestCase.run, "live_state_guard", False):
+        return
+    _LIVE_ROOTS.update(_default_roots())
+    for module_name, attribute in _STATE_ROOT_FUNCTIONS:
+        _guard_function(module_name, attribute)
+    pathlib.Path.home = classmethod(_guarded_home)  # type: ignore[method-assign,assignment]
+    unittest.TestCase.run = _guarded_run  # type: ignore[method-assign]
+    sys.addaudithook(_audit)
+
+
+install_live_state_guard()
+
+
+class LiveStateGuardTests(unittest.TestCase):
+    """The guard's own tests. Each case runs as an inner test against a temporary stand-in for the real root."""
+
+    def inner(self, name: str, body, *, environment: dict[str, str] | None = None, watch: tuple[str, ...] = ()):
+        """Run ``body(test, home)`` as test ``name`` with HOME at a watched stand-in root; returns (result, test, home)."""
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary) / "home"
+            roots = [home / ".local" / "state" / "agent-telemetry", *(Path(temporary) / item for item in watch)]
+            for root in roots:
+                root.mkdir(parents=True)
+                (root / "SENTINEL").write_text("live\n", encoding="utf-8")
+            case = type(name, (unittest.TestCase,), {"test_leak": lambda test: body(test, home)})("test_leak")
+            result = unittest.TestResult()
+            values = {key: value for key, value in os.environ.items() if key not in {"XDG_STATE_HOME", "AGENT_TELEMETRY_STATE_DIR"}}
+            values.update({"HOME": str(home)}, **{key: value.format(base=temporary) for key, value in (environment or {}).items()})
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(os.environ, values, clear=True))
+                for root in roots:
+                    stack.enter_context(watched(root))
+                case.run(result)
+            for root in roots:  # nothing created, nothing rewritten
+                self.assertEqual([path.name for path in root.iterdir()], ["SENTINEL"])
+                self.assertEqual((root / "SENTINEL").read_text(encoding="utf-8"), "live\n")
+            for _case, text in result.failures:
+                self.assertNotIn(temporary, text.splitlines()[-1])  # the message never echoes the root's path
+        return result, case, home
+
+    def assertFailsByName(self, result: unittest.TestResult, case: unittest.TestCase, site: str) -> None:
+        self.assertEqual(result.errors, [])
+        self.assertEqual(len(result.failures), 1, result.failures)
+        failed, text = result.failures[0]
+        self.assertIs(failed, case)
+        self.assertIn(f"{case.id()} resolved or opened the real default collector state root", text)
+        self.assertIn(site, text)
+
+    def test_the_guard_watches_this_process_default_roots(self) -> None:
+        self.assertIn(_normal(Path(os.path.expanduser("~")) / ".local" / "state" / "agent-telemetry"), _LIVE_ROOTS)
+        self.assertTrue(getattr(unittest.TestCase.run, "live_state_guard", False))
+        import observatory
+        from tools import attention, consumer_profile
+
+        for function in (observatory.configured_state_root, attention.default_state_root, consumer_profile.default_state_root):
+            self.assertTrue(getattr(function, "live_state_guard", False), function.__name__)
+
+    def test_each_python_resolution_of_the_default_root_fails_its_test_by_name(self) -> None:
+        import collect
+        import observatory
+        import stability
+        from tools import attention, consumer_profile
+
+        def snapshot(test, home):
+            sources = {name: {"enabled": False, "root": "<DISABLED>"} for name in collect.SOURCE_NAMES}
+            collect.collect_snapshot({"default_timeout_seconds": 1, "sources": sources}, NOW)
+
+        def collector_main(test, home):  # collect.main swallows the error and returns 2; the cleanup still fails the test
+            settings = home.parent / "sources.json"
+            settings.write_text(json.dumps({"sources": {}}), encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                test.assertEqual(collect.main(["--config", str(settings), "--check"]), 2)
+
+        def explicit_live_cache_root(test, home):
+            observatory.configured_state_root({"cache_root": str(home / ".local" / "state" / "agent-telemetry")})
+
+        def opened(test, home):
+            with open(home / ".local" / "state" / "agent-telemetry" / "collect.lock", "a+", encoding="utf-8"):
+                pass
+
+        cases = [
+            ("CollectSnapshot", snapshot, {}, (), "collect.py:", "collect_snapshot"),
+            ("CollectMain", collector_main, {}, (), "collect.py:", " main"),
+            ("ObservatoryRoot", lambda test, home: observatory.configured_state_root({}), {}, (), "observatory.py:", "configured_state_root"),
+            ("ObservatoryLiveCacheRoot", explicit_live_cache_root, {}, (), "observatory.configured_state_root", ""),
+            ("StabilityFreshness", lambda test, home: stability.main(["--fresh-within-minutes", "5"]), {}, (), "stability.py:", " main"),
+            ("AttentionHome", lambda test, home: attention.default_state_root(), {}, (), "tools/attention.py:", "default_state_root"),
+            ("AttentionXdg", lambda test, home: attention.default_state_root(), {"XDG_STATE_HOME": "{base}/xdg"}, ("xdg/agent-telemetry",),
+             "tools.attention.default_state_root", ""),
+            ("AttentionOverride", lambda test, home: attention.default_state_root(), {"AGENT_TELEMETRY_STATE_DIR": "{base}/override"}, ("override",),
+             "tools.attention.default_state_root", ""),
+            ("ConsumerProfileHome", lambda test, home: consumer_profile.default_state_root(), {}, (), "tools/consumer_profile.py:", "default_state_root"),
+            ("ConsumerProfileXdg", lambda test, home: consumer_profile.default_state_root(), {"XDG_STATE_HOME": "{base}/xdg"}, ("xdg/agent-telemetry",),
+             "tools.consumer_profile.default_state_root", ""),
+            ("OpenUnderRoot", opened, {}, (), "open collect.lock", ""),
+        ]
+        for name, body, environment, watch, site, function in cases:
+            with self.subTest(name):
+                result, case, _home = self.inner(f"Leaky{name}Test", body, environment=environment, watch=watch)
+                self.assertFailsByName(result, case, site)
+                self.assertIn(function, result.failures[0][1])
+
+    def test_a_swallowed_resolution_still_fails_the_test(self) -> None:
+        import observatory
+
+        def swallowed(test, home):
+            with contextlib.suppress(Exception):
+                observatory.configured_state_root({})
+
+        result, case, _home = self.inner("SwallowedTest", swallowed)
+        self.assertFailsByName(result, case, "observatory.py:")
+
+    def test_a_resolution_in_class_setup_names_the_class(self) -> None:
+        import observatory
+
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            root = home / ".local" / "state" / "agent-telemetry"
+            root.mkdir(parents=True)
+
+            class FixtureLeakTest(unittest.TestCase):
+                @classmethod
+                def setUpClass(cls) -> None:
+                    with contextlib.suppress(Exception):
+                        observatory.configured_state_root({})
+
+                def test_leak(self) -> None:
+                    pass
+
+            result = unittest.TestResult()
+            with mock.patch.dict(os.environ, {"HOME": str(home)}), watched(root):
+                unittest.TestSuite([FixtureLeakTest("test_leak")]).run(result)
+            self.assertEqual(list(root.iterdir()), [])
+        self.assertEqual(len(result.failures), 1, result.failures)
+        fixture_class = f"{FixtureLeakTest.__module__}.{FixtureLeakTest.__qualname__}"
+        self.assertIn(f"{fixture_class}.test_leak resolved or opened the real default", result.failures[0][1])
+        self.assertIn("observatory.py:", result.failures[0][1])
+        self.assertIn(f"configured_state_root in {fixture_class} fixtures", result.failures[0][1])
+
+    def test_an_isolated_test_passes(self) -> None:
+        import observatory
+        from tools import attention
+
+        def isolated(test, home):
+            with tempfile.TemporaryDirectory() as other:
+                test.assertEqual(observatory.configured_state_root({"cache_root": other}), Path(other))
+                with mock.patch.dict(os.environ, {"AGENT_TELEMETRY_STATE_DIR": other}):
+                    test.assertEqual(attention.default_state_root(), Path(other))
+                with mock.patch.dict(os.environ, {"HOME": other}):
+                    test.assertEqual(observatory.configured_state_root({}), Path(other) / ".local" / "state" / "agent-telemetry")
+                test.assertEqual(Path.home(), home)  # a test's own Path.home() is not a state-root resolution
+
+        result, _case, _home = self.inner("IsolatedTest", isolated)
+        self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
