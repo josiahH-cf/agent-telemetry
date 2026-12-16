@@ -1238,42 +1238,72 @@ AT07 claim becomes a `measurement/` finding with
 ### Recovery
 
 A finding's `recovery_check` records its baseline: generation run, affected
-count, denominator, window, `as_of`, definitions and `scope`. The `scope`
-keeps each affected project, producer and workflow (for receipt-root causes,
-each affected root) with its own baseline denominator, at most 64 keys per
-dimension, plus `omitted_keys`. Send the check back unchanged in
-`findings.recovery_checks`. A check without a valid `scope` is `rejected`
-(`invalid_baseline_scope`). Each check then returns one of `recovered`,
-`persists`, `not_demonstrated`, `incompatible` or `rejected`:
+count, denominator, window, `as_of`, definitions and `scope`. For an outcome
+cause (a missing, conflicting or never-emitted delivery link, or a failed
+delivery) the `scope` keeps each affected (project, producer, workflow)
+combination in `combinations`, each with its own baseline `denominator` and
+the fields it matches as a class (`classes`), at most 24 combinations, plus
+`omitted_combinations`. It also keeps each affected project, producer and
+workflow on its own (at most 64 keys per dimension, plus `omitted_keys`) as
+description. For a receipt-root cause the `scope` keeps each affected root.
+Send the check back unchanged in `findings.recovery_checks`. A check without
+a valid `scope` is `rejected` (`invalid_baseline_scope`). Each check then
+returns one of `recovered`, `persists`, `not_demonstrated`, `incompatible` or
+`rejected`:
 
-- `incompatible`: the definition versions, time zone or filters differ.
+- `incompatible`: the definition versions, time zone or filters differ. A
+  check returned before rules version 2 (AT10, 2026-12-16) reads
+  `definitions_changed` here and is never re-judged under the new rule.
 - `persists`: the cause is present in this read. For rejected receipts, a
-  rejection after the baseline.
+  rejection after the baseline in any receipt root of this read.
 - `not_demonstrated`: one of these reasons applies:
   - the read is not healthy (`feedback_status:<status>`)
   - the generation is not later than the baseline's
   - the window starts before the baseline window's end, or the cutoff is not
     later
-  - the baseline scope omitted keys, so equivalence cannot be checked inside
-    each (`scope_not_bounded`)
+  - an outcome cause's scope records no combinations
+    (`scope_combinations_missing`)
+  - the baseline scope omitted combinations or keys, so equivalence cannot be
+    checked inside each (`scope_not_bounded`)
   - the denominator is below
     `max(5, ceil(baseline denominator × 0.5 × dates / baseline dates))`, or
-    any affected scope key is below `max(1, ceil(its baseline denominator ×
-    0.5 × dates / baseline dates))` (`coverage_not_equivalent`, with each
-    short key in `scope_shortfall`)
+    any affected combination (for receipt-root causes, any affected root) is
+    below `max(1, ceil(its baseline denominator × 0.5 × dates / baseline
+    dates))` (`coverage_not_equivalent`, with each short combination in
+    `scope_shortfall`: at most 10 rows plus `scope_shortfall_omitted`)
 - `recovered`: only when none of the above applies.
 
+`incompatible`, `counters_reset`, `scope_combinations_missing` and
+`scope_not_bounded` carry `next_step`: compare a new baseline, that is, read
+the findings again and send the check that read returns with a later,
+non-overlapping window.
+
 A newer generation with an empty window is therefore `not_demonstrated`. It is
-never a recovery. Neither is a later window in which only unaffected projects
-worked: if every missing link was in one project and that project is silent
-later, the total can be met while `scope_shortfall` names the silent project.
+never a recovery. Neither is a later window in which the affected combination
+is silent while other work goes on: if every missing link was proj-b ×
+def-impl, a later window in which proj-b runs only def-other and proj-a runs
+only def-impl meets each project and workflow on its own, but
+`scope_shortfall` names the silent combination proj-b × obsidian-agent ×
+def-impl with denominator 0.
+
+`unattributed`, `declared_invalid`, `multiple` and (for producers) `unknown`
+name a classification, not a project, producer or workflow. A combination
+holding one is matched only by items given that same classification, never by
+an identifier spelled the same way. Two different free-text labels are both
+`declared_invalid`, so one can stand in for the other; every combination
+matched by class is therefore listed in `matched_by_class` with its later
+denominator, and the free text itself is never returned.
 
 Rejected receipts recover on their own counters, not the read window. Only
-lines read and rejected after the baseline count. Recovery needs at least
-`max(5, baseline affected)` new lines in total, at least one new line from
-every affected root, and no new rejection. A scan that reads nothing is
-`coverage_not_equivalent`, and counters below the baseline (a rebuilt store)
-are `counters_reset`.
+lines read and rejected after the baseline count. A rejection after the
+baseline in any receipt root of the later read, including one clean or absent
+at the baseline (its baseline is 0), `persists` with its count
+(`current_affected`, and per root in `new_rejections_by_root`). Recovery needs
+at least `max(5, baseline affected)` new lines in total from the affected
+roots, at least one new line from every affected root, and no new rejection
+anywhere. A scan that reads nothing is `coverage_not_equivalent`, and a
+recorded root whose counters are below the baseline (a rebuilt store) is
+`counters_reset`.
 
 A producer version change is reported as
 `source_versions_changed`. It does not by itself block recovery, because that
@@ -1285,7 +1315,8 @@ keep their recorded state in any re-read of the baseline window.
 
 Synthetic receipts in project `proj-a` include three started implementation
 outcomes with no delivery link and three delivered ones. Project `proj-b` has
-two of each. The read returns one cause, not two per-project recommendations:
+two of each. All of them come from producer `obsidian-agent` with workflow
+`def-impl`. The read returns one cause, not two per-project recommendations:
 
 ```json
 {"status": "findings", "actionable": 1,
@@ -1300,7 +1331,13 @@ two of each. The read returns one cause, not two per-project recommendations:
    "recovery_check": {"version": 1, "cause_key": "c1:oa_join/missing_delivery_link",
                       "baseline": {"generation_run_id": 1, "affected": 5, "denominator": 10, "local_dates": 28,
                                    "scope": {"projects": {"proj-a": 6, "proj-b": 4}, "producers": {"obsidian-agent": 10},
-                                             "workflows": {"def-impl": 10}, "omitted_keys": 0}}}}]}
+                                             "workflows": {"def-impl": 10}, "omitted_keys": 0,
+                                             "combinations": [
+                                               {"project": "proj-a", "producer": "obsidian-agent", "workflow": "def-impl",
+                                                "classes": [], "denominator": 6},
+                                               {"project": "proj-b", "producer": "obsidian-agent", "workflow": "def-impl",
+                                                "classes": [], "denominator": 4}],
+                                             "omitted_combinations": 0}}}}]}
 ```
 
 A later read must meet all of these conditions to return `recovered`:
@@ -1309,8 +1346,10 @@ A later read must meet all of these conditions to return `recovered`:
 - its window starts at or after the baseline window's end
 - its status is `current`
 - it has at least 5 starts
-- at least 3 of them in `proj-a` and 2 in `proj-b` (half of each project's
-  baseline denominator for a window of the same length)
+- at least 3 of them in `proj-a` × `obsidian-agent` × `def-impl` and 2 in
+  `proj-b` × `obsidian-agent` × `def-impl` (half of each combination's
+  baseline denominator for a window of the same length); `def-impl` work
+  elsewhere, or other workflows in `proj-b`, never stands in for it
 - it has no start without a delivery link
 
 The `FindingsRecoveryTests` and `FindingsContractTests` in

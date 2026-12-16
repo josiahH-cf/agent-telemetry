@@ -1,5 +1,37 @@
 # Stability pass findings and retention report
 
+## AT10 — Findings recovery across receipt roots and combinations (2026-12-16)
+
+- **As found:** a recovery check could read `recovered` while its cause
+  persisted. Rejected receipts after the baseline were summed only over the
+  roots already rejecting at the baseline, so with 3 rejections in one root
+  and 4 new ones in a second root the read listed 7 of 29 rejected and still
+  returned `recovered` (T30). Outcome causes were judged per project,
+  producer and workflow on their own, so a baseline whose missing links were
+  all proj-b × def-impl recovered when proj-b later ran only def-other and
+  proj-a ran only def-impl (T31). Every free-text label folded into one
+  `declared_invalid` key.
+- **Repair:** findings rules version 2. New rejections count in every receipt
+  root of the later read, a root outside the baseline counting from 0; any
+  one `persists` with its count. A recorded root below its baseline still
+  reads `counters_reset`, and the coverage rule over the affected roots is
+  unchanged. Outcome causes record up to 24 affected (project, producer,
+  workflow) combinations, each with its baseline denominator, and each must
+  reach its share in the later read; a short one is named in
+  `scope_shortfall`, and more than 24 read `scope_not_bounded`.
+  Classifications (`unattributed`, `declared_invalid`, `multiple`, `unknown`)
+  match only as that class and are listed in `matched_by_class`; free text is
+  never echoed.
+- **Compatibility:** a version 1 check reads `incompatible`
+  (`definitions_changed`), and an outcome check without combinations reads
+  `not_demonstrated` (`scope_combinations_missing`); both carry `next_step`:
+  compare a new baseline. Recovery speaks only about later requests and never
+  reclassifies earlier ones. Without `findings`, the feedback response and the
+  default read are unchanged.
+- **Rollback:** revert the AT10 commit forward on current main. Checks issued
+  under rules version 2 then read `definitions_changed` against the reverted
+  reader, never a silent re-judgement.
+
 ## AT08 — Actionable findings returned to OA reviews (2026-12-16)
 
 - **As found:** each AT01–AT07 section counted its own symptoms. A missing
@@ -19,12 +51,14 @@
     - a later window that does not overlap the baseline
     - the same definitions and scope
     - an equivalent denominator in total and inside every affected
-      project, producer, workflow and receipt root (the baseline `scope`)
+      (project, producer, workflow) combination or receipt root (the
+      baseline `scope`; per combination since AT10, above)
   - A newer empty generation therefore cannot clear a finding, and neither
     can a later window in which only unaffected projects worked.
   - Rejected receipts are counted cumulatively per receipt root. A scan
     that reads nothing neither clears nor recovers them; recovery needs
-    new receipts from every affected root and no new rejection.
+    new receipts from every affected root and no new rejection in any root
+    (since AT10, above).
   - When a producer has linked an outcome kind in any receipt visible at
     `as_of`, starts of that kind that stop joining are an actionable join
     finding. A gap that covers every start is `insufficient`, never

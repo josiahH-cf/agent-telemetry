@@ -4708,21 +4708,39 @@ FINDINGS_FIELDS = frozenset({'version', 'recovery_checks', 'limit'})
 FINDINGS_LIMIT = 20
 FINDINGS_MAX_CHECKS = 20
 FINDINGS_RULES = {
-    'version': 1, 'min_affected': 2, 'min_eligible': 5, 'recovery_min_denominator_share': 0.5,
+    # Version 2 (AT10): rejections after the baseline count in every receipt root, and outcome causes recover per affected
+    # (project, producer, workflow) combination. A version-1 check reads as definitions_changed, never re-judged.
+    'version': 2, 'min_affected': 2, 'min_eligible': 5, 'recovery_min_denominator_share': 0.5,
     'severity_share': {'high': 0.5, 'medium': 0.2}, 'group_rows': 10, 'sample_ids': 5,
     'basis': 'a cause is actionable when at least min_affected items show it (one unavailable receipt root suffices); severity is the affected share of the cause\'s own '
              'denominator (high >= 0.5, medium >= 0.2, else low), capped at medium for absence evidence and low for unanswered reviews',
-    'recovery_scope': 'recovery is judged inside the cause\'s affected scope: the baseline keeps each affected project, producer, workflow '
-                      'and receipt root with its own baseline denominator, and each must reach the required share of it in the later read, '
-                      'as must the total',
+    'recovery_scope': 'recovery is judged inside the cause\'s affected scope: for an outcome cause the baseline keeps each affected '
+                      '(project, producer, workflow) combination with its own baseline denominator (at most scope_combinations; more '
+                      'is scope_not_bounded), and each must reach the required share of it in the later read, as must the total; for a '
+                      'receipt-root cause each affected root must be read again',
+    'scope_combinations': 24,
+    'class_match_basis': 'unattributed, declared_invalid, multiple and unknown name a classification, not a project, producer or '
+                         'workflow; a combination holding one matches only items given that same classification (never an identifier '
+                         'that happens to be spelled the same), is listed in matched_by_class, and its free text is never echoed',
     'count_basis': 'a finding\'s count and denominator describe one population: a comparison regression is the after-side shortfall (or '
                    'excess) against the before-side rate on the after-side denominator, and a coverage change is the after-side difference '
                    'from the before-side coverage; neither is floored to a minimum or exceeds its denominator',
     'rejection_basis': 'rejected receipts are counted cumulatively per receipt root since it was configured, against every receipt line it '
-                       'read; recovery counts only rejections and reads after the baseline, so a scan that reads nothing clears and shows nothing',
+                       'read; recovery counts only rejections and reads after the baseline, so a scan that reads nothing clears and shows nothing; '
+                       'a rejection after the baseline in any receipt root of the later read persists, a root outside the baseline '
+                       'counting from 0',
 }
 FINDINGS_SCOPE_DIMENSIONS = ('projects', 'producers', 'workflows', 'roots', 'roots_read', 'roots_rejected')
 FINDINGS_SCOPE_KEYS = 64
+FINDINGS_SCOPE_COMBINATIONS = FINDINGS_RULES['scope_combinations']
+FINDINGS_COMBINATION_FIELDS = ('project', 'producer', 'workflow')
+# Labels that name a classification rather than a declared identifier; matched only as that class.
+FINDINGS_CLASS_LABELS = ('unattributed', 'declared_invalid', 'multiple', 'unknown')
+# Outcome causes whose recovery is judged per affected (project, producer, workflow) combination.
+FINDINGS_COMBINATION_CAUSES = frozenset({'oa_join/missing_delivery_link', 'oa_join/conflicting_delivery_link',
+                                         'oa_join/delivery_link_not_emitted_for_kind', 'delivery/failed'})
+FINDINGS_NEXT_STEP = ('compare a new baseline: read the findings again, then send the recovery_check that read returns with a later, '
+                      'non-overlapping window')
 # A declared label that is not a bounded identifier is never echoed; it is grouped under this classification instead.
 FINDINGS_INVALID_LABEL = 'declared_invalid'
 FINDINGS_BOUNDARIES = ('emission', 'ingestion', 'oa_join', 'delivery', 'verified_use', 'human_feedback')
@@ -4811,9 +4829,10 @@ FINDINGS_BASIS = (
     'exact remainder). A finding is classified at the first boundary its evidence establishes: emission is never established because '
     'outcome-receipts-v1 carries no creation count, and later stages of affected items are not inferred. Recovery needs a caller-supplied '
     'recovery_check from an earlier finding, a later healthy generation, a later non-overlapping window, the same definitions and scope, '
-    'and an equivalent denominator in total and inside every affected project, producer, workflow and receipt root; a newer empty '
-    'generation, or one in which the affected scope is silent, never clears a finding, and the baseline\'s unknown items stay unknown. '
-    'Labels that are not bounded identifiers are classified (declared_invalid), never echoed.')
+    'and an equivalent denominator in total and inside every affected (project, producer, workflow) combination or receipt root; a '
+    'newer empty generation, or one in which an affected combination is silent, never clears a finding, a new rejection in any receipt '
+    'root persists, and the baseline\'s unknown items stay unknown. Labels that are not bounded identifiers are classified '
+    '(declared_invalid), never echoed, and a classification matches only that classification.')
 
 
 class FindingsRequestError(ValueError):
@@ -4895,10 +4914,23 @@ def _recovery_check(check):
     parsed['source_versions'] = {p: sorted(v) for p, v in versions.items()}
     # The affected scope: every affected project, producer, workflow or receipt root with its baseline denominator.
     scope = baseline.get('scope')
-    if not isinstance(scope, dict) or set(scope) - set(FINDINGS_SCOPE_DIMENSIONS) - {'omitted_keys'}:
+    if not isinstance(scope, dict) or set(scope) - set(FINDINGS_SCOPE_DIMENSIONS) - {'omitted_keys', 'combinations', 'omitted_combinations'}:
         return None, 'invalid_baseline_scope'
-    if 'omitted_keys' in scope and not _bounded_int(scope['omitted_keys']):
-        return None, 'invalid_baseline_scope'
+    for name in ('omitted_keys', 'omitted_combinations'):
+        if name in scope and not _bounded_int(scope[name]):
+            return None, 'invalid_baseline_scope'
+    combinations = scope.get('combinations')
+    if combinations is not None:
+        if not isinstance(combinations, list) or len(combinations) > FINDINGS_SCOPE_COMBINATIONS:
+            return None, 'invalid_baseline_scope'
+        for entry in combinations:
+            if not (isinstance(entry, dict) and set(entry) == {*FINDINGS_COMBINATION_FIELDS, 'classes', 'denominator'}
+                    and _bounded_int(entry['denominator'])
+                    and all(isinstance(entry[f], str) and outcomes.IDENTIFIER_RE.fullmatch(entry[f]) for f in FINDINGS_COMBINATION_FIELDS)
+                    and isinstance(entry['classes'], list) and all(c in FINDINGS_COMBINATION_FIELDS for c in entry['classes'])
+                    and len(set(entry['classes'])) == len(entry['classes'])
+                    and all(entry[c] in FINDINGS_CLASS_LABELS for c in entry['classes'])):
+                return None, 'invalid_baseline_scope'
     for dimension in FINDINGS_SCOPE_DIMENSIONS:
         values = scope.get(dimension, {})
         if not isinstance(values, dict) or len(values) > FINDINGS_SCOPE_KEYS or not all(
@@ -4906,6 +4938,9 @@ def _recovery_check(check):
             return None, 'invalid_baseline_scope'
     parsed['scope'] = {dimension: dict(scope[dimension]) for dimension in FINDINGS_SCOPE_DIMENSIONS if dimension in scope}
     parsed['scope']['omitted_keys'] = scope.get('omitted_keys', 0)
+    if combinations is not None:
+        parsed['scope']['combinations'] = [dict(entry, classes=list(entry['classes'])) for entry in combinations]
+        parsed['scope']['omitted_combinations'] = scope.get('omitted_combinations', 0)
     return {'cause_key': key, 'definitions': dict(definitions), 'timezone': check['timezone'], 'filters': dict(filters),
             'baseline': parsed}, None
 
@@ -5030,15 +5065,41 @@ def _workflow_label(item):
     return _label(item['workflow_identity'])
 
 
+def _classified(label, identifier):
+    """A (label, is_class) pair: is_class when the label is a classification, never when an identifier is spelled like one."""
+    return label, label in FINDINGS_CLASS_LABELS and label != identifier
+
+
 def _scope_counts(items, producers_of):
-    """Each scope dimension's count of ``items`` per key: the denominator a recovery needs inside every affected key."""
-    counts = {'projects': Counter(), 'producers': Counter(), 'workflows': Counter()}
+    """Each scope dimension's count of ``items`` per key, and each (project, producer, workflow) combination's: the denominator a
+    recovery needs inside every affected key. A combination keeps whether each label is a classification, so a class matches only
+    that class."""
+    counts = {'projects': Counter(), 'producers': Counter(), 'workflows': Counter(), 'combinations': Counter()}
     for item in items:
-        counts['projects'][_item_label(item['project_id'], item['project_ids'])] += 1
-        counts['workflows'][_workflow_label(item)] += 1
-        for producer in producers_of.get(item['outcome_id']) or {'unknown'}:
-            counts['producers'][_label(producer, 'unknown')] += 1
+        project = _item_label(item['project_id'], item['project_ids'])
+        workflow = _workflow_label(item)
+        counts['projects'][project] += 1
+        counts['workflows'][workflow] += 1
+        project_key = _classified(project, item['project_id'] if len(item['project_ids']) <= 1 else None)
+        workflow_key = _classified(workflow, item['workflow_identity'] if len(item['workflows']) <= 1
+                                   and item.get('workflow_state') != 'declared_invalid' else None)
+        for producer in producers_of.get(item['outcome_id']) or {None}:
+            label = _label(producer, 'unknown')
+            counts['producers'][label] += 1
+            counts['combinations'][(project_key, _classified(label, producer), workflow_key)] += 1
     return counts
+
+
+def _combination_entry(key, denominator):
+    """The returned form of one combination: its three labels, the fields matched as a class, and a denominator."""
+    entry = {field: label for field, (label, _is_class) in zip(FINDINGS_COMBINATION_FIELDS, key)}
+    entry['classes'] = [field for field, (_label, is_class) in zip(FINDINGS_COMBINATION_FIELDS, key) if is_class]
+    entry['denominator'] = int(denominator)
+    return entry
+
+
+def _combination_key(entry):
+    return tuple((entry[field], field in entry['classes']) for field in FINDINGS_COMBINATION_FIELDS)
 
 
 def _baseline_scope(affected_keys, population):
@@ -5054,6 +5115,14 @@ def _baseline_scope(affected_keys, population):
         omitted += len(ordered) - len(kept)
         scope[dimension] = {key: int(counts.get(key, 0)) for key in kept}
     scope['omitted_keys'] = omitted
+    combinations = affected_keys.get('combinations')
+    if combinations is not None:
+        counts = population.get('combinations') or {}
+        ordered = sorted(combinations, key=lambda key: (-counts.get(key, 0), key))
+        valid = [key for key in ordered if all(outcomes.IDENTIFIER_RE.fullmatch(label) for label, _is_class in key)]
+        kept = valid[:FINDINGS_SCOPE_COMBINATIONS]
+        scope['combinations'] = [_combination_entry(key, counts.get(key, 0)) for key in kept]
+        scope['omitted_combinations'] = len(ordered) - len(kept)
     return scope
 
 
@@ -5350,7 +5419,8 @@ def findings_view(connection, raw, *, view, parsed, starts, sources, read_error=
                          'scope': _baseline_scope(cause.get('affected_scope') or {}, scopes.get(reason) or {})},
             'condition': condition,
             'falsified_if': 'the later read shows this cause again (persists), or it is not healthy, not later, overlapping, incompatible '
-                            'or below the required denominator in total or inside any affected scope key (not_demonstrated)',
+                            'or below the required denominator in total or inside any affected combination or receipt root '
+                            '(not_demonstrated)',
             'earliest_window_start_at': _feedback_iso(parsed['end_at']),
         } if recoverable and generation.get('run_id') is not None else None)
         finding['finding_id'] = 'f1-' + hashlib.sha256(json.dumps(
@@ -5424,11 +5494,28 @@ def _scope_shortfall(baseline, current, share):
     return short
 
 
+def _combination_shortfall(combinations, current, share):
+    """(short, matched_by_class): each affected combination below its required share of its own baseline denominator, and each
+    combination holding a classification, with the later denominator it was matched on as that class."""
+    short, by_class = [], []
+    for entry in combinations:
+        need = max(1, math.ceil(entry['denominator'] * share))
+        have = int(current.get(_combination_key(entry), 0))
+        row = {**{field: entry[field] for field in FINDINGS_COMBINATION_FIELDS}, 'classes': list(entry['classes']),
+               'denominator': have, 'required_denominator': need}
+        if have < need:
+            short.append({'dimension': 'combination', **row})
+        if entry['classes']:
+            by_class.append(row)
+    return short, by_class
+
+
 def _recovery_result(check, why, current, denominators, inputs, parsed, *, healthy, health_reason, scopes=None):
     """One earlier recovery check against this read. Only a later, healthy, compatible, equivalent read can show recovery.
 
-    Equivalent means the required denominator in total and inside every affected project, producer, workflow and receipt root,
-    so a later window in which the affected scope is silent while other work goes on never shows recovery.
+    Equivalent means the required denominator in total and inside every affected (project, producer, workflow) combination or
+    receipt root, so a later window in which the affected scope is silent while other work goes on never shows recovery. A rejected
+    receipt counted after the baseline in any receipt root persists.
     """
     if check is None:
         return {'status': 'rejected', 'reason': why, 'cause_key': None}
@@ -5440,7 +5527,7 @@ def _recovery_result(check, why, current, denominators, inputs, parsed, *, healt
     reason = check['cause_key'][3:]
     if check['definitions'] != _findings_definitions():
         return {**base, 'status': 'incompatible', 'reason': 'definitions_changed',
-                'detail': {'check': check['definitions'], 'reader': _findings_definitions()}}
+                'detail': {'check': check['definitions'], 'reader': _findings_definitions()}, 'next_step': FINDINGS_NEXT_STEP}
     if check['timezone'] != parsed['timezone'] or check['filters'] != parsed['filters']:
         return {**base, 'status': 'incompatible', 'reason': 'scope_changed'}
     if reason.startswith(('comparison/', 'measurement/')) or reason not in FINDINGS_CAUSES:
@@ -5454,17 +5541,23 @@ def _recovery_result(check, why, current, denominators, inputs, parsed, *, healt
     now_scope = (scopes or {}).get(check['cause_key']) or {}
     if reason == 'ingestion/receipts_rejected':
         # Cumulative counters: only reads and rejections after the baseline count, so a scan that reads nothing shows nothing.
+        # The recorded (affected) roots carry the coverage rule; new rejections count in every root of this read, a root outside
+        # the baseline scope counting from 0 (it rejected nothing then, or it would have been recorded).
         roots = sorted(set(scope.get('roots_read') or {}) | set(scope.get('roots_rejected') or {}))
         read_then, rejected_then = scope.get('roots_read') or {}, scope.get('roots_rejected') or {}
         read_now, rejected_now = now_scope.get('roots_read') or {}, now_scope.get('roots_rejected') or {}
         if any(read_now.get(r, 0) < read_then.get(r, 0) or rejected_now.get(r, 0) < rejected_then.get(r, 0) for r in roots):
-            return {**base, 'status': 'not_demonstrated', 'reason': 'counters_reset',
+            return {**base, 'status': 'not_demonstrated', 'reason': 'counters_reset', 'next_step': FINDINGS_NEXT_STEP,
                     'detail': 'a receipt root\'s cumulative counters are below the baseline (a rebuilt store); compare a new baseline'}
-        new_rejected = sum(rejected_now.get(r, 0) - rejected_then.get(r, 0) for r in roots)
+        new_by_root = Counter({r: rejected_now.get(r, 0) - rejected_then.get(r, 0) for r in sorted(set(roots) | set(rejected_now))})
+        new_by_root = +new_by_root  # a root whose recorded counter did not move contributes nothing
+        new_rejected = sum(new_by_root.values())
         new_read = {r: read_now.get(r, 0) - read_then.get(r, 0) for r in roots}
         if new_rejected > 0:
             return {**base, 'status': 'persists', 'reason': 'cause_observed', 'current_affected': new_rejected,
-                    'current_affected_basis': 'receipts rejected after the baseline', 'degraded': not healthy}
+                    'current_affected_basis': 'receipts rejected after the baseline in every receipt root of this read; a root outside '
+                                              'the baseline scope counts from 0',
+                    'new_rejections_by_root': _counted_rows(new_by_root, FINDINGS_RULES['group_rows']), 'degraded': not healthy}
     else:
         present = current.get(check['cause_key'])
         if present is not None and present['affected']['count'] > 0:
@@ -5478,9 +5571,17 @@ def _recovery_result(check, why, current, denominators, inputs, parsed, *, healt
     if parsed['start_at'] < baseline['window_end_at'] or parsed['as_of'] <= baseline['as_of']:
         return {**base, 'status': 'not_demonstrated', 'reason': 'window_overlaps_baseline',
                 'earliest_window_start_at': _feedback_iso(baseline['window_end_at'])}
-    if scope.get('omitted_keys'):
-        return {**base, 'status': 'not_demonstrated', 'reason': 'scope_not_bounded',
-                'detail': f'the baseline scope omitted {scope["omitted_keys"]} affected keys, so equivalence cannot be checked inside each'}
+    by_combination = reason in FINDINGS_COMBINATION_CAUSES
+    if by_combination and 'combinations' not in scope:
+        # A check written before combinations were recorded cannot show equivalence inside each one.
+        return {**base, 'status': 'not_demonstrated', 'reason': 'scope_combinations_missing', 'next_step': FINDINGS_NEXT_STEP,
+                'detail': 'the baseline scope records no affected (project, producer, workflow) combinations, so equivalence inside '
+                          'the affected scope cannot be judged'}
+    if scope.get('omitted_keys') or (by_combination and scope.get('omitted_combinations')):
+        omitted = scope.get('omitted_combinations') if by_combination and scope.get('omitted_combinations') else scope.get('omitted_keys')
+        unit = 'combinations' if by_combination and scope.get('omitted_combinations') else 'keys'
+        return {**base, 'status': 'not_demonstrated', 'reason': 'scope_not_bounded', 'next_step': FINDINGS_NEXT_STEP,
+                'detail': f'the baseline scope omitted {omitted} affected {unit}, so equivalence cannot be checked inside each'}
     if reason == 'ingestion/receipts_rejected':
         # At least as many new receipts as the baseline rejected (and min_eligible), and at least one from every affected root.
         required = max(FINDINGS_RULES['min_eligible'], baseline['affected'])
@@ -5498,7 +5599,11 @@ def _recovery_result(check, why, current, denominators, inputs, parsed, *, healt
     minimum = 1 if reason.startswith('ingestion/receipt_root') else FINDINGS_RULES['min_eligible']
     required = max(minimum, math.ceil(baseline['denominator'] * share))
     observed = denominators.get(check['cause_key']) or 0  # an unobserved (null) denominator never meets a requirement
-    short = _scope_shortfall(scope, now_scope, share)
+    if by_combination:
+        short, by_class = _combination_shortfall(scope['combinations'], now_scope.get('combinations') or {}, share)
+        base.update({'matched_by_class': by_class, 'class_match_basis': FINDINGS_RULES['class_match_basis']})
+    else:
+        short = _scope_shortfall(scope, now_scope, share)
     if observed < required or short:
         return {**base, 'status': 'not_demonstrated', 'reason': 'coverage_not_equivalent', 'denominator': observed, 'required_denominator': required,
                 'scope_shortfall': short[:FINDINGS_RULES['group_rows']], 'scope_shortfall_omitted': max(0, len(short) - FINDINGS_RULES['group_rows'])}

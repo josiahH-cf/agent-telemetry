@@ -3161,7 +3161,8 @@ class FindingsRecoveryTests(FindingsCase):
         # proj-b held three of the five missing links. While it is silent, other projects' work in total demonstrates nothing.
         silent = self.later(check, end)
         self.assertEqual((silent["status"], silent["reason"]), ("not_demonstrated", "coverage_not_equivalent"), json.dumps(silent))
-        self.assertEqual([(short["dimension"], short["key"]) for short in silent["scope_shortfall"]], [("projects", "proj-b")])
+        self.assertEqual([(short["dimension"], short["project"], short["producer"], short["workflow"]) for short in silent["scope_shortfall"]],
+                         [("combination", "proj-b", "obsidian-agent", "def-impl")])
         self.emit(self.batch("new-b", end + dt.timedelta(days=2), "proj-b", 2, True))
         result = self.later(check, end)
         self.assertEqual(result["status"], "recovered", json.dumps(result))
@@ -3240,6 +3241,141 @@ class FindingsRecoveryTests(FindingsCase):
         import sqlite3 as sqlite
         with self.assertRaises(sqlite.DatabaseError):
             consumer.consumer_view(PROJECT_ROOT, state, {}, now=self.now)
+
+    # AT10: recovery across receipt roots and affected (project, producer, workflow) combinations -----------------------
+    def closed(self, rows_for_day) -> tuple[dt.date, dt.date]:
+        """Five dates of synthetic receipts in a closed earlier window of 10 dates, 30 days back."""
+        early = self.today - dt.timedelta(days=30)
+        for n in range(5):
+            self.emit(rows_for_day(n, early + dt.timedelta(days=n)))
+        return early, early + dt.timedelta(days=10)
+
+    def pinned(self, early: dt.date, end: dt.date) -> dict:
+        return {"start": early.isoformat(), "end": end.isoformat(), "as_of": zulu(local_start(end) + dt.timedelta(days=1))}
+
+    def combination_baseline(self) -> tuple[dict, dt.date]:
+        """Every missing link at the baseline is proj-b x def-impl; proj-a delivers def-impl."""
+        early, end = self.closed(lambda n, day: self.start(f"old-miss-{n}", local_at(day, 9), "proj-b")
+                                 + self.start(f"old-ok-{n}", local_at(day, 11), "proj-a", delivered=True))
+        return self.cause(self.findings(request=self.pinned(early, end)), JOIN)["recovery_check"], end
+
+    def test_T30_a_new_rejection_in_a_root_clean_at_the_baseline_persists_with_its_count(self) -> None:
+        early, end = self.closed(lambda n, day: self.start(f"ok-{n}", local_at(day, 11), "proj-a", delivered=True))
+        self.emit([], extra_lines="{not json\n{still not json\n{nor this\n")  # three lines the reader rejects in oa_outcomes
+        check = self.cause(self.findings(request=self.pinned(early, end)), REJECTED)["recovery_check"]
+        self.assertEqual(set(check["baseline"]["scope"]["roots_rejected"]), {"oa_outcomes"})
+        # Later: oa_outcomes reads six good lines while a second configured root rejects every one of its four lines.
+        second = self.root / "receipts-2"
+        second.mkdir()
+        self.config["observatory"]["receipt_roots"].append(
+            {"root_id": "oa_second", "producer": "second-agent", "environment": "personal", "path": str(second)})
+        write(second / "batch-001.jsonl", [], extra_lines="{broken\n{broken again\n{and again\n{and once more\n")
+        self.emit(self.batch("new-ok", end + dt.timedelta(days=2), "proj-a", 6, True, days=5), ingest_at=self.now + dt.timedelta(minutes=2))
+        self.record_run("success", self.now + dt.timedelta(minutes=3))
+        later_now = self.now + dt.timedelta(minutes=5)
+        view = self.findings({"recovery_checks": [check]}, {"start": end.isoformat(), "end": (end + dt.timedelta(days=10)).isoformat()},
+                             now=later_now)
+        self.assertEqual(self.cause(view, REJECTED)["affected"]["count"], 7)
+        result = view["recovery"][0]
+        self.assertEqual((result["status"], result["reason"], result["current_affected"]), ("persists", "cause_observed", 4), json.dumps(result))
+        self.assertEqual(result["new_rejections_by_root"]["rows"], [{"key": "oa_second", "count": 4}])
+
+    def test_T31_a_silent_affected_combination_is_named_and_never_recovers(self) -> None:
+        check, end = self.combination_baseline()
+        self.assertEqual(check["baseline"]["scope"]["combinations"],
+                         [{"project": "proj-b", "producer": "obsidian-agent", "workflow": "def-impl", "classes": [], "denominator": 5}])
+        # Later proj-b runs only def-other and proj-a runs only def-impl: each dimension alone meets its share.
+        rows = []
+        for n in range(6):
+            day = end + dt.timedelta(days=2 + n % 5)
+            rows += self.start(f"b-other-{n}", local_at(day, 9, n), "proj-b", delivered=True, workflow="def-other")
+            rows += self.start(f"a-impl-{n}", local_at(day, 10, n), "proj-a", delivered=True)
+        self.emit(rows)
+        self.record_run("success", self.now - dt.timedelta(minutes=1))
+        result = self.later(check, end)
+        self.assertEqual((result["status"], result["reason"]), ("not_demonstrated", "coverage_not_equivalent"), json.dumps(result))
+        self.assertEqual(result["scope_shortfall"], [{"dimension": "combination", "project": "proj-b", "producer": "obsidian-agent",
+                                                      "workflow": "def-impl", "classes": [], "denominator": 0, "required_denominator": 3}])
+        self.assertEqual(result["scope_shortfall_omitted"], 0)
+        self.assertGreaterEqual(result["denominator"], result["required_denominator"], "the total alone would have shown recovery")
+        # A later window that sees the affected combination again without the cause recovers.
+        self.emit(self.batch("b-impl", end + dt.timedelta(days=3), "proj-b", 3, True))
+        result = self.later(check, end)
+        self.assertEqual((result["status"], result["reason"]), ("recovered", "cause_absent_with_equivalent_coverage"), json.dumps(result))
+        self.assertEqual(result["matched_by_class"], [])
+
+    def test_an_earlier_check_without_the_combination_scope_never_recovers(self) -> None:
+        check, end = self.combination_baseline()
+        self.record_run("success", self.now - dt.timedelta(minutes=1))
+        self.emit(self.batch("b-impl", end + dt.timedelta(days=2), "proj-b", 6, True, days=5))
+        self.assertEqual(self.later(check, end)["status"], "recovered")
+        # A check returned before AT10 carries rules version 1 and no combinations: the reader says it changed.
+        earlier = json.loads(json.dumps(check))
+        earlier["definitions"]["rules"] = 1
+        del earlier["baseline"]["scope"]["combinations"]
+        result = self.later(earlier, end)
+        self.assertEqual((result["status"], result["reason"]), ("incompatible", "definitions_changed"), json.dumps(result))
+        self.assertIn("new baseline", result["next_step"])
+        # Even with current definitions, a check whose scope lacks the combinations is never judged equivalent.
+        stripped = json.loads(json.dumps(check))
+        del stripped["baseline"]["scope"]["combinations"]
+        result = self.later(stripped, end)
+        self.assertEqual((result["status"], result["reason"]), ("not_demonstrated", "scope_combinations_missing"), json.dumps(result))
+        self.assertIn("new baseline", result["next_step"])
+
+    def test_counters_below_the_baseline_still_read_counters_reset(self) -> None:
+        early, end = self.closed(lambda n, day: self.start(f"ok-{n}", local_at(day, 11), "proj-a", delivered=True))
+        self.emit([], extra_lines="{not json\n{still not json\n")
+        check = self.cause(self.findings(request=self.pinned(early, end)), REJECTED)["recovery_check"]
+        rebuilt = json.loads(json.dumps(check))
+        rebuilt["baseline"]["scope"]["roots_rejected"]["oa_outcomes"] = 50  # the recorded root now reads below its baseline
+        self.emit(self.batch("new-ok", end + dt.timedelta(days=2), "proj-a", 6, True, days=5), ingest_at=self.now + dt.timedelta(minutes=2))
+        self.record_run("success", self.now + dt.timedelta(minutes=3))
+        result = self.later(rebuilt, end, now=self.now + dt.timedelta(minutes=5))
+        self.assertEqual((result["status"], result["reason"]), ("not_demonstrated", "counters_reset"), json.dumps(result))
+
+    def test_too_many_affected_combinations_are_scope_not_bounded(self) -> None:
+        bound = outcome_quality.FINDINGS_SCOPE_COMBINATIONS
+        early, end = self.closed(lambda n, day: [row for p in range(bound + 1) if p % 5 == n
+                                                 for row in self.start(f"miss-{p}", local_at(day, 9, p), f"proj-{p:02d}")]
+                                 + self.start(f"ok-{n}", local_at(day, 11), "proj-a", delivered=True))
+        check = self.cause(self.findings(request=self.pinned(early, end)), JOIN)["recovery_check"]
+        scope = check["baseline"]["scope"]
+        self.assertEqual((len(scope["combinations"]), scope["omitted_combinations"]), (bound, 1))
+        rows = []
+        for p in range(bound + 1):
+            rows += self.start(f"new-{p}", local_at(end + dt.timedelta(days=2), 9, p), f"proj-{p:02d}", delivered=True)
+        self.emit(rows)
+        self.record_run("success", self.now - dt.timedelta(minutes=1))
+        result = self.later(check, end)
+        self.assertEqual((result["status"], result["reason"]), ("not_demonstrated", "scope_not_bounded"), json.dumps(result))
+
+    def test_a_classification_label_in_an_affected_combination_matches_only_as_that_class(self) -> None:
+        early, end = self.closed(lambda n, day: self.start(f"old-miss-{n}", local_at(day, 9), "Private Client Name")
+                                 + self.start(f"old-ok-{n}", local_at(day, 11), "proj-a", delivered=True))
+        view = self.findings(request=self.pinned(early, end))
+        self.assertNotIn("Private Client Name", json.dumps(view))
+        check = self.cause(view, JOIN)["recovery_check"]
+        self.assertEqual(check["baseline"]["scope"]["combinations"],
+                         [{"project": "declared_invalid", "producer": "obsidian-agent", "workflow": "def-impl", "classes": ["project"],
+                           "denominator": 5}])
+        self.record_run("success", self.now - dt.timedelta(minutes=1))
+        # A project literally named like the class is an identifier, not the class: it never satisfies the combination.
+        self.emit(self.batch("literal", end + dt.timedelta(days=2), "declared_invalid", 6, True, days=5))
+        result = self.later(check, end)
+        self.assertEqual((result["status"], result["reason"]), ("not_demonstrated", "coverage_not_equivalent"), json.dumps(result))
+        self.assertEqual([(s["project"], s["classes"]) for s in result["scope_shortfall"]], [("declared_invalid", ["project"])])
+        # Another free-text project matches by class: recovery is shown, discloses the class match and echoes no free text.
+        self.emit(self.batch("other-text", end + dt.timedelta(days=3), "Another Private Name", 3, True))
+        later = self.findings({"recovery_checks": [check]}, {"start": end.isoformat(), "end": (end + dt.timedelta(days=10)).isoformat()})
+        result = later["recovery"][0]
+        self.assertEqual(result["status"], "recovered", json.dumps(result))
+        self.assertEqual(result["matched_by_class"], [{"project": "declared_invalid", "producer": "obsidian-agent", "workflow": "def-impl",
+                                                       "classes": ["project"], "denominator": 3, "required_denominator": 3}])
+        self.assertIn("class", result["class_match_basis"])
+        text = json.dumps(later)
+        for private in ("Private Client Name", "Another Private Name"):
+            self.assertNotIn(private, text)
 
     def test_rereads_and_a_replayed_import_give_the_same_findings(self) -> None:
         self.two_projects()
@@ -3441,10 +3577,11 @@ class FindingsSeamTests(FindingsCase):
         silent = self.later(check, end)
         self.assertEqual((silent["status"], silent["reason"]), ("not_demonstrated", "coverage_not_equivalent"), json.dumps(silent))
         self.assertGreaterEqual(silent["denominator"], silent["required_denominator"], "the total alone would have shown recovery")
-        shortfall = {(short["dimension"], short["key"]): short for short in silent["scope_shortfall"]}
-        self.assertEqual(set(shortfall), {("projects", "proj-b")})
-        self.assertEqual(shortfall["projects", "proj-b"]["denominator"], 0)
-        self.assertGreaterEqual(shortfall["projects", "proj-b"]["required_denominator"], 1)
+        # The affected scope is judged per (project, producer, workflow) combination; proj-b's is silent.
+        shortfall = {(short["dimension"], short["project"], short["producer"], short["workflow"]): short for short in silent["scope_shortfall"]}
+        self.assertEqual(set(shortfall), {("combination", "proj-b", "obsidian-agent", "def-impl")})
+        self.assertEqual(shortfall["combination", "proj-b", "obsidian-agent", "def-impl"]["denominator"], 0)
+        self.assertGreaterEqual(shortfall["combination", "proj-b", "obsidian-agent", "def-impl"]["required_denominator"], 1)
         # Equivalent work in proj-b without the cause demonstrates recovery.
         self.emit(self.batch("new-b", end + dt.timedelta(days=3), "proj-b", scope["projects"]["proj-b"], True))
         result = self.later(check, end)
