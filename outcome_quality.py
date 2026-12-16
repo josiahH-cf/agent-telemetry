@@ -715,6 +715,12 @@ def _union_portions(vendor, records, selected, started_at=None, finished_at=None
     return {'tokens': count if found else None, 'partial': partial, 'units': used, 'models': models, 'efforts': efforts}
 
 
+def _session_identities(connection, vendor, sid):
+    """The (account, environment) identities of one session's usage sources: one statement per session within a read."""
+    return read_memo(connection, ('session_identities', vendor, sid), lambda: {(r['account_id'], r['environment']) for r in connection.execute(
+        "SELECT DISTINCT i.account_id,i.environment FROM usage_observations u JOIN source_files f ON f.file_id=u.file_id LEFT JOIN source_identities i ON i.source_key='local:'||f.root_id WHERE u.vendor=? AND u.session_id=?", (vendor, sid))})
+
+
 def phase_usage_union(connection, outcome_ids, *, started_at=None, finished_at=None, managed=None, receipts=None):
     """Private union of attributed phase consumption; never sum run/session totals.
 
@@ -743,10 +749,7 @@ def phase_usage_union(connection, outcome_ids, *, started_at=None, finished_at=N
     components = {}
     for vendor, sid in sorted(pairs):
         s = sessions.get((vendor, sid)) or {}
-        identities = set()
-        if identity_table:
-            identities = {(r['account_id'], r['environment']) for r in connection.execute(
-                "SELECT DISTINCT i.account_id,i.environment FROM usage_observations u JOIN source_files f ON f.file_id=u.file_id LEFT JOIN source_identities i ON i.source_key='local:'||f.root_id WHERE u.vendor=? AND u.session_id=?", (vendor, sid))}
+        identities = _session_identities(connection, vendor, sid) if identity_table else set()
         account, environment = next(iter(identities)) if len(identities) == 1 else (None, None)
         key = vendor, account, environment
         c = components.setdefault(key, {'vendor': vendor, 'account_id': account, 'environment': environment,
@@ -1701,7 +1704,7 @@ def _feedback_detail_row(item, zone):
             'started': item['started_at'] is not None, 'request_linked': bool(item['intents'])}
 
 
-def feedback_view(connection, request, *, now=None, attention=None):
+def feedback_view(connection, request, *, now=None, attention=None, managed=None, portfolio=None):
     """The AT01 baseline: precise bounds, generation, coverage, parallel populations and bounded detail.
 
     A bad request fails only this slice. Without a successful generation or any collected receipt source the
@@ -1772,6 +1775,7 @@ def feedback_view(connection, request, *, now=None, attention=None):
         view['workflow_comparison'] = None
         view['involvement'] = None
         view['result_evidence'] = None
+        view['downstream_use'] = None
         return view
     found = _feedback_population(connection, parsed)
     filters = parsed['filters']
@@ -1844,6 +1848,7 @@ def feedback_view(connection, request, *, now=None, attention=None):
     view['workflow_comparison'] = workflow_comparison_view(connection, parsed)
     view['involvement'] = involvement_view(connection, parsed, attention=attention)
     view['result_evidence'] = result_evidence_view(connection, parsed)
+    view['downstream_use'] = downstream_use_view(connection, parsed, managed=managed, portfolio=portfolio)
     ordered = sorted(first, key=lambda item: (-item['first_at'].timestamp(), item['outcome_id']))
     view['detail'] = [_feedback_detail_row(item, zone) for item in ordered[:parsed['detail_limit']]]
     view['truncation'] = {'total': len(first), 'shown': len(view['detail']), 'omitted': len(first) - len(view['detail']),
@@ -1904,7 +1909,9 @@ def _lineage_outcomes(connection, as_of):
                 'command_records': [], 'bindings': [], 'origin_observed': False, 'last_at': at, 'turns': set(),
                 'wait_rows': [],
                 # AT05: the receipts that can evidence a result stage, in ledger order, with their event time.
-                'result_rows': []}
+                'result_rows': [],
+                # AT06: the receipts carrying a structured upstream reference or a use identity, in ledger order.
+                'link_rows': []}
         item['receipts'] += 1
         item['first_at'] = min(item['first_at'], at)
         item['last_at'] = max(item['last_at'], at)
@@ -1922,6 +1929,8 @@ def _lineage_outcomes(connection, as_of):
             item['wait_rows'].append(r)
         if kind in RESULT_EVIDENCE_KINDS or get('observed_use') is not None or get('benefit') is not None:
             item['result_rows'].append((at, r))
+        if get('upstream_outcome_id') is not None or get('upstream_result_version') is not None or get('use_id') is not None:
+            item['link_rows'].append((at, r))
         if intent:
             item['intents'].add(intent)
             if item['first_intent'] is None:
@@ -3102,4 +3111,447 @@ def result_evidence_view(connection, parsed, *, performance=None):
         'detail': detail,
         'truncation': {'total': count, 'shown': len(detail), 'omitted': count - len(detail), 'limit': limit,
                        'order': 'anchor_at descending, then producer and request_id ascending'},
+    }
+
+
+# --------------------------------------------------------------------------- AT06 cross-project enablement
+
+DOWNSTREAM_USE_VERSION = 1
+DOWNSTREAM_USE_DEFINITION = 'docs/ATTENTION_ECONOMICS.md#cross-project-enablement-2026-12-16-at06'
+DOWNSTREAM_USE_METRICS = {'links': 'feedback_cross_project_links', 'acquisition': 'feedback_cross_project_acquisition'}
+LINK_STATES = ('verified', 'possible', 'rejected')
+# A link takes the first reason that applies, tested in this order (receiving side, then upstream, then version, use and delivery).
+LINK_REJECTED = ('self_link', 'downstream_failed', 'declared_not_used', 'unsupported_attribution', 'same_project', 'upstream_failed',
+                 'reversed_order', 'stale_version', 'cyclic_link')
+LINK_POSSIBLE = ('unresolved_upstream', 'missing_upstream_version', 'upstream_version_not_produced', 'missing_use_id', 'use_unknown',
+                 'receiving_not_verified')
+LINK_BENEFITS = ('attested', 'not_stated', 'conflicting', 'unauthenticated', 'unknown')
+LINK_FIELDS = ('upstream_outcome_id', 'upstream_result_version', 'use_id')
+LINK_RESOLVED = frozenset({'exact', 'correlated'})
+LINK_USE_IDS = 5
+LINK_GAPS = {
+    'reference_without_upstream_outcome': ('upstream_outcome_id', 'a receipt names an upstream result version but not the upstream '
+                                                                  'outcome_id that produced it'),
+    'reference_without_version': ('upstream_result_version', 'a reference names the upstream outcome but not the result version used'),
+    'reference_without_use_id': ('use_id', 'a reference names an upstream result but no use identity'),
+    'reference_without_request': ('parent_intent_id', 'a reference is on an outcome that resolves to no request'),
+}
+DOWNSTREAM_USE_BASIS = (
+    'A directed link exists only where a receiving request\'s own receipt names a valid upstream_outcome_id, its '
+    'upstream_result_version and a use_id, read at or before as_of through the restricted receipt pass. Receiving requests are the '
+    'AT02 eligible requests (same population, cutoff, filters and requests_digest); the upstream result may come from any earlier '
+    'request. Projects come from the restricted as_of mapping (exact or correlated, one code per endpoint). Shared sessions, folders, '
+    'Projects, names, free text and coincident timing never form or join a link, and no chain of links is followed to infer value.')
+LINK_BENEFIT_BASIS = ('explicit benefit on a human-authenticated receipt of the receiving request carrying the link\'s use_id, latest per '
+                      'feedback_id (else event). Never inferred from the link, use, delivery or acceptance.')
+ACQUISITION_BASIS = (
+    'The established private phase-usage union (phase_usage_union) at the read\'s cutoff over the verified links\' endpoint outcomes: '
+    'each upstream result keeps its original acquisition once however many links, duplicates or imports reuse it, and a receiving '
+    'request is never charged for it. Whole sessions count only when every owner is selected; explicit turn portions are unioned. '
+    'Per-project amounts use each endpoint\'s own project; what no single project claims stays shared, and unpriced or unobserved '
+    'amounts stay visible.')
+
+
+def _span(intervals):
+    """Union and sum of elapsed intervals in seconds: never human time and never apportioned."""
+    ordered = sorted((start, end) for start, end in intervals if start is not None and end is not None and end >= start)
+    union, low, high = 0.0, None, None
+    for start, end in ordered:
+        if high is None or start > high:
+            if high is not None:
+                union += (high - low).total_seconds()
+            low, high = start, end
+        else:
+            high = max(high, end)
+    if high is not None:
+        union += (high - low).total_seconds()
+    return {'intervals': len(ordered), 'union_seconds': round(union), 'sum_seconds': round(sum((end - start).total_seconds() for start, end in ordered)),
+            'first_at': _feedback_iso(ordered[0][0]) if ordered else None, 'last_at': _feedback_iso(max(end for _start, end in ordered)) if ordered else None}
+
+
+def _link_project(keys, fields):
+    """(code, attribution) of outcomes from the restricted as_of mapping: one exact or correlated code, never a shared one."""
+    strengths, codes = set(), set()
+    for key in keys:
+        performance = (fields.get(key[1]) or {}).get('performance') or {}
+        strength = performance.get('project_attribution') or 'not_classified'
+        strengths.add(strength)
+        if strength in LINK_RESOLVED and performance.get('project_id'):
+            codes.add(performance['project_id'])
+    if 'shared' in strengths:
+        return None, 'shared'
+    if len(codes) > 1:
+        return None, 'multiple'
+    if codes:
+        return next(iter(codes)), 'exact' if 'exact' in strengths else 'correlated'
+    return None, 'unattributed' if 'unattributed' in strengths else 'not_classified'
+
+
+def _upstream_versions(item):
+    """(version -> first successful production time, versions produced only as failures) of one upstream outcome."""
+    good, failed = {}, set()
+    for at, r in item['result_rows']:
+        if r.get('kind') != 'result.produced':
+            continue
+        version = _result_version(r)
+        if version is None:
+            continue
+        if r.get('status') in RESULT_FAILED:
+            failed.add(version)
+        elif version not in good or at < good[version]:
+            good[version] = at
+    return good, failed - set(good)
+
+
+def _cycle_components(edges):
+    """Strongly connected components (iterative Kosaraju) of the claimed request graph; only used to reject cycles."""
+    forward, backward = defaultdict(set), defaultdict(set)
+    for source, target in edges:
+        forward[source].add(target)
+        backward[target].add(source)
+    order, seen = [], set()
+    for start in list(forward) + list(backward):
+        if start in seen:
+            continue
+        seen.add(start)
+        stack = [(start, iter(forward[start]))]
+        while stack:
+            node, successors = stack[-1]
+            following = next((n for n in successors if n not in seen), None)
+            if following is None:
+                stack.pop()
+                order.append(node)
+            else:
+                seen.add(following)
+                stack.append((following, iter(forward[following])))
+    component, sizes = {}, Counter()
+    for start in reversed(order):
+        if start in component:
+            continue
+        component[start] = start
+        stack = [start]
+        while stack:
+            node = stack.pop()
+            for previous in backward[node]:
+                if previous not in component:
+                    component[previous] = start
+                    stack.append(previous)
+    for root in component.values():
+        sizes[root] += 1
+    return component, sizes
+
+
+def _request_delivery(keys, found, performance, owners):
+    """The receiving request's delivery: its strongest outcome state (AT05), basis and first delivered time."""
+    states = {key: _outcome_delivery(key, found[key], performance, owners) for key in keys}
+    state = next(state for state in DELIVERY_OUTCOME_STATES if state in states.values())
+    delivered = [key for key, value in states.items() if value in ('verified', 'repaired')]
+    ends = [owner.get('end') or owner.get('start') for key in delivered if (owner := owners.get(key))]
+    bases = {(owners.get(key) or {}).get('basis') for key in delivered} - {None}
+    return {'state': state, 'at': min(ends) if ends else None,
+            'basis': (next(iter(bases)) if len(bases) == 1 else 'mixed' if bases else None)}
+
+
+def _summary(union):
+    components = union['components']
+    known = [c['tokens'] for c in components if c['tokens'] is not None]
+    priced = [c['api_equivalent_cost_usd'] for c in components]
+    unpriced = [c['unpriced_tokens'] for c in components]
+    return {'tokens': sum(known) if known else None,
+            'api_equivalent_cost_usd': round(sum(priced), 6) if components and None not in priced else None,
+            'unpriced_tokens': sum(unpriced) if components and None not in unpriced else None,
+            'shared_session_tokens': sum(c['shared_session_tokens'] for c in components),
+            'unallocated_session_tokens': sum(c['unallocated_session_tokens'] for c in components),
+            'sessions_bound': sum(c['sessions_bound'] for c in components), 'sessions_observed': sum(c['sessions_observed'] for c in components),
+            'outcomes': union['outcomes_requested'], 'outcomes_observed': union['outcomes_observed'],
+            'status': union['status'], 'reasons': union['reasons'],
+            'components': [{'vendor': c['vendor'], 'environment': c['environment'], 'tokens': c['tokens'],
+                            'api_equivalent_cost_usd': c['api_equivalent_cost_usd'], 'unpriced_tokens': c['unpriced_tokens'],
+                            'status': c['status'], 'pricing': c['pricing']} for c in components]}
+
+
+def _acquisition(connection, verified, found, as_of, public, managed, portfolio):
+    """The original acquisition of the verified links' endpoints, per project, and its reconciliation to the portfolio total."""
+    sessions = managed.get() if isinstance(managed, ManagedSessions) else managed
+    if sessions is None:
+        sessions = read_memo(connection, 'downstream_managed_sessions', lambda: _managed_sessions(connection))
+    receipts = _receipts(connection)
+    cutoff = _feedback_iso(as_of)
+    union = lambda ids: _summary(phase_usage_union(connection, sorted(ids), finished_at=cutoff, managed=sessions, receipts=receipts))
+    upstream_ids, receiving_ids, owner, upstream_spans, receiving_spans = set(), set(), {}, {}, {}
+    for link in verified:
+        upstream_ids.add(link['upstream'])
+        owner.setdefault(link['upstream'], link['upstream_code'])
+        upstream_spans[(link['producer'], link['upstream'], link['version'])] = (found[(link['producer'], link['upstream'])]['first_at'], link['produced_at'])
+        for key in link['receiving_keys']:
+            receiving_ids.add(key[1])
+            owner.setdefault(key[1], link['receiving_code'])
+        receiving_spans[link['request']] = (link['anchor'], link['delivered_at'])
+    endpoint_ids = upstream_ids | receiving_ids
+    endpoints = union(endpoint_ids)
+    by_code = defaultdict(set)
+    for oid in endpoint_ids:
+        by_code[owner[oid]].add(oid)
+    by_project = sorted(({'project': public.get(code, code), **union(ids)} for code, ids in by_code.items()), key=lambda row: row['project'])
+    by_outcome = receipts[0]
+    bound = {(r['vendor'], r['native_session_id']) for oid in endpoint_ids for r in by_outcome.get(oid, ())
+             if r.get('vendor') in ('anthropic', 'openai') and r.get('native_session_id')}
+    observed = [sessions[pair]['tokens'] for pair in bound if (sessions.get(pair) or {}).get('status') == 'observed'
+                and sessions[pair].get('tokens') is not None]
+    session_tokens = sum(observed)
+    attributed = sum(row['tokens'] or 0 for row in by_project)
+    claimed = endpoints['tokens'] or 0
+    total = (portfolio or {}).get('tokens') if isinstance(portfolio, dict) else None
+    parts = {'attributed_by_project': attributed, 'shared_across_projects': claimed - attributed,
+             'unclaimed_in_endpoint_sessions': session_tokens - claimed,
+             'outside_endpoint_sessions': total - session_tokens if isinstance(total, int) else None}
+    if not isinstance(total, int):
+        status, reason = 'unavailable', 'portfolio_total_not_supplied'
+    elif any(value < 0 for value in parts.values()):
+        status, reason = 'not_reconciled', 'negative_part'
+    else:
+        status, reason = 'reconciled', None
+    return {
+        'status': 'observed', 'basis': ACQUISITION_BASIS,
+        'upstream': union(upstream_ids), 'receiving': union(receiving_ids), 'endpoints': endpoints, 'by_project': by_project,
+        'reconciliation': {
+            'status': status, 'reason': reason, 'portfolio_tokens': total if isinstance(total, int) else None,
+            'portfolio_unpriced_tokens': (portfolio or {}).get('unpriced_tokens') if isinstance(portfolio, dict) else None,
+            'endpoint_session_tokens': session_tokens, 'endpoint_sessions': len(bound), 'endpoint_sessions_not_observed': len(bound) - len(observed),
+            'endpoint_tokens': claimed, **parts,
+            'basis': 'portfolio_tokens = attributed_by_project + shared_across_projects + unclaimed_in_endpoint_sessions + '
+                     'outside_endpoint_sessions. The portfolio total is the same read\'s lifetime accounting total; endpoint sessions '
+                     'are the observed sessions bound to any endpoint outcome; a negative part is reported, never clipped.'},
+        'spans': {'upstream': _span(upstream_spans.values()), 'receiving': _span(receiving_spans.values()),
+                  'basis': 'elapsed receipt intervals: each unique upstream result from its outcome\'s first receipt to the referenced '
+                           'version\'s production, and each receiving request from its anchor to its first verified delivery. Unioned '
+                           'and summed separately; never human time, never apportioned.'},
+    }
+
+
+def downstream_use_view(connection, parsed, *, managed=None, portfolio=None):
+    """AT06: directed links from a versioned upstream result to an identified use and verified result in a distinct project."""
+    as_of, zone, start_at, end_at, filters = parsed['as_of'], parsed['zone'], parsed['start_at'], parsed['end_at'], parsed['filters']
+    value = outcomes.evidence_value
+    performance = performance_rows(connection, as_of)
+    owners = _owner_delivery(connection, as_of)
+    found, decided = lineage(connection, as_of)
+    _members, population, eligible, excluded = _lineage_requests(found, decided, start_at, end_at, filters)
+    producers = sorted({request[0] for request, _keys, _anchor in eligible})
+    receipts_with = {producer: Counter() for producer in producers}
+    gaps, claims, requests, unlinked_benefits = Counter(), {}, {}, set()
+    for request, keys, anchor in eligible:
+        producer = request[0]
+        rows = {}
+        for key in sorted(keys):
+            for at, r in found[key]['link_rows'] + found[key]['result_rows']:
+                rows.setdefault(id(r), (at, key, r))
+        if not rows:
+            continue
+        uses, benefits, referenced = defaultdict(list), [], set()
+        for at, key, r in sorted(rows.values(), key=itemgetter(0)):
+            upstream = value('upstream_outcome_id', r.get('upstream_outcome_id'))
+            version = value('upstream_result_version', r.get('upstream_result_version'))
+            use = value('use_id', r.get('use_id'))
+            if upstream:
+                receipts_with[producer].update({'upstream_outcome_id': 1, 'upstream_result_version': bool(version), 'use_id': bool(use)})
+                gaps[producer, 'reference_without_version'] += not version
+                gaps[producer, 'reference_without_use_id'] += not use
+                claim = claims.setdefault((producer, upstream, version, request[1]), {
+                    'producer': producer, 'upstream': upstream, 'version': version, 'request': request, 'receipts': 0,
+                    'used_at': at, 'use_ids': set(), 'outcomes': set()})
+                claim['receipts'] += 1
+                claim['used_at'] = min(claim['used_at'], at)
+                claim['outcomes'].add(key[1])
+                if use:
+                    claim['use_ids'].add(use)
+                    referenced.add(use)
+            elif version:
+                gaps[producer, 'reference_without_upstream_outcome'] += 1
+            # Only the reference itself qualifies its use: elsewhere observed_use is AT05 use of this request's own result.
+            observed = value('observed_use', r.get('observed_use'))
+            if upstream and use and observed is not None:
+                uses[use].append((at, observed))
+            benefit = value('benefit', r.get('benefit'))
+            if benefit in ('stated', 'not-stated'):
+                benefits.append((use, (producer, str(r.get('feedback_id') or r.get('event_id'))), at, benefit,
+                                 r.get('actor_origin') == 'human-authenticated'))
+        latest_use = {use: _latest([(use, at, state) for at, state in entries])[use][1] for use, entries in uses.items()}
+        unlinked_benefits.update(identity for use, identity, *_rest in benefits if use is not None and use not in referenced)
+        requests[request] = {'keys': sorted(keys), 'anchor': anchor, 'uses': latest_use, 'benefits': benefits}
+    orphans = 0
+    for key, (request, _gap) in decided.items():
+        item = found[key]
+        if request is None and start_at <= item['first_at'] < end_at and not _lineage_excluded(item, filters):
+            count = sum(1 for _at, r in item['link_rows'] if value('upstream_outcome_id', r.get('upstream_outcome_id')))
+            gaps[key[0], 'reference_without_request'] += count
+            orphans += count
+    after = 0
+    for _row, r in _outcome_records(connection):
+        if r.get('upstream_outcome_id') is None and r.get('upstream_result_version') is None:
+            continue
+        at = usage.parse_timestamp(r.get('at'))
+        if at is not None and at > as_of and (value('upstream_outcome_id', r.get('upstream_outcome_id'))
+                                              or value('upstream_result_version', r.get('upstream_result_version'))):
+            after += 1
+    fields, public = {}, {}
+    if claims:
+        import consumer  # the existing OA Project links and public labels; consumer imports this module at load time
+        import economics  # economics imports this module at load time
+        fields = read_memo(connection, ('feedback_outcome_fields', as_of), lambda: economics.outcome_fields(connection, as_of=as_of))
+        _links, public = consumer._oa_project_codes(connection)
+    deliveries = {}
+    links = []
+    for claim in claims.values():
+        producer, upstream, version, request = claim['producer'], claim['upstream'], claim['version'], claim['request']
+        facts = requests[request]
+        keys = facts['keys']
+        if request not in deliveries:
+            deliveries[request] = (_request_delivery(keys, found, performance, owners), _link_project(keys, fields))
+        delivery, (receiving_code, receiving_attribution) = deliveries[request]
+        upstream_key = (producer, upstream)
+        item = found.get(upstream_key)
+        upstream_code, upstream_attribution = _link_project([upstream_key], fields) if item is not None else (None, None)
+        good, failed_only = _upstream_versions(item) if item is not None else ({}, set())
+        produced_at = good.get(version)
+        use_states = {facts['uses'].get(use, 'referenced') for use in claim['use_ids']}
+        used_at = claim['used_at']
+        if upstream_key in keys:
+            reason = 'self_link'
+        elif delivery['state'] == 'failed':
+            reason = 'downstream_failed'
+        elif use_states and use_states <= {'not-used'}:
+            reason = 'declared_not_used'
+        elif receiving_code is None:
+            reason = 'unsupported_attribution'
+        elif item is None:
+            reason = 'unresolved_upstream'
+        elif upstream_code is None:
+            reason = 'unsupported_attribution'
+        elif upstream_code == receiving_code:
+            reason = 'same_project'
+        elif version is None:
+            reason = 'missing_upstream_version'
+        elif version in failed_only:
+            reason = 'upstream_failed'
+        elif produced_at is None:
+            reason = 'upstream_version_not_produced'
+        elif produced_at > used_at or (delivery['at'] is not None and produced_at > delivery['at']):
+            reason = 'reversed_order'
+        elif any(other != version and produced_at < when <= used_at for other, when in good.items()):
+            reason = 'stale_version'
+        elif not claim['use_ids']:
+            reason = 'missing_use_id'
+        elif not use_states & {'used', 'referenced'}:
+            reason = 'use_unknown'
+        elif delivery['state'] not in ('verified', 'repaired'):
+            reason = 'receiving_not_verified'
+        else:
+            reason = None
+        state = 'rejected' if reason in LINK_REJECTED else 'possible' if reason in LINK_POSSIBLE else 'verified'
+        node = decided[upstream_key][0] if item is not None and decided[upstream_key][0] is not None else ('outcome', *upstream_key)
+        links.append({**claim, 'state': state, 'reason': reason, 'node': node, 'delivery': delivery, 'anchor': facts['anchor'],
+                      'delivered_at': delivery['at'], 'receiving_keys': keys, 'produced_at': produced_at,
+                      'upstream_code': upstream_code, 'upstream_attribution': upstream_attribution,
+                      'receiving_code': receiving_code, 'receiving_attribution': receiving_attribution})
+    # A cycle of claims cannot all be true and is never resolved by choosing a direction: every claim in it is rejected.
+    open_links = [link for link in links if link['state'] != 'rejected']
+    component, sizes = _cycle_components((link['node'], link['request']) for link in open_links)
+    for link in open_links:
+        root = component.get(link['node'])
+        if root is not None and root == component.get(link['request']) and sizes[root] > 1:
+            link['state'], link['reason'] = 'rejected', 'cyclic_link'
+    benefit_states = Counter()
+    for link in links:
+        statements = [entry for entry in requests[link['request']]['benefits'] if entry[0] in link['use_ids']]
+        trusted = _latest([(identity, at, benefit) for _use, identity, at, benefit, authenticated in statements if authenticated])
+        values = {benefit for _at, benefit in trusted.values()}
+        if values:
+            link['benefit'] = 'conflicting' if len(values) > 1 else 'attested' if values == {'stated'} else 'not_stated'
+        else:
+            link['benefit'] = 'unauthenticated' if statements else 'unknown'
+        if link['state'] == 'verified':
+            benefit_states[link['benefit']] += 1
+    verified = [link for link in links if link['state'] == 'verified']
+    by_state = Counter(link['state'] for link in links)
+    possible_by_reason = {reason: 0 for reason in LINK_POSSIBLE}
+    rejected_by_reason = {reason: 0 for reason in LINK_REJECTED}
+    for link in links:
+        if link['state'] == 'possible':
+            possible_by_reason[link['reason']] += 1
+        elif link['state'] == 'rejected':
+            rejected_by_reason[link['reason']] += 1
+    rows = []
+    for link in links:
+        uses = sorted(link['use_ids'])
+        outcome_ids = sorted(link['outcomes'])
+        rows.append({
+            'producer': link['producer'], 'receiving_request_id': link['request'][1],
+            'receiving_outcome_ids': outcome_ids[:REQUEST_OUTCOME_IDS], 'upstream_outcome_id': link['upstream'],
+            'upstream_result_version': link['version'], 'use_ids': uses[:LINK_USE_IDS], 'use_ids_omitted': max(0, len(uses) - LINK_USE_IDS),
+            'reference_receipts': link['receipts'], 'state': link['state'], 'reason': link['reason'], 'benefit': link['benefit'],
+            'used_at': link['used_at'], 'upstream_produced_at': _feedback_iso(link['produced_at']),
+            'receiving_delivery': link['delivery']['state'], 'receiving_delivery_basis': link['delivery']['basis'],
+            'receiving_delivered_at': _feedback_iso(link['delivery']['at']),
+            'upstream_project': public.get(link['upstream_code'], link['upstream_code']) if link['upstream_code'] else None,
+            'upstream_attribution': link['upstream_attribution'],
+            'receiving_project': public.get(link['receiving_code'], link['receiving_code']) if link['receiving_code'] else None,
+            'receiving_attribution': link['receiving_attribution']})
+    rows.sort(key=lambda row: (LINK_STATES.index(row['state']), -row['used_at'].timestamp(), row['producer'], row['receiving_request_id'],
+                               row['upstream_outcome_id'], row['upstream_result_version'] or ''))
+    limit = parsed['detail_limit']
+    detail = [{**row, 'used_at': _feedback_iso(row['used_at']), 'local_date': row['used_at'].astimezone(zone).date().isoformat()}
+              for row in rows[:limit]]
+    gap_rows = [{'field': LINK_GAPS[reason][0], 'reason': reason, 'count': count, 'owner': producer, 'detail': LINK_GAPS[reason][1]}
+                for (producer, reason), count in sorted(gaps.items()) if count]
+    support = {}
+    for producer in producers:
+        counts = receipts_with[producer]
+        support[producer] = {'status': 'observed' if counts['upstream_outcome_id'] else 'not_emitted',
+                             'reference_receipts': counts['upstream_outcome_id'],
+                             'receipts_with': {field: counts[field] for field in LINK_FIELDS},
+                             'fields_needed': [field for field in LINK_FIELDS if not counts[field]]}
+    acquisition = (_acquisition(connection, verified, found, as_of, public, managed, portfolio) if verified else
+                   {'status': 'no_verified_links', 'basis': ACQUISITION_BASIS, 'upstream': None, 'receiving': None, 'endpoints': None,
+                    'by_project': [], 'reconciliation': None, 'spans': None})
+    return {
+        'status': 'observed', 'version': DOWNSTREAM_USE_VERSION, 'definition': DOWNSTREAM_USE_DEFINITION,
+        'metric_ids': dict(DOWNSTREAM_USE_METRICS), 'metric_versions': {metric: 1 for metric in DOWNSTREAM_USE_METRICS.values()},
+        'basis': DOWNSTREAM_USE_BASIS, 'transitive_value_inferred': False,
+        'population': population, 'eligible': len(eligible), 'excluded': sum(excluded.values()),
+        'excluded_by_reason': dict(sorted(excluded.items())),
+        'requests_digest': _digest(f'{request[0]}\x1f{request[1]}' for request, _keys, _anchor in eligible),
+        'totals': {
+            'links': len(verified), 'possible_links': by_state['possible'], 'rejected_links': by_state['rejected'],
+            'link_identities': len(links), 'reference_receipts': sum(link['receipts'] for link in links),
+            'upstream_results': len({(link['producer'], link['upstream'], link['version']) for link in verified}),
+            'upstream_outcomes': len({(link['producer'], link['upstream']) for link in verified}),
+            'receiving_results': len({link['request'] for link in verified}),
+            'upstream_projects': len({link['upstream_code'] for link in verified}),
+            'receiving_projects': len({link['receiving_code'] for link in verified}),
+            'attested_benefit': benefit_states['attested'],
+            'basis': 'independent counts: links are verified (upstream result, receiving request) identities, however many receipts '
+                     'or imports repeat them; upstream results, receiving results and projects are each distinct over verified links.'},
+        'links_by_state': {state: by_state[state] for state in LINK_STATES},
+        'possible_by_reason': possible_by_reason, 'rejected_by_reason': rejected_by_reason,
+        'enablement': {'direct': len(verified), 'attested_benefit': benefit_states['attested'], 'possible': by_state['possible'],
+                       'basis': 'direct: a verified link (structured use of a produced version by a verified result in a distinct '
+                                'project). attested_benefit: the subset whose use an authenticated human stated a benefit for. possible: '
+                                'a reference that is not yet verifiable; never counted as enablement.'},
+        'benefit': {**{state: benefit_states[state] for state in LINK_BENEFITS},
+                    'on_unverified_links': sum(link['benefit'] == 'attested' for link in links if link['state'] != 'verified'),
+                    'without_use_link': len(unlinked_benefits), 'basis': LINK_BENEFIT_BASIS},
+        'coverage': {'reference_receipts': sum(link['receipts'] for link in links), 'references_after_cutoff': after,
+                     'references_without_request': orphans, 'gaps': gap_rows, 'producer_support': support,
+                     'basis': 'a gap names the producer that owns the missing field. references_after_cutoff counts every receipt '
+                              'timed after as_of that carries an upstream reference, across the ledger and regardless of filters; '
+                              'it is never joined.'},
+        'acquisition': acquisition,
+        'not_inferred': ['a link from shared sessions, folders, Projects, names, free text or coincident timing',
+                         'value through a chain of links', 'benefit from use, delivery or acceptance',
+                         'upstream cost charged again to a receiving project', 'human time'],
+        'detail': detail,
+        'truncation': {'total': len(rows), 'shown': len(detail), 'omitted': len(rows) - len(detail), 'limit': limit,
+                       'order': 'state (verified, possible, rejected), then used_at descending, producer, receiving_request_id, '
+                                'upstream_outcome_id and upstream_result_version ascending'},
     }

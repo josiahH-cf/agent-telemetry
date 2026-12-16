@@ -296,6 +296,195 @@ class WorkflowComparisonTests(unittest.TestCase):
         empty = consumer.consumer_view(PROJECT_ROOT, Path(self.temporary.name) / "no-store", {"feedback": {"version": 1}}, now=NOW)
         self.assertIsNone(empty["feedback"]["workflow_comparison"])
 
+    def test_a_producer_that_emits_no_upstream_reference_is_a_named_coverage_gap(self) -> None:
+        """AT06 on legacy receipts: no link is invented from shared sessions, folders or Projects; the missing fields are named."""
+        downstream = self.view["downstream_use"]
+        self.assertEqual(downstream["totals"]["links"], 0)
+        self.assertEqual(downstream["links_by_state"], {"verified": 0, "possible": 0, "rejected": 0})
+        support = downstream["coverage"]["producer_support"]["obsidian-agent"]
+        self.assertEqual(support["status"], "not_emitted")
+        self.assertEqual(support["fields_needed"], ["upstream_outcome_id", "upstream_result_version", "use_id"])
+        self.assertEqual(downstream["requests_digest"], self.view["request_lineage"]["requests_digest"])
+
+
+# AT06 cross-project enablement. Every value is synthetic; receipts go through the real restricted receipt path.
+from tests.test_workspace_accounting import (  # noqa: E402
+    AT06_FEEDBACK, T, at06_feedback, at06_store, duplicate_link_rows, implementation_rows, owner_timing, research_rows,
+    second_receiver_rows, use_reference)
+
+
+def receiver(seq: int, outcome: str, project: str, intent: str, *, upstream: str | None = "run-up", version: str | None = "uv1",
+             use_id: str | None = None, state: str | None = "verified", reference_at: str = "09:05:00Z", **extra: object) -> list[dict[str, object]]:
+    """A receiving outcome that started at 09:00, referenced an upstream result and was (optionally) delivered by 10:00."""
+    rows = [receipt(seq, "outcome.started", outcome, project, session=None, at=T + "09:00:00Z", parent_intent_id=intent)]
+    reference_time = reference_at if "T" in reference_at else T + reference_at
+    rows.append(use_reference(seq + 1, outcome, project, upstream, version, use_id if use_id is not None else f"use-{outcome}",
+                              session=None, at=reference_time, **extra))
+    if state:
+        rows.append(owner_timing(seq + 2, outcome, T + "09:00:00Z", T + "10:00:00Z", state))
+    return rows
+
+
+def rejection_rows() -> list[dict[str, object]]:
+    """One valid upstream result (run-up, uv1, project_research) and one receiving request per acceptance case."""
+    r = receipt
+    produced = lambda seq, outcome, project, at, version: r(seq, "result.produced", outcome, project, session=None, at=T + at,
+                                                            status="succeeded", result_version=version)
+    started = lambda seq, outcome, project, at, intent: r(seq, "outcome.started", outcome, project, session=None, at=T + at, parent_intent_id=intent)
+    rows = [started(1, "run-up", "project_research", "08:00:00Z", "intent-up"), produced(2, "run-up", "project_research", "08:30:00Z", "uv1")]
+    rows += receiver(10, "run-ok", "project_impl", "intent-ok")
+    # A self-link: the outcome names its own result.
+    rows += [produced(20, "run-self", "project_impl", "09:01:00Z", "sv1")] + receiver(21, "run-self", "project_impl", "intent-self", upstream="run-self", version="sv1")
+    # A cycle: each of two projects claims the other's result enabled it.
+    rows += [produced(30, "run-cyc-a", "project_impl", "09:00:00Z", "ca1"), produced(31, "run-cyc-b", "project_second", "09:00:00Z", "cb1")]
+    rows += receiver(32, "run-cyc-a", "project_impl", "intent-cyc-a", upstream="run-cyc-b", version="cb1", reference_at="09:10:00Z")
+    rows += receiver(35, "run-cyc-b", "project_second", "intent-cyc-b", upstream="run-cyc-a", version="ca1", reference_at="09:10:00Z")
+    # Correlation only: another project's verified work at the same time, with no structured reference.
+    rows += [started(40, "run-corr", "project_second", "09:00:00Z", "intent-corr"), owner_timing(41, "run-corr", T + "09:00:00Z", T + "10:00:00Z")]
+    # Reversed order: the use predates the upstream version it names.
+    rows += [started(50, "run-late-up", "project_research", "08:00:00Z", "intent-late-up"), produced(51, "run-late-up", "project_research", "09:30:00Z", "lv1")]
+    rows += receiver(52, "run-rev", "project_impl", "intent-rev", upstream="run-late-up", version="lv1")
+    # A stale version: tv1 was superseded by tv2 before the use.
+    rows += [started(60, "run-two-ver", "project_research", "07:00:00Z", "intent-two-ver"), produced(61, "run-two-ver", "project_research", "08:00:00Z", "tv1"),
+             produced(62, "run-two-ver", "project_research", "08:30:00Z", "tv2")]
+    rows += receiver(63, "run-stale", "project_impl", "intent-stale", upstream="run-two-ver", version="tv1")
+    rows += receiver(70, "run-unattr", "project_unlinked", "intent-unattr")      # the receiving Project is not mapped
+    rows += receiver(80, "run-same", "project_research", "intent-same")          # the same project as the upstream
+    rows += receiver(90, "run-fail", "project_impl", "intent-fail", state="failed")
+    rows += receiver(100, "run-future", "project_impl", "intent-future", reference_at="2026-09-16T13:00:00Z")  # after the read
+    rows += receiver(110, "run-unverified", "project_impl", "intent-unverified", state=None)
+    rows += receiver(120, "run-nover", "project_impl", "intent-nover", version=None)
+    rows += [r(130, "outcome.started", "run-nouse", "project_impl", session=None, at=T + "09:00:00Z", parent_intent_id="intent-nouse"),
+             r(131, "phase.changed", "run-nouse", "project_impl", session=None, at=T + "09:05:00Z", upstream_outcome_id="run-up",
+               upstream_result_version="uv1"), owner_timing(132, "run-nouse", T + "09:00:00Z", T + "10:00:00Z")]
+    rows += receiver(140, "run-ghost", "project_impl", "intent-ghost", upstream="run-missing", version="mv1")
+    rows += receiver(150, "run-free", "project_impl", "intent-free", upstream="the research report PRIVATE_PROSE")  # free text never joins
+    rows += receiver(160, "run-notused", "project_impl", "intent-notused", observed_use="not-used")
+    return rows
+
+
+class CrossProjectEnablementTests(unittest.TestCase):
+    """AT06: directed links come only from structured producer references to a verified result in a distinct, resolved project."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.temporary = tempfile.TemporaryDirectory()
+        base = Path(cls.temporary.name)
+        cls.config = at06_store(base / "many", research_rows() + implementation_rows() + duplicate_link_rows() + second_receiver_rows())
+        cls.feedback = at06_feedback(cls.config)
+        cls.view = cls.feedback["downstream_use"]
+        cls.rejections = at06_store(base / "rejections", rejection_rows(), {})
+        cls.rejected = at06_feedback(cls.rejections)["downstream_use"]
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.temporary.cleanup()
+
+    @staticmethod
+    def link(view: dict[str, object], request_id: str) -> dict[str, object]:
+        return next(row for row in view["detail"] if row["receiving_request_id"] == request_id)  # type: ignore[index, union-attr]
+
+    def test_research_enables_two_projects_as_two_verified_links_and_two_receiving_results(self) -> None:
+        view = self.view
+        self.assertEqual(view["status"], "observed")
+        totals = view["totals"]
+        self.assertEqual((totals["links"], totals["receiving_results"], totals["upstream_results"], totals["upstream_outcomes"]), (2, 2, 1, 1))
+        self.assertEqual((totals["link_identities"], totals["reference_receipts"]), (2, 3))  # the duplicate link is one link
+        self.assertEqual((totals["upstream_projects"], totals["receiving_projects"]), (1, 2))
+        self.assertEqual(view["links_by_state"], {"verified": 2, "possible": 0, "rejected": 0})
+        self.assertEqual(view["enablement"]["direct"], 2)
+        self.assertEqual(view["enablement"]["attested_benefit"], 1)  # only run-impl's use carries an authenticated benefit
+        self.assertEqual(view["enablement"]["possible"], 0)
+        self.assertFalse(view["transitive_value_inferred"])
+        impl, second = self.link(view, "intent-impl"), self.link(view, "intent-second")
+        for row in (impl, second):
+            self.assertEqual((row["state"], row["reason"], row["upstream_outcome_id"], row["upstream_result_version"]),
+                             ("verified", None, "run-research", "rv1"))
+            self.assertEqual((row["upstream_project"], row["upstream_attribution"]), ("proj-f2d91d0e", "exact"))
+            self.assertEqual(row["receiving_delivery"], "verified")
+        self.assertEqual((impl["receiving_project"], second["receiving_project"]), ("obsidian-agent", "obsidian-system"))
+        self.assertEqual((impl["use_ids"], impl["reference_receipts"], impl["benefit"]), (["use-impl"], 2, "attested"))
+        self.assertEqual(second["benefit"], "unknown")
+        self.assertEqual(impl["used_at"], T + "09:05:00Z")
+        self.assertEqual(impl["upstream_produced_at"], T + "08:30:00Z")
+        # The view uses the same request population as every other feedback section.
+        lineage = self.feedback["request_lineage"]
+        self.assertEqual((view["eligible"], view["requests_digest"]), (lineage["eligible"], lineage["requests_digest"]))
+
+    def test_repeated_import_and_re_read_change_nothing(self) -> None:
+        collect(self.config)
+        again = at06_feedback(self.config)["downstream_use"]
+        self.assertEqual(again["totals"], self.view["totals"])
+        self.assertEqual(again["detail"], self.view["detail"])
+        self.assertEqual(again["acquisition"]["upstream"], self.view["acquisition"]["upstream"])
+
+    def test_each_unsupported_claim_is_rejected_or_left_unverified_with_one_reason(self) -> None:
+        view = self.rejected
+        states = {row["receiving_request_id"]: (row["state"], row["reason"]) for row in view["detail"]}
+        expected = {
+            "intent-ok": ("verified", None),
+            "intent-self": ("rejected", "self_link"),
+            "intent-cyc-a": ("rejected", "cyclic_link"), "intent-cyc-b": ("rejected", "cyclic_link"),
+            "intent-rev": ("rejected", "reversed_order"),
+            "intent-stale": ("rejected", "stale_version"),
+            "intent-unattr": ("rejected", "unsupported_attribution"),
+            "intent-same": ("rejected", "same_project"),
+            "intent-fail": ("rejected", "downstream_failed"),
+            "intent-notused": ("rejected", "declared_not_used"),
+            "intent-unverified": ("possible", "receiving_not_verified"),
+            "intent-nover": ("possible", "missing_upstream_version"),
+            "intent-nouse": ("possible", "missing_use_id"),
+            "intent-ghost": ("possible", "unresolved_upstream"),
+        }
+        self.assertEqual(states, expected)
+        self.assertNotIn("intent-corr", states)   # correlation alone never forms a link
+        self.assertNotIn("intent-future", states)  # the reference is timed after the read's cutoff
+        self.assertNotIn("intent-free", states)    # a free-text upstream was dropped at ingestion and joins nothing
+        self.assertEqual(view["links_by_state"], {"verified": 1, "possible": 4, "rejected": 9})
+        self.assertEqual(sum(view["rejected_by_reason"].values()), 9)
+        self.assertEqual(sum(view["possible_by_reason"].values()), 4)
+        self.assertEqual(view["totals"]["links"], 1)
+        self.assertEqual(view["enablement"], {**view["enablement"], "direct": 1, "possible": 4, "attested_benefit": 0})
+        coverage = view["coverage"]
+        self.assertEqual(coverage["references_after_cutoff"], 1)
+        gaps = {(gap["field"], gap["reason"]): gap["count"] for gap in coverage["gaps"]}
+        self.assertEqual(gaps, {("upstream_outcome_id", "reference_without_upstream_outcome"): 1,
+                                ("upstream_result_version", "reference_without_version"): 1,
+                                ("use_id", "reference_without_use_id"): 1})
+        self.assertTrue(all(gap["owner"] == "obsidian-agent" for gap in coverage["gaps"]))
+        self.assertEqual(coverage["producer_support"]["obsidian-agent"]["status"], "observed")
+        self.assertNotIn("PRIVATE_PROSE", json.dumps(view))
+
+    def test_removing_the_explicit_use_link_leaves_no_verified_downstream_benefit(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            config = at06_store(Path(temporary), research_rows() + implementation_rows(reference=False))
+            feedback = at06_feedback(config)
+        view = feedback["downstream_use"]
+        self.assertEqual((view["totals"]["links"], view["enablement"]["direct"], view["enablement"]["attested_benefit"]), (0, 0, 0))
+        self.assertEqual(view["benefit"]["without_use_link"], 1)
+        self.assertEqual(view["acquisition"]["status"], "no_verified_links")
+        # The receiving request's own stated benefit stays an AT05 fact; it never becomes cross-project benefit.
+        result = next(row for row in feedback["result_evidence"]["detail"] if row["request_id"] == "intent-impl")
+        self.assertEqual(result["benefit"]["state"], "stated")
+
+    def test_future_evidence_never_joins_an_earlier_cutoff(self) -> None:
+        early = at06_feedback(self.config, {"as_of": T + "09:02:00Z"})["downstream_use"]
+        self.assertEqual(early["totals"]["links"], 0)
+        self.assertEqual(early["coverage"]["references_after_cutoff"], 3)
+        middle = at06_feedback(self.config, {"as_of": T + "10:30:00Z"})["downstream_use"]
+        # By 10:30 both uses are visible, but only run-second's delivery (10:00) has arrived.
+        states = {row["receiving_request_id"]: (row["state"], row["reason"]) for row in middle["detail"]}
+        self.assertEqual(states, {"intent-second": ("verified", None), "intent-impl": ("possible", "receiving_not_verified")})
+        self.assertEqual(middle["benefit"]["attested"], 0)
+
+    def test_default_reads_carry_no_downstream_section(self) -> None:
+        default = consumer.consumer_view(PROJECT_ROOT, state_of(self.config), {}, now=NOW)
+        self.assertNotIn("feedback", default)
+        self.assertNotIn("downstream_use", json.dumps(default))
+        self.assertNotIn("upstream_result_version", json.dumps(default))
+        empty = consumer.consumer_view(PROJECT_ROOT, Path(self.temporary.name) / "no-store", {"feedback": {"version": 1}}, now=NOW)
+        self.assertIsNone(empty["feedback"]["downstream_use"])
+
 
 if __name__ == "__main__":
     unittest.main()

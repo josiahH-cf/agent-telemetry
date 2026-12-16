@@ -799,8 +799,11 @@ def consumer_view(project_root: Path, state_root: Path, scope: dict[str, Any] | 
                 except ValueError as error:
                     view["top_sessions"] = {"status": "error", "error": str(error)}
             if "feedback" in scope:
+                # AT06 reconciles cross-project acquisition to this read's own lifetime accounting total and managed sessions.
+                totals = view["accounting"].get("totals") if isinstance(view.get("accounting"), dict) else None
                 view["feedback"] = outcome_quality.feedback_view(connection, scope.get("feedback"), now=now,
-                                                                 attention=attention_evidence(project_root, state_root, now))
+                                                                 attention=attention_evidence(project_root, state_root, now), managed=managed,
+                                                                 portfolio=totals.get("lifetime") if isinstance(totals, dict) else None)
             _add_execution_timing(view, connection, scope, now)
             view["freshness"] = freshness_view(project_root, state_root, view["capacity"], view["collection"], view["publication"], now)
     finally:
@@ -814,7 +817,7 @@ def feedback_unavailable(now: dt.datetime, reason: str) -> dict[str, Any]:
             "status_reasons": [reason], "observed_at": _iso(now), "metric_ids": dict(outcome_quality.FEEDBACK_METRICS),
             "metric_versions": dict(outcome_quality.FEEDBACK_METRIC_VERSIONS), "generation": {"status": reason},
             **{key: None for key in outcome_quality.FEEDBACK_ANCHORS}, "request_lineage": None, "workflow_comparison": None,
-            "involvement": None, "result_evidence": None, "detail": [], "truncation": None}
+            "involvement": None, "result_evidence": None, "downstream_use": None, "detail": [], "truncation": None}
 
 
 def _add_execution_timing(view, connection, scope, now) -> None:

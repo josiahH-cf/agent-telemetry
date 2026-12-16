@@ -583,5 +583,123 @@ class NativeAccountingTests(unittest.TestCase):
         self.assertNotIn(interval, json.dumps(public))
 
 
+class CrossProjectPrivacyTests(unittest.TestCase):
+    """AT06: links are a restricted read; default reads, economics, accounting and the public tier are unchanged by them."""
+
+    PRIVATE = ('run-research', 'run-impl', 'run-second', 'rv1', 'iv1', 'use-impl', 'use-second', 'intent-impl', 'intent-second',
+               'project_research', 'project_impl', 'project_second', 'fb-impl')
+
+    @classmethod
+    def setUpClass(cls):
+        from tests.test_workspace_accounting import (at06_store, duplicate_link_rows, implementation_rows, research_rows,
+                                                     second_receiver_rows)
+        cls.temp = tempfile.TemporaryDirectory()
+        base = Path(cls.temp.name)
+        rows = research_rows() + implementation_rows() + duplicate_link_rows() + second_receiver_rows()
+        cls.linked = at06_store(base/'linked', rows)
+        # The same work with every structured upstream reference removed.
+        stripped = [{k: v for k, v in row.items() if k not in ('upstream_outcome_id', 'upstream_result_version')} for row in rows]
+        cls.unlinked = at06_store(base/'unlinked', stripped)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def public(self, config):
+        import collect
+        import shutil
+        from contextlib import closing, redirect_stderr
+        import io
+        from tests.test_observatory import loop_snapshot
+        state = state_of(config)
+        out = Path(str(config['cache_root'])).parent/'public'
+        shutil.rmtree(out, ignore_errors=True)
+        (out/'data'/'history').mkdir(parents=True)
+        shutil.copytree(PROJECT_ROOT/'data'/'schema', out/'data'/'schema')
+        errors = io.StringIO()
+        with redirect_stderr(errors), closing(observatory.connect_store(state/observatory.STORE_NAME)) as connection:
+            summary = observatory.public_summary(connection)
+            rows = outcomes.public_rows(connection)[0]
+        snapshot = loop_snapshot()
+        snapshot.update({'generated_at': NOW.isoformat(), 'collection': {'date': NOW.date().isoformat()}, '_observatory_state_root': str(state)})
+        snapshot['metrics']['observatory'] = summary
+        with redirect_stderr(errors):
+            collect.write_outputs(snapshot, out)
+        files = [path for path in sorted((out/'data').rglob('*'))
+                 if path.is_file() and path.suffix in {'.js', '.json', '.jsonl'} and 'schema' not in path.parts]
+        published = '\n'.join(path.read_text(encoding='utf-8') for path in files)
+        # Data rows only: the public metric catalog may name receipt fields in its sanitized definitions.
+        dataset = '\n'.join(path.read_text(encoding='utf-8') for path in files if path.name != 'metrics.jsonl' and path.suffix == '.jsonl')
+        return rows, published, dataset, errors.getvalue()
+
+    def test_public_outputs_carry_no_relationship_or_private_key(self):
+        rows, published, dataset, errors = self.public(self.linked)
+        baseline = self.public(self.unlinked)[0]
+        self.assertEqual(len(rows), 3)  # the three outcomes are published as counts and enums
+        self.assertEqual(rows, baseline)  # a structured link adds nothing to any public row
+        self.assertIn('outc-', dataset)
+        for value in self.PRIVATE:
+            with self.subTest(value=value):
+                self.assertNotIn(value, json.dumps(rows))
+                self.assertNotIn(value, published)
+                self.assertNotIn(value, errors)
+        for key in ('upstream_outcome_id', 'upstream_result_version', 'use_id', 'receiving_request_id', 'receiving_project'):
+            with self.subTest(key=key):
+                self.assertNotIn(key, json.dumps(rows))
+                self.assertNotIn(key, dataset)
+        for key in ('downstream_use', 'receiving_request_id', 'attested_benefit'):
+            self.assertNotIn(key, published)
+
+    def test_default_read_mapping_accounting_and_economics_are_unchanged_by_links(self):
+        def read(config, scope):
+            return consumer.consumer_view(PROJECT_ROOT, state_of(config), scope, now=NOW)
+
+        linked, unlinked = read(self.linked, {'days': 7}), read(self.unlinked, {'days': 7})
+        self.assertNotIn('feedback', linked)
+        for key in ('accounting', 'oa_attribution', 'projects', 'period'):
+            self.assertEqual(linked[key], unlinked[key], key)
+        self.assertEqual(linked['economics']['report'], unlinked['economics']['report'])
+        self.assertEqual(linked['quality']['performance'], unlinked['quality']['performance'])
+        path = state_of(self.linked)/observatory.STORE_NAME
+        before = hashlib.sha256(path.read_bytes()).hexdigest()
+        with_links = read(self.linked, {'days': 7, 'feedback': {'version': 1, 'start': '2026-09-15', 'end': '2026-09-16', 'timezone': 'UTC'}})
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)  # the read never writes
+        self.assertEqual(with_links['feedback']['downstream_use']['totals']['links'], 2)
+        self.assertEqual(with_links['accounting'], linked['accounting'])  # a link never moves cost between projects
+        downstream = read(self.unlinked, {'feedback': {'version': 1, 'start': '2026-09-15', 'end': '2026-09-16', 'timezone': 'UTC'}})
+        self.assertEqual(downstream['feedback']['downstream_use']['totals']['links'], 0)
+
+    def test_the_feedback_read_with_links_keeps_the_one_receipt_pass(self):
+        import sqlite3
+        from unittest import mock
+        import outcome_quality
+
+        def traced(scope):
+            seen = []
+            connect = sqlite3.connect
+
+            def tracing(*args, **kwargs):
+                connection = connect(*args, **kwargs)
+                connection.set_trace_callback(lambda sql: seen.append(' '.join(sql.split())))
+                return connection
+
+            with mock.patch.object(sqlite3, 'connect', tracing):
+                consumer.consumer_view(PROJECT_ROOT, state_of(self.linked), scope, now=NOW)
+            return seen
+
+        plain = traced({})
+        feedback = traced({'feedback': {'version': 1, 'start': '2026-09-15', 'end': '2026-09-16', 'timezone': 'UTC'}})
+        receipt_pass = ' '.join(outcome_quality.RECEIPT_QUERY.split())
+        self.assertEqual(feedback.count(receipt_pass), 1)
+        extra = list(feedback)
+        for sql in plain:
+            if sql in extra:
+                extra.remove(sql)
+        # Link evidence comes from the shared receipt pass: no further statement reads the receipt table.
+        self.assertEqual([sql for sql in extra if 'outcome_events' in sql], [])
+        # The acquisition unions add only bounded per-session lookups for the two endpoint sessions.
+        self.assertLessEqual(len(extra), 3 + 4 * 2, extra)
+
+
 if __name__ == '__main__':
     unittest.main()

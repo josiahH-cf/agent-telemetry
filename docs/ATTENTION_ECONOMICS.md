@@ -406,3 +406,191 @@ unknown; the interval appears only under `project_scope`.
 - `coordinator` attestations are trusted because the coordinator owns the
   request. A different owner needs its own trust decision before its references
   count.
+
+## Cross-project enablement (2026-12-16, AT06)
+
+The opt-in `feedback` scope adds `downstream_use` (version 1). It answers one
+question: did a result produced in one project enable a verified result in
+another project? Related folders, shared sessions, shared Projects and work at
+the same time cannot answer it. A link exists only when the receiving work's own
+receipt names the upstream result it used. The section uses the same bounds,
+`as_of` cutoff, filters, generation and AT02 request population as the rest of
+the feedback read, from the same memoized receipt pass. Its `eligible` and
+`requests_digest` equal those of `request_lineage`. Without the scope the
+consumer does not compute it, and the no-store response carries
+`downstream_use: null`.
+
+### Producer contract
+
+The receiving outcome's producer emits the reference on any
+`outcome-receipts-v1` receipt of the receiving outcome. These fields are defined
+in [OUTCOME_ADAPTER.md](OUTCOME_ADAPTER.md#request-lineage-2026-12-16-at02):
+
+| Field | Meaning |
+| --- | --- |
+| `upstream_outcome_id` | the producer's outcome that produced the result used |
+| `upstream_result_version` | that outcome's `result_version` (else full commit) that was used |
+| `use_id` | the identity of this use; `observed_use` and `benefit` receipts refer to it |
+
+Each value is a bounded identifier. Ingestion drops any other value, so free
+text, names and paths never reach the reader and never join anything. The
+upstream outcome is looked up under the same producer.
+
+### Rules
+
+A **link identity** is (producer, upstream outcome, upstream version, receiving
+request). Duplicate receipts and repeated imports of one use are one link;
+`reference_receipts` counts the receipts. Receiving requests are the eligible
+AT02 requests. The upstream result may come from any request visible at
+`as_of`.
+
+A link takes the first reason that applies, in this order:
+
+| Order | Reason | State |
+| --- | --- | --- |
+| 1 | `self_link`: the upstream outcome belongs to the receiving request | rejected |
+| 2 | `downstream_failed`: the receiving request's delivery state is failed | rejected |
+| 3 | `declared_not_used`: on the reference receipts, every use identity's latest `observed_use` is `not-used` | rejected |
+| 4 | `unsupported_attribution`: the receiving request does not map to exactly one exact or correlated project | rejected |
+| 5 | `unresolved_upstream`: no visible outcome has the upstream id | possible |
+| 6 | `unsupported_attribution`: the upstream outcome does not map to exactly one exact or correlated project | rejected |
+| 7 | `same_project`: both endpoints map to one project | rejected |
+| 8 | `missing_upstream_version`: no version is named | possible |
+| 9 | `upstream_failed`: the named version was produced only with a failed status | rejected |
+| 10 | `upstream_version_not_produced`: the named version is not produced at `as_of` | possible |
+| 11 | `reversed_order`: the version was produced after the first use or after the receiving delivery | rejected |
+| 12 | `stale_version`: a newer version of the upstream outcome was produced before the use | rejected |
+| 13 | `missing_use_id`: no reference carries a use identity | possible |
+| 14 | `use_unknown`: on the reference receipts, every use identity's latest `observed_use` is `unknown` | possible |
+| 15 | `receiving_not_verified`: the receiving request is not delivered (verified or repaired) at `as_of` | possible |
+| 16 | `cyclic_link`: the claim lies on a cycle of request-level claims | rejected |
+
+A link with none of these reasons is **verified**. Projects come from the
+restricted as_of mapping (`economics.outcome_fields`, its `performance`
+attribution). Delivery comes from the AT05 per-outcome projection; a request
+takes its strongest outcome state. The cycle check runs over the claims that are
+not already rejected. Every claim on a cycle is rejected; no direction is
+chosen. The check only rejects claims. No chain of links is followed to infer
+value. `transitive_value_inferred` is always `false`.
+
+**Enablement** keeps three counts apart. `direct` counts verified links.
+`attested_benefit` counts the verified links whose use identity carries an
+explicit `benefit: stated` on a `human-authenticated` receipt of the receiving
+request: the latest value per `feedback_id` (else event), as in AT05. `possible`
+counts links that cannot be verified yet; they are never enablement. `benefit`
+gives verified links by `attested`, `not_stated`, `conflicting`,
+`unauthenticated` and `unknown`. It also gives `on_unverified_links` and
+`without_use_link`: benefit statements on eligible requests that carry a use
+identity no reference names. A request's own AT05 benefit is never
+cross-project benefit.
+
+Only `observed_use` on a reference receipt qualifies the link. Elsewhere,
+`observed_use` is the AT05 fact that the request's own result was used, so it
+never forms, rejects or confirms a link.
+
+**Totals** are independent counts: `links`, `upstream_results` (distinct
+producer, outcome and version), `upstream_outcomes`, `receiving_results`
+(distinct receiving requests), `upstream_projects`, `receiving_projects`,
+`link_identities`, `reference_receipts`, `possible_links`, `rejected_links` and
+`attested_benefit`. `links_by_state` sums to `link_identities`.
+`possible_by_reason` and `rejected_by_reason` list every reason, including
+zeros.
+
+### Acquisition and reconciliation
+
+When verified links exist, `acquisition` applies the established private
+`phase_usage_union` at the cutoff to four sets: the upstream outcomes, the
+receiving request outcomes, both together (`endpoints`), and each project
+(`by_project`). Each endpoint outcome follows its own resolved project. A whole
+session counts only when every owner is selected. Explicit turn portions are
+unioned. So a result reused by several links, a duplicate reference or a
+repeated import is acquired once and never charged to a receiving project.
+Dollars appear only for selected whole sessions; split portions are tokens only.
+Unpriced and unobserved amounts stay visible.
+
+`reconciliation` closes the endpoint usage against the same read's lifetime
+accounting total:
+
+```text
+portfolio_tokens = attributed_by_project + shared_across_projects
+                 + unclaimed_in_endpoint_sessions + outside_endpoint_sessions
+```
+
+`shared_across_projects` is endpoint usage that no single project's union
+claims, such as a session that two upstream projects share.
+`unclaimed_in_endpoint_sessions` is the rest of the observed sessions bound to
+an endpoint. A negative part is reported as `not_reconciled`, never clipped.
+When the accounting total is absent (a direct reader call), the status is
+`unavailable` with reason `portfolio_total_not_supplied`.
+
+`spans` gives the upstream and receiving elapsed intervals, with union and sum
+reported separately. An upstream interval runs from the outcome's first receipt
+to the version's production; a receiving interval runs from the request anchor
+to its first delivery. These are machine intervals, never human time.
+
+### Coverage
+
+`coverage.gaps` names each missing field with the producer that owns it:
+
+| Reason | Field the owner must emit |
+| --- | --- |
+| `reference_without_upstream_outcome` | `upstream_outcome_id` |
+| `reference_without_version` | `upstream_result_version` |
+| `reference_without_use_id` | `use_id` |
+| `reference_without_request` | `parent_intent_id` |
+
+`producer_support` lists each eligible producer with `observed` or
+`not_emitted`, its reference receipts and `fields_needed`.
+`references_after_cutoff` counts the reference receipts timed after `as_of`,
+across the ledger; they are never joined. Detail rows carry the minimum private
+evidence that lets the receiving owner check a link: request and outcome ids,
+upstream outcome and version, up to five use identities, state, reason,
+benefit, times, delivery basis, and both projects with their attribution.
+
+### Synthetic example
+
+A research outcome in one project produces `rv1` with 30 exact turn tokens in a
+session. An implementation in a second project (an 80-token whole session)
+references `rv1` twice under `use-impl`, is delivered and receives an
+authenticated stated benefit. A third project reuses the research session for 20
+exact tokens and references `rv1` under `use-second` (abbreviated):
+
+```json
+{"totals": {"links": 2, "upstream_results": 1, "receiving_results": 2, "link_identities": 2, "reference_receipts": 3},
+ "enablement": {"direct": 2, "attested_benefit": 1, "possible": 0},
+ "acquisition": {"upstream": {"tokens": 30}, "receiving": {"tokens": 100}, "endpoints": {"tokens": 130},
+  "reconciliation": {"status": "reconciled", "portfolio_tokens": 180, "attributed_by_project": 130,
+   "shared_across_projects": 0, "unclaimed_in_endpoint_sessions": 50, "outside_endpoint_sessions": 0}}}
+```
+
+The research cost stays 30 whether one or two projects use it. Removing the
+reference receipts leaves zero links and `benefit.without_use_link: 1`. The
+implementation's own AT05 benefit is unchanged.
+
+### Independent recomputation
+
+From the restricted store at the same `as_of`, select the receipts that carry a
+valid `upstream_outcome_id`, group them by link identity and apply the rules in
+the order above. Then compare `links_by_state`, the totals and the detail rows.
+For acquisition, call `outcome_quality.phase_usage_union` with the verified
+endpoint outcome ids and `finished_at` equal to `as_of`. Compare `portfolio_tokens`
+with `accounting.totals.lifetime.tokens` from the same read.
+
+### Preservation, gaps and rollback
+
+- Read-only: collection, the receipt adapter, request lineage, AT05 result
+  evidence, accounting, economics and the default consumer read are unchanged.
+  No test writes live data, nothing is pruned and no watch or review is started.
+- The fields stay in the restricted store and the consumer response. Public
+  datasets carry no link, use identity or upstream key. The two metric catalog
+  rows are `machine-only`.
+- No producer emits `upstream_outcome_id`, `upstream_result_version` or `use_id`
+  yet. Until a separate producer release, every request shows
+  `producer_support: not_emitted` and zero links. That is a coverage gap, not
+  evidence of no use. Verify that release by ingestion and readback against the
+  same generation and cutoff.
+- The upstream must share the receiving producer's outcome namespace. A
+  cross-producer reference stays `unresolved_upstream` until the contract names
+  the upstream producer.
+- Rollback: revert the AT06 commit. It adds a reader, two catalog rows and this
+  section. It stores nothing, so no data needs repair.

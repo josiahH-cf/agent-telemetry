@@ -376,5 +376,183 @@ class WorkflowComparisonTotalsTests(unittest.TestCase):
         self.assertEqual(filtered["workflow_comparison"]["requests_digest"], filtered["request_lineage"]["requests_digest"])
 
 
+# AT06 cross-project enablement fixture. Every value is synthetic. Receipt project ids are private OA Project ids; the
+# explicit economics links resolve each to a registered Telemetry code, so every endpoint has one exact, distinct project.
+# Sessions run in an unregistered folder, so a folder never supplies a project.
+AT06_LINKS = {"project_research": "proj-f2d91d0e", "project_impl": "obsidian-agent", "project_second": "obsidian-system",
+              "project_extra": "proj-d3be0ad3"}
+AT06_FEEDBACK = {"version": 1, "start": "2026-09-15", "end": "2026-09-16", "timezone": "UTC"}
+AT06_FOLDER = "/fixture/oa-task-workspace"
+T = "2026-09-15T"
+
+
+def owner_timing(seq: int, outcome_id: str, start: str, end: str, state: str = "verified") -> dict[str, object]:
+    """A task owner's exact delivery link (timing.interval) for one outcome."""
+    return {"interface": "outcome-receipts-v1", "producer": "obsidian-agent", "kind": "timing.interval",
+            "event_id": hashlib.sha256(f"timing:{seq}:{outcome_id}".encode()).hexdigest()[:32], "at": end, "linkage": "exact",
+            "evidence_digest": hashlib.sha256(f"timing-evidence-{seq}".encode()).hexdigest(), "timing_type": "task",
+            "task_id": f"task-{outcome_id}", "outcome_id": outcome_id, "start_at": start, "end_at": end, "terminal_state": state}
+
+
+def use_reference(seq: int, outcome_id: str, project_id: str | None, upstream: str | None, version: str | None, use_id: str | None,
+                  *, session: str | None, at: str, **extra: object) -> dict[str, object]:
+    """The receiving outcome's structured producer reference: which upstream result version this use consumed."""
+    fields: dict[str, object] = {"phase": "working", "actor_origin": "agent"}
+    for key, value in (("upstream_outcome_id", upstream), ("upstream_result_version", version), ("use_id", use_id)):
+        if value is not None:
+            fields[key] = value
+    return receipt(seq, "phase.changed", outcome_id, project_id, session=session, at=at, **fields, **extra)
+
+
+def research_rows() -> list[dict[str, object]]:
+    """A research outcome in project_research: 30 exact turn tokens in session S1, result version rv1."""
+    return [
+        receipt(1, "outcome.started", "run-research", "project_research", session=S1, at=T + "08:00:00Z", parent_intent_id="intent-research"),
+        turn(2, "run-research", "project_research", 30, session=S1, at=T + "08:10:00Z"),
+        receipt(3, "result.produced", "run-research", "project_research", session=S1, at=T + "08:30:00Z", status="succeeded", result_version="rv1"),
+        owner_timing(4, "run-research", T + "08:00:00Z", T + "08:40:00Z"),
+    ]
+
+
+def implementation_rows(*, reference: bool = True, benefit: bool = True) -> list[dict[str, object]]:
+    """An implementation in project_impl (whole session S2) that used research rv1, verified, with an attested benefit."""
+    rows = [receipt(10, "outcome.started", "run-impl", "project_impl", session=S2, at=T + "09:00:00Z", parent_intent_id="intent-impl")]
+    if reference:
+        rows.append(use_reference(11, "run-impl", "project_impl", "run-research", "rv1", "use-impl", session=S2, at=T + "09:05:00Z"))
+    rows += [receipt(12, "result.produced", "run-impl", "project_impl", session=S2, at=T + "10:30:00Z", status="succeeded", result_version="iv1"),
+             owner_timing(13, "run-impl", T + "09:00:00Z", T + "11:00:00Z")]
+    if benefit:
+        rows.append(receipt(15, "feedback.recorded", "run-impl", "project_impl", session=S2, at=T + "11:30:00Z", feedback_id="fb-impl",
+                            use_id="use-impl", benefit="stated", actor_origin="human-authenticated"))
+    return rows
+
+
+def duplicate_link_rows() -> list[dict[str, object]]:
+    """The same use of rv1 by run-impl reported again by a second receipt."""
+    return [use_reference(14, "run-impl", "project_impl", "run-research", "rv1", "use-impl", session=S2, at=T + "09:06:00Z")]
+
+
+def second_receiver_rows() -> list[dict[str, object]]:
+    """A second receiving project that reuses the research session S1 with its own exact 20-token turn."""
+    return [
+        receipt(20, "outcome.started", "run-second", "project_second", session=S1, at=T + "09:20:00Z", parent_intent_id="intent-second"),
+        use_reference(21, "run-second", "project_second", "run-research", "rv1", "use-second", session=S1, at=T + "09:25:00Z"),
+        turn(22, "run-second", "project_second", 20, session=S1, at=T + "09:30:00Z"),
+        owner_timing(23, "run-second", T + "09:20:00Z", T + "10:00:00Z"),
+    ]
+
+
+AT06_SESSIONS = {S1: [(T + "08:10:00Z", 60), (T + "09:30:00Z", 40)], S2: [(T + "09:10:00Z", 80)]}
+
+
+def at06_store(base: Path, rows: list[dict[str, object]], sessions: dict[str, list[tuple[str, int]]] | None = None) -> dict[str, object]:
+    """Synthetic transcripts and receipts collected through the real restricted receipt path into an isolated store."""
+    config = config_for(base, "personal", producer="producer-personal-sentinel", environment="personal", account="acct-personal-sentinel", host=None)
+    receipts = base / "receipts"
+    config["observatory"]["receipt_roots"] = [{"root_id": "oa_outcomes", "producer": "obsidian-agent", "environment": "personal", "path": str(receipts)}]  # type: ignore[index]
+    config["economics"] = {"project_links": dict(AT06_LINKS)}
+    for session, usage_rows in (AT06_SESSIONS if sessions is None else sessions).items():
+        write_lines(root_path(config, "wsl_claude") / "p" / f"{session}.jsonl", claude_session(session, AT06_FOLDER, usage_rows))
+    write_lines(receipts / "a.jsonl", rows)
+    collect(config)
+    return config
+
+
+def at06_feedback(config: dict[str, object], scope: dict[str, object] | None = None) -> dict[str, object]:
+    return consumer.consumer_view(PROJECT_ROOT, state_of(config), {"feedback": {**AT06_FEEDBACK, **(scope or {})}}, now=NOW)["feedback"]  # type: ignore[return-value]
+
+
+class CrossProjectAcquisitionTests(unittest.TestCase):
+    """AT06: an enabling result keeps its original acquisition cost; links never charge it again, and amounts reconcile."""
+
+    def assertReconciles(self, acquisition: dict[str, object]) -> None:
+        reconciliation = acquisition["reconciliation"]
+        self.assertEqual(reconciliation["status"], "reconciled", reconciliation)
+        parts = ("attributed_by_project", "shared_across_projects", "unclaimed_in_endpoint_sessions", "outside_endpoint_sessions")
+        self.assertTrue(all(reconciliation[part] >= 0 for part in parts))
+        self.assertEqual(sum(reconciliation[part] for part in parts), reconciliation["portfolio_tokens"])
+        by_project = sum(row["tokens"] or 0 for row in acquisition["by_project"])
+        self.assertEqual(by_project, reconciliation["attributed_by_project"])
+        self.assertEqual(by_project + reconciliation["shared_across_projects"], acquisition["endpoints"]["tokens"])
+
+    def test_one_to_many_keeps_upstream_cost_and_reconciles_to_the_portfolio_total(self) -> None:
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            one = at06_store(Path(first), research_rows() + implementation_rows())
+            many = at06_store(Path(second), research_rows() + implementation_rows() + duplicate_link_rows() + second_receiver_rows())
+            before = at06_feedback(one)["downstream_use"]
+            view = at06_feedback(many)
+            after = view["downstream_use"]
+            portfolio = consumer.consumer_view(PROJECT_ROOT, state_of(many), {}, now=NOW)["accounting"]["totals"]["lifetime"]["tokens"]
+        self.assertEqual((before["totals"]["links"], before["totals"]["receiving_results"]), (1, 1))
+        self.assertEqual((after["totals"]["links"], after["totals"]["receiving_results"], after["totals"]["upstream_results"]), (2, 2, 1))
+        # The research is acquired once: a second receiving project and a duplicate link never charge it again.
+        self.assertEqual(before["acquisition"]["upstream"]["tokens"], 30)
+        self.assertEqual(after["acquisition"]["upstream"]["tokens"], 30)
+        self.assertEqual(after["acquisition"]["receiving"]["tokens"], 100)  # 80 whole session + 20 exact turn in the reused session
+        self.assertEqual(after["acquisition"]["endpoints"]["tokens"], 130)
+        self.assertEqual({row["project"]: row["tokens"] for row in after["acquisition"]["by_project"]},
+                         {"proj-f2d91d0e": 30, "obsidian-agent": 80, "obsidian-system": 20})
+        reconciliation = after["acquisition"]["reconciliation"]
+        self.assertEqual(reconciliation["portfolio_tokens"], portfolio)
+        self.assertEqual((reconciliation["shared_across_projects"], reconciliation["unclaimed_in_endpoint_sessions"]), (0, 50))
+        self.assertEqual(reconciliation["endpoint_session_tokens"], 180)
+        self.assertReconciles(after["acquisition"])
+        self.assertReconciles(before["acquisition"])
+        spans = after["acquisition"]["spans"]
+        self.assertEqual((spans["upstream"]["intervals"], spans["upstream"]["union_seconds"]), (1, 1800))
+        self.assertEqual(spans["receiving"]["union_seconds"], 7200)  # 09:00-11:00 contains 09:20-10:00
+        self.assertEqual(spans["receiving"]["sum_seconds"], 9600)
+
+    def test_many_to_one_unions_shared_upstream_usage_and_keeps_it_visible(self) -> None:
+        sessions = {S3: [(T + "08:20:00Z", 70)], S2: [(T + "09:10:00Z", 80)], S1: [(T + "07:00:00Z", 25)]}
+        rows = [
+            receipt(1, "outcome.started", "run-up-one", "project_research", session=S3, at=T + "08:00:00Z", parent_intent_id="intent-up-one"),
+            receipt(2, "result.produced", "run-up-one", "project_research", session=S3, at=T + "08:30:00Z", status="succeeded", result_version="u1v1"),
+            receipt(3, "outcome.started", "run-up-two", "project_extra", session=S3, at=T + "08:15:00Z", parent_intent_id="intent-up-two"),
+            receipt(4, "result.produced", "run-up-two", "project_extra", session=S3, at=T + "08:45:00Z", status="succeeded", result_version="u2v1"),
+            receipt(5, "outcome.started", "run-receiver", "project_impl", session=S2, at=T + "09:00:00Z", parent_intent_id="intent-receiver"),
+            use_reference(6, "run-receiver", "project_impl", "run-up-one", "u1v1", "use-one", session=S2, at=T + "09:05:00Z"),
+            use_reference(7, "run-receiver", "project_impl", "run-up-two", "u2v1", "use-two", session=S2, at=T + "09:06:00Z"),
+            owner_timing(8, "run-receiver", T + "09:00:00Z", T + "10:00:00Z"),
+            # Unrelated usage elsewhere in the portfolio: never part of a link.
+            receipt(9, "outcome.started", "run-unrelated", "project_second", session=S1, at=T + "07:00:00Z", parent_intent_id="intent-unrelated"),
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            config = at06_store(Path(temporary), rows, sessions)
+            view = at06_feedback(config)["downstream_use"]
+            portfolio = consumer.consumer_view(PROJECT_ROOT, state_of(config), {}, now=NOW)["accounting"]["totals"]["lifetime"]["tokens"]
+        totals = view["totals"]
+        self.assertEqual((totals["links"], totals["upstream_results"], totals["upstream_outcomes"], totals["receiving_results"]), (2, 2, 2, 1))
+        self.assertEqual((totals["upstream_projects"], totals["receiving_projects"]), (2, 1))
+        acquisition = view["acquisition"]
+        # One session serves both upstream results: the union counts it once, and it belongs to neither project alone.
+        self.assertEqual(acquisition["upstream"]["tokens"], 70)
+        self.assertEqual({row["project"]: row["tokens"] for row in acquisition["by_project"]},
+                         {"proj-f2d91d0e": None, "proj-d3be0ad3": None, "obsidian-agent": 80})
+        reconciliation = acquisition["reconciliation"]
+        self.assertEqual(reconciliation["shared_across_projects"], 70)
+        self.assertEqual(reconciliation["outside_endpoint_sessions"], 25)
+        self.assertEqual(reconciliation["portfolio_tokens"], portfolio)
+        self.assertReconciles(acquisition)
+        spans = acquisition["spans"]["upstream"]
+        self.assertEqual((spans["intervals"], spans["union_seconds"], spans["sum_seconds"]), (2, 2700, 3600))
+
+    def test_without_the_accounting_total_the_reconciliation_is_unavailable_not_guessed(self) -> None:
+        import outcome_quality
+        with tempfile.TemporaryDirectory() as temporary:
+            config = at06_store(Path(temporary), research_rows() + implementation_rows())
+            connection = consumer.open_read_only(state_of(config) / observatory.STORE_NAME)
+            try:
+                with outcome_quality.read_scope(connection):
+                    view = outcome_quality.feedback_view(connection, dict(AT06_FEEDBACK), now=NOW)["downstream_use"]
+            finally:
+                connection.close()
+        self.assertEqual(view["totals"]["links"], 1)
+        self.assertEqual(view["acquisition"]["upstream"]["tokens"], 30)
+        self.assertEqual(view["acquisition"]["reconciliation"]["status"], "unavailable")
+        self.assertEqual(view["acquisition"]["reconciliation"]["reason"], "portfolio_total_not_supplied")
+        self.assertIsNone(view["acquisition"]["reconciliation"]["portfolio_tokens"])
+
+
 if __name__ == "__main__":
     unittest.main()
