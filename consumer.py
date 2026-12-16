@@ -18,6 +18,7 @@ Usage (from the repository root, read-only):
     python3 consumer.py --json --scope '{"experiment": {"milestone_outcome_ids": ["oc-..."], "arms": {"A": {"effort": "high"}, "B": {"effort": "xhigh"}}}}'
     python3 consumer.py --json --scope '{"top_sessions": {"day": "2026-11-30", "limit": 3}}'
     python3 consumer.py --json --scope '{"feedback": {"version": 1}}'   # 28 complete America/Chicago dates
+    python3 consumer.py --json --scope '{"feedback": {"version": 1, "findings": {"version": 1}}}'   # AT08 findings, opt-in
 
 Additive private fields (OA-USAGE-001): ``period`` (inclusive UTC 7/30/90-day or all-history
 usage from per-source daily events, by environment, account and source, with the current day
@@ -740,8 +741,19 @@ def consumer_view(project_root: Path, state_root: Path, scope: dict[str, Any] | 
         quality = {"status": "not-observed", "groups": [], "outcomes": [], "outcomes_total": 0,
                    "performance": outcome_quality.performance_summary(()), "performance_outcomes": []}
         if "feedback" in scope:
-            base["feedback"] = feedback_unavailable(now, "no-store")
+            base["feedback"] = feedback_unavailable(now, "no-store", scope.get("feedback"))
         return {**base, "status": "not-configured", "generation": {"status": "no-store"}, "projects": [], "sessions": [], "capacity": [], "coverage": {"roots": [], "missing": [{"source": "observatory", "status": "not-configured"}]}, "attention": attention_view(project_root, state_root, now), "publication": publication_view(state_root), "collection": dict(UNKNOWN_COLLECTION), "quality": quality, "oa_attribution": {"status": "not-configured"}, "accounting": {"status": "not-configured", "run_usage": {}, "previous_period": None, "groups": [], "shared": None, "totals": None, "repositories": [], "sessions": [], "sessions_total": 0, "outcomes": [], "outcomes_total": 0, "coverage_gaps": [{"source": "observatory", "status": "not-configured"}]}}
+    try:
+        return _store_view(project_root, state_root, store, scope, base, now)
+    except sqlite3.DatabaseError as error:
+        # Only an opted-in feedback read turns an unreadable store into a typed answer; every other read keeps its behavior.
+        if "feedback" not in scope:
+            raise
+        return {**base, "status": "error", "error": f"store unreadable: {type(error).__name__}", "generation": {"status": "read_failed"},
+                "feedback": feedback_unavailable(now, "read_failed", scope.get("feedback"))}
+
+
+def _store_view(project_root: Path, state_root: Path, store: Path, scope: dict[str, Any], base: dict[str, Any], now: dt.datetime) -> dict[str, Any]:
     connection = open_read_only(store)
     try:
         connection.execute("BEGIN")
@@ -811,13 +823,16 @@ def consumer_view(project_root: Path, state_root: Path, scope: dict[str, Any] | 
     return view
 
 
-def feedback_unavailable(now: dt.datetime, reason: str) -> dict[str, Any]:
+def feedback_unavailable(now: dt.datetime, reason: str, request: Any = None) -> dict[str, Any]:
     """The opt-in feedback slice when there is no store to read: unmeasured (null), never zero."""
-    return {"contract": outcome_quality.FEEDBACK_CONTRACT, "version": outcome_quality.FEEDBACK_VERSION, "status": "unavailable",
+    view = {"contract": outcome_quality.FEEDBACK_CONTRACT, "version": outcome_quality.FEEDBACK_VERSION, "status": "unavailable",
             "status_reasons": [reason], "observed_at": _iso(now), "metric_ids": dict(outcome_quality.FEEDBACK_METRICS),
             "metric_versions": dict(outcome_quality.FEEDBACK_METRIC_VERSIONS), "generation": {"status": reason},
             **{key: None for key in outcome_quality.FEEDBACK_ANCHORS}, "request_lineage": None, "workflow_comparison": None,
             "involvement": None, "result_evidence": None, "downstream_use": None, "matched_comparison": None, "detail": [], "truncation": None}
+    if isinstance(request, dict) and "findings" in request:
+        view["findings"] = outcome_quality.findings_unavailable(request["findings"], reason)
+    return view
 
 
 def _add_execution_timing(view, connection, scope, now) -> None:

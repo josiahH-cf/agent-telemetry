@@ -11,6 +11,7 @@ import math
 import re
 import hashlib
 import secrets
+import sqlite3
 from collections import Counter, defaultdict
 import datetime as dt
 from itertools import repeat
@@ -1437,7 +1438,8 @@ FEEDBACK_DEFAULT_TIMEZONE = 'America/Chicago'
 FEEDBACK_DEFAULT_DATES = 28
 FEEDBACK_MAX_DATES = 366
 FEEDBACK_STALE_AFTER_SECONDS = 2 * 3600
-FEEDBACK_FIELDS = frozenset({'version', 'start', 'end', 'as_of', 'timezone', 'project_id', 'workflow_identity', 'detail_limit', 'comparison'})
+FEEDBACK_FIELDS = frozenset({'version', 'start', 'end', 'as_of', 'timezone', 'project_id', 'workflow_identity', 'detail_limit', 'comparison',
+                             'findings'})
 FEEDBACK_METRICS = {
     'first_seen_outcomes': 'feedback_first_seen_outcomes',
     'supported_starts': 'feedback_supported_starts',
@@ -1558,7 +1560,9 @@ def feedback_request(connection, request, now):
     start_at, end_at = _local_midnight(start, zone), _local_midnight(end, zone)
     # AT07: the optional matched comparison is validated by its own section, so a bad comparison fails only that section.
     return {'zone': zone, 'timezone': zone_name, 'start': start, 'end': end, 'start_at': start_at, 'end_at': end_at,
-            'as_of': as_of, 'filters': filters, 'detail_limit': limit, 'today': today, 'comparison': request.get('comparison')}
+            'as_of': as_of, 'filters': filters, 'detail_limit': limit, 'today': today, 'comparison': request.get('comparison'),
+            # AT08: findings are opt-in; without the key the response shape and its cost are unchanged.
+            'findings': request.get('findings'), 'findings_requested': 'findings' in request}
 
 
 def _feedback_iso(value):
@@ -1789,6 +1793,8 @@ def feedback_view(connection, request, *, now=None, attention=None, managed=None
         view['result_evidence'] = None
         view['downstream_use'] = None
         view['matched_comparison'] = None
+        if parsed['findings_requested']:
+            view['findings'] = findings_view(connection, parsed['findings'], view=view, parsed=parsed, starts=[], sources=sources)
         return view
     found = _feedback_population(connection, parsed)
     filters = parsed['filters']
@@ -1867,6 +1873,12 @@ def feedback_view(connection, request, *, now=None, attention=None, managed=None
     view['detail'] = [_feedback_detail_row(item, zone) for item in ordered[:parsed['detail_limit']]]
     view['truncation'] = {'total': len(first), 'shown': len(view['detail']), 'omitted': len(first) - len(view['detail']),
                           'limit': parsed['detail_limit'], 'order': 'first_seen_at descending, then outcome_id ascending'}
+    if parsed['findings_requested']:
+        try:
+            view['findings'] = findings_view(connection, parsed['findings'], view=view, parsed=parsed, starts=starts, sources=sources)
+        except sqlite3.Error as error:
+            view['findings'] = findings_view(connection, parsed['findings'], view=view, parsed=parsed, starts=[], sources=sources,
+                                             read_error=type(error).__name__)
     return view
 
 
@@ -4261,3 +4273,572 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
         'truncation': {'total': len(detail), 'shown': len(shown), 'omitted': len(detail) - len(shown), 'limit': limit,
                        'order': 'side (before, after), then anchor_at ascending'},
     }
+
+
+# --------------------------------------------------------------------------- AT08 actionable findings for OA reviews
+
+FINDINGS_VERSION = 1
+FINDINGS_SUPPORTED_VERSIONS = (1,)
+FINDINGS_DEFINITION = 'docs/OUTCOME_ADAPTER.md#actionable-findings-2026-12-16-at08'
+FINDINGS_FIELDS = frozenset({'version', 'recovery_checks', 'limit'})
+FINDINGS_LIMIT = 20
+FINDINGS_MAX_CHECKS = 20
+FINDINGS_RULES = {
+    'version': 1, 'min_affected': 2, 'min_eligible': 5, 'recovery_min_denominator_share': 0.5,
+    'severity_share': {'high': 0.5, 'medium': 0.2}, 'group_rows': 10, 'sample_ids': 5,
+    'basis': 'a cause is actionable when at least min_affected items show it (one unavailable receipt root suffices); severity is the affected share of the cause\'s own '
+             'denominator (high >= 0.5, medium >= 0.2, else low), capped at medium for absence evidence and low for unanswered reviews',
+}
+FINDINGS_BOUNDARIES = ('emission', 'ingestion', 'oa_join', 'delivery', 'verified_use', 'human_feedback')
+FINDINGS_STATUSES = ('findings', 'no_finding', 'insufficient', 'stale', 'incompatible', 'partial', 'unavailable', 'error')
+RECOVERY_STATES = ('recovered', 'persists', 'not_demonstrated', 'incompatible', 'rejected')
+FINDINGS_SEVERITY = ('high', 'medium', 'low')
+# Evidence gaps: a stage nobody has evidenced yet. Returned with the same typed shape and recovery check, but never counted as an
+# actionable defect, so a population with only these gaps is no_finding.
+FINDINGS_EVIDENCE_GAPS = frozenset({'verified_use/observed_use_not_emitted', 'human_feedback/delivered_unanswered',
+                                    'oa_join/delivery_link_not_emitted_for_kind'})
+_CAUSE_KEY_RE = re.compile(r'c1:[a-z_]{1,24}/[a-z0-9_]{1,64}')
+FINDINGS_OWNERS = {
+    # The existing OA owners named by the shared contract; Telemetry returns evidence and never applies an action.
+    'review': 'OA AL08/AL09 (generation, request counts, missing joins, corrections, verified use, repeated causes, comparable periods)',
+    'research_return': 'OA AL17A/AL17B (research and report-return evidence; no Wave 5 scope change)',
+    'stability': 'OA AL19/AL21 (before and after coverage, reliability regressions, cause, affected systems and later recovery)',
+    'qualification': 'OA AL22-24/AL31 (reproducible checks and evidence gaps for final qualification and the playbook)',
+}
+# cause: boundary, evidence class, severity cap, the party that must act, the owner role, the action and the recovery condition.
+FINDINGS_CAUSES = {
+    'ingestion/receipt_root_unavailable': (
+        'ingestion', 'collection_state', 'high', 'agent-telemetry', 'stability',
+        'restore the configured receipt root on the collecting host and let the next normal collection read it; no manual import',
+        'a later healthy generation reads every receipt root with complete coverage'),
+    'ingestion/receipt_root_never_collected': (
+        'ingestion', 'collection_state', 'high', 'agent-telemetry', 'stability',
+        'confirm the receipt root path in the private configuration; the next normal collection must succeed for it',
+        'a later healthy generation reads every receipt root with complete coverage'),
+    'ingestion/receipts_rejected': (
+        'ingestion', 'collector_counter', 'medium', 'oa-producer', 'stability',
+        'return the rejection reasons to the producer owner; the writer must emit receipts the outcome-receipts-v1 reader accepts',
+        'a later healthy generation\'s last scan of every root rejects no receipt'),
+    'oa_join/missing_delivery_link': (
+        'oa_join', 'observed', 'high', 'oa-producer', 'review',
+        'the producer emits the owner task timing (timing.interval with task_id and terminal_state) or the exact single-attempt OA Run '
+        'proof for each started outcome',
+        'in a later healthy generation, a window that starts after the baseline window shows no ingested start without a delivery link '
+        'among at least the required starts'),
+    'oa_join/delivery_link_not_emitted_for_kind': (
+        'oa_join', 'absence', 'medium', 'oa-producer', 'review',
+        'the OA owner decides whether these outcome kinds should carry a delivery link; none of their starts in this population has '
+        'one, so the absence is a producer contract question, not a broken join',
+        'a later window in which these outcome kinds carry delivery evidence, or an owner decision that they need none'),
+    'oa_join/conflicting_delivery_link': (
+        'oa_join', 'observed', 'high', 'oa-producer', 'review',
+        'the producer keeps one owner for each outcome identity so its delivery link resolves to one task owner',
+        'in a later healthy generation, a later window shows no start with a conflicting delivery link among at least the required starts'),
+    'delivery/failed': (
+        'delivery', 'observed', 'high', 'oa', 'stability',
+        'the OA reliability owner reviews the failed deliveries; Telemetry names no cause beyond the failed terminal state',
+        'in a later healthy generation, a later window shows no failed delivery among at least the required delivery-evidenced starts'),
+    'verified_use/observed_use_not_emitted': (
+        'verified_use', 'absence', 'medium', 'oa-producer', 'research_return',
+        'the producer emits observed_use with a use_id on the receiving receipt (outcome-receipts-v1, optional, already accepted by this '
+        'reader); until then use stays unknown, never zero',
+        'in a later healthy generation, a later window has observed_use evidence on its delivered requests'),
+    'verified_use/reference_without_upstream_outcome': (
+        'verified_use', 'observed', 'medium', 'oa-producer', 'research_return',
+        'the producer adds upstream_outcome_id to each upstream reference', 'a later window carries no reference without upstream_outcome_id'),
+    'verified_use/reference_without_version': (
+        'verified_use', 'observed', 'medium', 'oa-producer', 'research_return',
+        'the producer adds upstream_result_version to each upstream reference', 'a later window carries no reference without upstream_result_version'),
+    'verified_use/reference_without_use_id': (
+        'verified_use', 'observed', 'medium', 'oa-producer', 'research_return',
+        'the producer adds use_id to each upstream reference', 'a later window carries no reference without use_id'),
+    'verified_use/reference_without_request': (
+        'verified_use', 'observed', 'medium', 'oa-producer', 'research_return',
+        'the producer adds parent_intent_id to the outcome that carries the reference', 'a later window carries no reference without a request'),
+    'human_feedback/delivered_unanswered': (
+        'human_feedback', 'observed', 'low', 'oa', 'review',
+        'the OA review owner decides whether these delivered results need an explicit verdict; Telemetry never requests one',
+        'in a later healthy generation, a later window has no delivered request without an authenticated verdict'),
+}
+# The comparison causes are named per metric or coverage gate; their recovery is a new declared change and comparison.
+COMPARISON_ADVERSE = {'verified_results': 'lower', 'verified_given_evidence': 'lower', 'accepted': 'lower', 'known_use': 'lower',
+                      'downstream_use': 'lower', 'rework': 'higher', 'repairs': 'higher', 'corrections': 'higher',
+                      'needs_changes': 'higher', 'manual_touches': 'higher'}
+COMPARISON_BOUNDARY = {'verified_results': 'delivery', 'verified_given_evidence': 'delivery', 'accepted': 'human_feedback',
+                       'known_use': 'verified_use', 'downstream_use': 'verified_use', 'rework': 'human_feedback', 'repairs': 'delivery',
+                       'corrections': 'human_feedback', 'needs_changes': 'human_feedback', 'manual_touches': 'human_feedback',
+                       'delivery': 'oa_join', 'origin': 'emission', 'review': 'human_feedback', 'use': 'verified_use'}
+FINDINGS_BASIS = (
+    'Findings are derived from the sections of this same feedback read (one generation, one cutoff, one population); they add no scan. '
+    'Repeated symptoms are grouped by cause, never by project, and each finding keeps every affected project count (top rows plus an '
+    'exact remainder). A finding is classified at the first boundary its evidence establishes: emission is never established because '
+    'outcome-receipts-v1 carries no creation count, and later stages of affected items are not inferred. Recovery needs a caller-supplied '
+    'recovery_check from an earlier finding, a later healthy generation, a later non-overlapping window, the same definitions and scope, '
+    'and an equivalent denominator; a newer empty generation never clears a finding, and the baseline\'s unknown items stay unknown.')
+
+
+class FindingsRequestError(ValueError):
+    """A findings request the reader will not guess; only the findings section fails."""
+
+
+def _findings_definitions():
+    return {'findings': FINDINGS_VERSION, 'rules': FINDINGS_RULES['version'], 'feedback': FEEDBACK_VERSION,
+            'request_lineage': REQUEST_LINEAGE_VERSION, 'result_evidence': RESULT_EVIDENCE_VERSION,
+            'downstream_use': DOWNSTREAM_USE_VERSION, 'matched_comparison': MATCHED_COMPARISON_VERSION}
+
+
+def findings_request(raw):
+    """(version state, limit, checks) for a findings request. Raises FindingsRequestError on a malformed request."""
+    if not isinstance(raw, dict):
+        raise FindingsRequestError('feedback.findings must be an object')
+    unknown = sorted(str(key) for key in raw if key not in FINDINGS_FIELDS)
+    if unknown:
+        raise FindingsRequestError(f'feedback.findings has unsupported fields: {", ".join(unknown)}')
+    version = raw.get('version')
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise FindingsRequestError('feedback.findings.version must be an integer')
+    limit = raw.get('limit', FINDINGS_LIMIT)
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 0 <= limit <= FINDINGS_LIMIT:
+        raise FindingsRequestError(f'feedback.findings.limit must be an integer from 0 to {FINDINGS_LIMIT}')
+    checks = raw.get('recovery_checks', [])
+    if not isinstance(checks, list) or len(checks) > FINDINGS_MAX_CHECKS:
+        raise FindingsRequestError(f'feedback.findings.recovery_checks must be a list of at most {FINDINGS_MAX_CHECKS} objects')
+    return version, limit, checks
+
+
+def _bounded_int(value):
+    return not isinstance(value, bool) and isinstance(value, int) and 0 <= value < 10 ** 12
+
+
+def _recovery_check(check):
+    """The validated earlier check, or a reason it is malformed. Nothing in it widens the read."""
+    if not isinstance(check, dict):
+        return None, 'not_an_object'
+    # The descriptive fields a finding returned with its check are accepted back and never read as inputs.
+    if set(check) - {'version', 'cause_key', 'definitions', 'timezone', 'filters', 'baseline', 'condition', 'falsified_if',
+                     'earliest_window_start_at'}:
+        return None, 'unsupported_fields'
+    key = check.get('cause_key')
+    if not isinstance(key, str) or not _CAUSE_KEY_RE.fullmatch(key):
+        return None, 'invalid_cause_key'
+    if check.get('version') != FINDINGS_VERSION or isinstance(check.get('version'), bool):
+        return None, 'unsupported_check_version'
+    definitions = check.get('definitions')
+    if not isinstance(definitions, dict) or len(definitions) > 16 or not all(
+            isinstance(k, str) and len(k) <= 32 and _bounded_int(v) for k, v in definitions.items()):
+        return None, 'invalid_definitions'
+    filters = check.get('filters')
+    if not isinstance(filters, dict) or set(filters) - {'project_id', 'workflow_identity'} or not all(
+            isinstance(v, str) and outcomes.IDENTIFIER_RE.fullmatch(v) for v in filters.values()):
+        return None, 'invalid_filters'
+    if not isinstance(check.get('timezone'), str) or len(check['timezone']) > 64:
+        return None, 'invalid_timezone'
+    baseline = check.get('baseline')
+    if not isinstance(baseline, dict):
+        return None, 'invalid_baseline'
+    parsed = {}
+    for name in ('generation_run_id', 'affected', 'denominator', 'local_dates'):
+        if not _bounded_int(baseline.get(name)):
+            return None, f'invalid_baseline_{name}'
+        parsed[name] = baseline[name]
+    for name in ('as_of', 'window_start_at', 'window_end_at'):
+        at = _feedback_instant(baseline.get(name))
+        if at is None:
+            return None, f'invalid_baseline_{name}'
+        parsed[name] = at
+    if parsed['local_dates'] < 1:
+        return None, 'invalid_baseline_local_dates'
+    versions = baseline.get('source_versions', {})
+    if not isinstance(versions, dict) or len(versions) > FEEDBACK_MAX_SOURCE_VERSIONS or not all(
+            isinstance(p, str) and outcomes.IDENTIFIER_RE.fullmatch(p) and isinstance(v, list) and len(v) <= FEEDBACK_MAX_SOURCE_VERSIONS
+            and all(isinstance(x, str) and outcomes.IDENTIFIER_RE.fullmatch(x) for x in v) for p, v in versions.items()):
+        return None, 'invalid_baseline_source_versions'
+    parsed['source_versions'] = {p: sorted(v) for p, v in versions.items()}
+    return {'cause_key': key, 'definitions': dict(definitions), 'timezone': check['timezone'], 'filters': dict(filters),
+            'baseline': parsed}, None
+
+
+def _counted_rows(counter, limit):
+    """Top rows by count plus the exact remainder, so the rows and the remainder always sum to the total."""
+    ordered = sorted(counter.items(), key=lambda pair: (-pair[1], pair[0]))
+    shown = [{'key': key, 'count': count} for key, count in ordered[:limit]]
+    rest = ordered[limit:]
+    return {'distinct': len(ordered), 'rows': shown, 'omitted_keys': len(rest), 'omitted_count': sum(count for _key, count in rest),
+            'total': sum(counter.values())}
+
+
+def _severity(count, denominator, cap):
+    share = count / denominator if denominator else None
+    thresholds = FINDINGS_RULES['severity_share']
+    level = 'high' if share is not None and share >= thresholds['high'] else 'medium' if share is not None and share >= thresholds['medium'] else 'low'
+    return FINDINGS_SEVERITY[max(FINDINGS_SEVERITY.index(level), FINDINGS_SEVERITY.index(cap))], share
+
+
+def _boundary_states(boundary, *, ingestion_ok):
+    """The state each boundary has for a finding classified at ``boundary``: earlier ones as established, later ones not inferred."""
+    states = {}
+    position = FINDINGS_BOUNDARIES.index(boundary)
+    for index, name in enumerate(FINDINGS_BOUNDARIES):
+        if name == 'emission':
+            states[name] = 'gap' if boundary == 'emission' else 'not_established'
+        elif index < position:
+            states[name] = 'observed' if (name != 'ingestion' or ingestion_ok) else 'partial'
+        elif index == position:
+            states[name] = 'gap'
+        else:
+            states[name] = 'not_inferred'
+    if boundary == 'human_feedback':
+        states['verified_use'] = 'independent'  # a verdict never needs, and never implies, observed use
+    return states
+
+
+def _finding_unit(reason, has_items):
+    if has_items or reason.startswith(('oa_join/', 'delivery/')):
+        return 'outcomes'
+    if reason.startswith('ingestion/receipt_root'):
+        return 'receipt roots'
+    if reason == 'ingestion/receipts_rejected' or reason.startswith('verified_use/reference'):
+        return 'receipts'
+    if reason.startswith('measurement/'):
+        return 'coverage gate'
+    return 'requests'
+
+
+def _findings_producers(connection, starts):
+    """Each start's producers, from the read's memoized receipt pass (no new scan)."""
+    by_outcome = _receipts(connection)[0]
+    return {item['outcome_id']: {str(r['producer']) for r in by_outcome.get(item['outcome_id'], ())} for item in starts}
+
+
+def findings_unavailable(raw, reason, now=None):
+    """The findings section when the feedback read itself cannot run: nothing found, nothing cleared."""
+    try:
+        version, limit, raw_checks = findings_request(raw)
+    except FindingsRequestError as error:
+        return {'contract': FEEDBACK_CONTRACT, 'version': FINDINGS_VERSION, 'status': 'error', 'error': str(error), 'findings': [], 'recovery': []}
+    recovery = []
+    for entry in raw_checks:
+        check, why = _recovery_check(entry)
+        recovery.append({'status': 'rejected', 'reason': why, 'cause_key': None} if check is None else
+                        {'status': 'not_demonstrated', 'reason': reason, 'cause_key': check['cause_key'],
+                         'original_unknown_effects': 'preserved'})
+    return {'contract': FEEDBACK_CONTRACT, 'version': FINDINGS_VERSION, 'supported_versions': list(FINDINGS_SUPPORTED_VERSIONS),
+            'definition': FINDINGS_DEFINITION, 'read_only': True,
+            'status': 'unavailable' if version in FINDINGS_SUPPORTED_VERSIONS else 'incompatible', 'status_reasons': [reason],
+            'findings': [], 'actionable': 0, 'recovery': recovery,
+            'truncation': {'total': None, 'shown': 0, 'omitted': None, 'limit': limit}}
+
+
+def _item_label(value, values):
+    if len(values) > 1:
+        return 'multiple'
+    return value if value else 'unattributed'
+
+
+def findings_view(connection, raw, *, view, parsed, starts, sources, read_error=None):
+    """AT08: one bounded, typed finding per cause from this read's sections, with a falsifiable recovery check."""
+    base = {'contract': FEEDBACK_CONTRACT, 'version': FINDINGS_VERSION, 'supported_versions': list(FINDINGS_SUPPORTED_VERSIONS),
+            'definition': FINDINGS_DEFINITION, 'definitions': _findings_definitions(), 'rules': dict(FINDINGS_RULES),
+            'statuses': list(FINDINGS_STATUSES), 'basis': FINDINGS_BASIS, 'owners': dict(FINDINGS_OWNERS), 'read_only': True}
+    try:
+        version, limit, raw_checks = findings_request(raw)
+    except FindingsRequestError as error:
+        return {**base, 'status': 'error', 'error': str(error), 'findings': [], 'recovery': []}
+    if version not in FINDINGS_SUPPORTED_VERSIONS:
+        return {**base, 'status': 'incompatible', 'status_reasons': [f'unsupported_findings_version:{version}'], 'findings': [], 'recovery': [],
+                'detail': f'this reader returns findings version {", ".join(map(str, FINDINGS_SUPPORTED_VERSIONS))}; '
+                          'request a supported version or omit findings for the earlier response'}
+    checks = []
+    for entry in raw_checks:
+        check, why = _recovery_check(entry)
+        checks.append((check, why))
+    generation = view.get('generation') or {}
+    as_of = parsed['as_of']
+    feedback_status = view.get('status')
+    inputs = {'generation': {key: generation.get(key) for key in ('run_id', 'digest', 'finished_at', 'freshness')},
+              'as_of': _feedback_iso(as_of), 'observed_at': view.get('observed_at'), 'comparison_key': view.get('comparison_key'),
+              'bounds': {key: (view.get('bounds') or {}).get(key) for key in ('timezone', 'start_at', 'end_at', 'local_dates')},
+              'filters': dict(parsed['filters']), 'definitions': _findings_definitions(),
+              'source_versions': view.get('source_versions')}
+    unavailable = read_error is not None or feedback_status == 'unavailable'
+    if unavailable:
+        reasons = ['read_failed'] if read_error is not None else list(view.get('status_reasons') or ['unavailable'])
+        recovery = [_recovery_result(check, why, None, None, inputs, parsed, healthy=False, health_reason='read_unavailable')
+                    for check, why in checks]
+        return {**base, 'status': 'unavailable', 'status_reasons': reasons, 'inputs': inputs, 'findings': [], 'actionable': 0,
+                'below_threshold': [], 'insufficient_inputs': [], 'unobserved': [], 'recovery': recovery,
+                'last_good': {'generation': inputs['generation'],
+                              'detail': 'no finding is cleared by an unavailable read; earlier findings keep their own timestamps'},
+                'truncation': {'total': None, 'shown': 0, 'omitted': None, 'limit': limit}}
+    rules = FINDINGS_RULES
+    rows_limit, sample_limit = rules['group_rows'], min(rules['sample_ids'], parsed['detail_limit'])
+    producers_of = _findings_producers(connection, starts)
+    bad_roots = {source['producer']: source for source in sources
+                 if source['coverage'] == 'missing' or source['reason'] == 'receipt_root_unavailable'}
+    ingestion_ok = not any(source['coverage'] != 'complete' for source in sources)
+    causes = {}
+    denominators = {}
+
+    def add(reason, count, denominator, *, items=None, extra=None, scope=None):
+        causes[reason] = {'count': count, 'denominator': denominator, 'items': items or [], 'extra': extra or {}, 'scope': scope or {}}
+
+    # Ingestion: unavailable or never-collected roots, and receipts the last scan rejected.
+    denominators['ingestion/receipt_root_unavailable'] = denominators['ingestion/receipt_root_never_collected'] = len(sources)
+    for reason, picked in (('receipt_root_unavailable', [s for s in sources if s['reason'] == 'receipt_root_unavailable']),
+                           ('receipt_root_never_collected', [s for s in sources if s['reason'] == 'never_collected'])):
+        held = [item for item in starts if producers_of[item['outcome_id']] & {s['producer'] for s in picked}]
+        add(f'ingestion/{reason}', len(picked), len(sources), items=held,
+            scope={'roots': sorted(s['root_id'] for s in picked), 'producers': sorted({s['producer'] for s in picked})},
+            extra={'possibly_affected_starts': len(held)})
+    rejections = Counter()
+    for source in sources:
+        rejections.update(source['last_scan_rejections'])
+    denominators['ingestion/receipts_rejected'] = sum(source['events_ingested'] for source in sources) + sum(rejections.values())
+    add('ingestion/receipts_rejected', sum(rejections.values()), denominators['ingestion/receipts_rejected'],
+        scope={'roots': sorted(s['root_id'] for s in sources if s['last_scan_rejections'])},
+        extra={'rejected_by_reason': dict(sorted(rejections.items()))})
+    # OA join and delivery over the supported starts; an item whose producer root is unavailable stays at ingestion.
+    joinable = [item for item in starts if not (producers_of[item['outcome_id']] & set(bad_roots))]
+    evidenced = [item for item in joinable if item['status'] in FEEDBACK_OBSERVED]
+    # A missing link is a join defect only for outcome kinds the producer does link somewhere in this population; a kind with no
+    # delivery evidence at all is an evidence gap (the producer does not emit links for it), never a broken join.
+    linked_kinds = {item['outcome_kind'] for item in evidenced}
+    upstream = {'emission': 'not_established', 'reason': 'no_producer_creation_evidence',
+                'detail': 'outcome-receipts-v1 carries no creation count, so a loss before ingestion cannot be stated'}
+    linkable = [item for item in joinable if item['outcome_kind'] in linked_kinds]
+    for reason in ('missing_delivery_link', 'conflicting_delivery_link'):
+        hit = [item for item in linkable if item['status'] in ('unknown', 'not_classified') and item['reason'] == reason]
+        denominators[f'oa_join/{reason}'] = len(linkable)
+        add(f'oa_join/{reason}', len(hit), len(linkable), items=hit,
+            extra={'starts_with_delivery_evidence': len(evidenced), 'outcome_kinds_with_links': sorted(k or 'unknown' for k in linked_kinds),
+                   'upstream': upstream})
+    unlinked = [item for item in joinable if item['outcome_kind'] not in linked_kinds]
+    denominators['oa_join/delivery_link_not_emitted_for_kind'] = len(joinable)
+    add('oa_join/delivery_link_not_emitted_for_kind', len(unlinked), len(joinable), items=unlinked,
+        extra={'producer_field': 'timing.interval', 'upstream': upstream})
+    failed = [item for item in evidenced if item['status'] == 'failed']
+    denominators['delivery/failed'] = len(evidenced)
+    add('delivery/failed', len(failed), len(evidenced), items=failed)
+    # Verified use and human feedback over the AT05 request matrix; link gaps from AT06 name the missing producer field.
+    result = view.get('result_evidence') or {}
+    if result.get('status') == 'observed':
+        delivered = result['facts']['delivered']['by_state'].get('verified', 0)
+        support = (result.get('producer_support') or {}).get('status') or {}
+        not_emitted = support.get('observed_use') == 'not_emitted'
+        denominators['verified_use/observed_use_not_emitted'] = delivered
+        add('verified_use/observed_use_not_emitted', delivered if not_emitted else 0, delivered,
+            extra={'producer_field': 'observed_use', 'requests_eligible': result['eligible']})
+        denominators['human_feedback/delivered_unanswered'] = delivered
+        add('human_feedback/delivered_unanswered', result['totals']['delivered_unanswered'], delivered,
+            extra={'reviewed': result['totals']['reviewed'], 'requests_eligible': result['eligible']})
+    downstream = view.get('downstream_use') or {}
+    if downstream.get('status') == 'observed':
+        references = (downstream.get('coverage') or {}).get('reference_receipts', 0)
+        gaps = {row['reason']: row for row in (downstream.get('coverage') or {}).get('gaps', [])}
+        for reason in LINK_GAPS:
+            row = gaps.get(reason)
+            denominators[f'verified_use/{reason}'] = references
+            add(f'verified_use/{reason}', row['count'] if row else 0, references,
+                extra={'producer_field': LINK_GAPS[reason][0], 'producer': row['owner'] if row else None})
+    # AT07: an established adverse matched difference, or a coverage change that withheld a claim (measurement only).
+    insufficient_inputs, unsupported = [], []
+    comparison = view.get('matched_comparison') or {}
+    if comparison.get('status') == 'error':
+        unsupported.append({'input': 'matched_comparison', 'reason': 'comparison_request_error', 'detail': comparison.get('error')})
+    elif comparison.get('status') == 'insufficient':
+        insufficient_inputs.append({'input': 'matched_comparison', 'reasons': comparison.get('reasons'),
+                                    'next_observation': comparison.get('next_observation')})
+    elif comparison.get('status') in ('comparable', 'descriptive'):
+        gates = Counter()
+        for name, metric in comparison['metrics'].items():
+            for reason in metric['withheld_reasons']:
+                if reason.startswith('coverage_changed:'):
+                    gates[reason.split(':', 1)[1]] += 1
+            adverse = COMPARISON_ADVERSE.get(name)
+            if adverse and metric['claim'] == 'comparable' and metric['established'] and metric['direction'] == adverse:
+                matched = metric['matched']
+                count = matched['after']['numerator'] if adverse == 'higher' else matched['before']['numerator'] - matched['after']['numerator']
+                add(f'comparison/{name}_regression', max(int(round(count)), rules['min_affected']), matched['after']['denominator'],
+                    extra={'compared': {side: matched[side] for side in COMPARISON_SIDES}, 'metric': name, 'direction': metric['direction'],
+                           'standardized': metric['standardized'], 'change': comparison['change'],
+                           'comparison_key': comparison['comparison_key'], 'product_recommendation': True})
+        for gate, metrics_withheld in gates.items():
+            name = COMPARISON_GATES[gate]
+            crude = comparison['metrics'][name]['matched']
+            add(f'measurement/{gate}_coverage_changed', rules['min_affected'], crude['after']['denominator'],
+                extra={'compared': {side: crude[side] for side in COMPARISON_SIDES}, 'coverage_change_pp': comparison['coverage']['changes_pp'][gate],
+                       'metrics_withheld': metrics_withheld, 'change': comparison['change'], 'comparison_key': comparison['comparison_key'],
+                       'product_recommendation': False})
+    # Build typed findings: one per cause, grouped across projects with every project count kept.
+    findings, below = [], []
+    healthy = feedback_status == 'current'
+    degraded = feedback_status in ('stale', 'interrupted')
+    for reason, cause in sorted(causes.items()):
+        if cause['count'] <= 0:
+            continue
+        key = f'c1:{reason}'
+        if reason.startswith(('comparison/', 'measurement/')):
+            dimension = reason.split('/', 1)[1]
+            boundary = COMPARISON_BOUNDARY.get(cause['extra'].get('metric') or dimension.rsplit('_coverage_changed', 1)[0], 'delivery')
+            spec = (boundary, 'derived_matched' if reason.startswith('comparison/') else 'measurement_change', 'medium', 'oa', 'stability',
+                    'the OA stability owner reviews the declared change against the matched comparison'
+                    if reason.startswith('comparison/') else
+                    'no product action: capture of this evidence changed between the sides; the owner stabilizes capture before any comparison claim',
+                    'a new declared change compared with the same definitions and rules; never a re-read of this one')
+        else:
+            spec = FINDINGS_CAUSES[reason]
+        boundary, evidence_class, cap, actor, role, action, condition = spec
+        # One unavailable receipt root already blocks every start it would carry, so it needs no repetition.
+        if cause['count'] < (1 if reason.startswith('ingestion/receipt_root') else rules['min_affected']):
+            below.append({'cause_key': key, 'boundary': boundary, 'count': cause['count'], 'denominator': cause['denominator']})
+            continue
+        severity, share = _severity(cause['count'], cause['denominator'], cap)
+        items = cause['items']
+        projects = Counter(_item_label(item['project_id'], item['project_ids']) for item in items)
+        workflows = Counter(_item_label(item['workflow_identity'], item['workflows']) for item in items)
+        kinds = Counter(item['outcome_kind'] or 'unknown' for item in items)
+        times = sorted(item['started_at'] or item['first_at'] for item in items)
+        ids = sorted(item['outcome_id'] for item in items)
+        recoverable = not reason.startswith(('comparison/', 'measurement/'))
+        product = cause['extra'].pop('product_recommendation', boundary in ('delivery',) and reason == 'delivery/failed')
+        affected = {'count': cause['count'], 'denominator': cause['denominator'], 'share': round(share, 4) if share is not None else None,
+                    'unit': _finding_unit(reason, bool(items)),
+                    **cause['scope']}
+        if items:
+            affected.update({'projects': _counted_rows(projects, rows_limit), 'workflows': _counted_rows(workflows, rows_limit),
+                             'outcome_kinds': _counted_rows(kinds, rows_limit)})
+        else:
+            affected.update({'projects': None, 'workflows': None,
+                             'projects_reason': 'this evidence is request- or collection-level; the AT05/AT06 sections of this read hold '
+                                                'its population'})
+        finding = {
+            'cause_key': key, 'boundary': boundary, 'reason': reason.split('/', 1)[1], 'evidence_class': evidence_class,
+            'established_boundary': boundary, 'boundaries': _boundary_states(boundary, ingestion_ok=ingestion_ok),
+            'severity': severity, 'actionable': reason not in FINDINGS_EVIDENCE_GAPS,
+            'kind': 'evidence_gap' if reason in FINDINGS_EVIDENCE_GAPS else 'defect',
+            'product_recommendation': bool(product), 'degraded': degraded,
+            'affected': affected, **cause['extra'],
+            'coverage': {'sources': 'complete' if ingestion_ok else 'partial', 'feedback_status': feedback_status,
+                         'denominator': cause['denominator']},
+            'timestamps': {'first_affected_at': _feedback_iso(times[0]) if times else None,
+                           'last_affected_at': _feedback_iso(times[-1]) if times else None,
+                           'as_of': _feedback_iso(as_of), 'observed_at': view.get('observed_at'),
+                           'generation_finished_at': generation.get('finished_at')},
+            'inputs': {'generation_run_id': generation.get('run_id'), 'generation_digest': generation.get('digest'),
+                       'comparison_key': view.get('comparison_key'), 'definitions': _findings_definitions()},
+            'owner': {'acts': actor, 'role': role, 'existing_owner': FINDINGS_OWNERS[role],
+                      'stability': FINDINGS_OWNERS['stability'], 'qualification': FINDINGS_OWNERS['qualification']},
+            'suggested_action': action, 'applied': False,
+            'producer_gap': ({'owner': 'OA producer', 'interface': outcomes.RECEIPT_INTERFACE,
+                              'field': cause['extra'].get('producer_field') or ('timing.interval' if reason.startswith('oa_join/') else None),
+                              'recovery_order': 'reader first (already released), then producer emission, then a later generation read'}
+                             if actor == 'oa-producer' else None),
+            'sample_outcome_ids': ids[:sample_limit], 'sample_omitted': max(0, len(ids) - sample_limit),
+            'affected_digest': _digest(ids) if ids else None,
+        }
+        finding['recovery_check'] = ({
+            'version': FINDINGS_VERSION, 'cause_key': key, 'definitions': _findings_definitions(), 'timezone': parsed['timezone'],
+            'filters': dict(parsed['filters']),
+            'baseline': {'generation_run_id': generation.get('run_id'), 'affected': cause['count'], 'denominator': cause['denominator'],
+                         'local_dates': (parsed['end'] - parsed['start']).days, 'as_of': _feedback_iso(as_of),
+                         'window_start_at': _feedback_iso(parsed['start_at']), 'window_end_at': _feedback_iso(parsed['end_at']),
+                         'source_versions': {p: v for p, v in ((view.get('source_versions') or {}).get('producers') or {}).items()
+                                             if outcomes.IDENTIFIER_RE.fullmatch(p) and all(outcomes.IDENTIFIER_RE.fullmatch(x) for x in v)}},
+            'condition': condition,
+            'falsified_if': 'the later read shows this cause again (persists), or it is not healthy, not later, overlapping, incompatible '
+                            'or below the required denominator (not_demonstrated)',
+            'earliest_window_start_at': _feedback_iso(parsed['end_at']),
+        } if recoverable and generation.get('run_id') is not None else None)
+        finding['finding_id'] = 'f1-' + hashlib.sha256(json.dumps(
+            [key, view.get('comparison_key'), generation.get('run_id'), generation.get('digest'), finding['affected_digest'], cause['count'],
+             cause['denominator']], separators=(',', ':')).encode('utf-8')).hexdigest()[:32]
+        findings.append(finding)
+    findings.sort(key=lambda f: (not f['actionable'], FINDINGS_SEVERITY.index(f['severity']), -f['affected']['count'], f['cause_key']))
+    actionable = sum(f['actionable'] for f in findings)
+    # What the read cannot establish at all: listed, never a finding and never zero.
+    unobserved = [{'subject': 'emission', 'reason': 'no_producer_creation_evidence',
+                   'detail': 'upstream creations and emitter loss need producer evidence outcome-receipts-v1 does not carry'}]
+    workflow = view.get('workflow_comparison') or {}
+    channel = ((workflow.get('dimensions') or {}).get('channel') or {})
+    if channel.get('unknown'):
+        unobserved.append({'subject': 'channel', 'reason': 'no_channel_evidence', 'requests': channel['unknown'],
+                           'detail': 'Voice, dictation, text, mobile and handoff need explicit receipt evidence; host, client, model or '
+                                     'prose never establish them'})
+    unobserved.append({'subject': 'human_attention', 'reason': 'not_inferred',
+                       'detail': 'confirmed attention comes only from attested intervals (see involvement); elapsed time is never attention'})
+    eligible = max(len(starts), result.get('eligible') or 0)
+    reasons = list(view.get('status_reasons') or [])
+    if degraded:
+        status = 'stale'
+    elif unsupported or not ingestion_ok or feedback_status == 'provisional':
+        status = 'partial'
+    elif actionable:
+        status = 'findings'
+    elif eligible < rules['min_eligible'] or insufficient_inputs:
+        status = 'insufficient'
+        reasons.append(f'eligible_below_minimum:{eligible}<{rules["min_eligible"]}' if eligible < rules['min_eligible'] else 'comparison_insufficient')
+    else:
+        status = 'no_finding'
+    current = {f['cause_key']: f for f in findings}
+    current.update({entry['cause_key']: {**entry, 'affected': {'count': entry['count']}} for entry in below})
+    recovery = [_recovery_result(check, why, current, {f'c1:{name}': value for name, value in denominators.items()}, inputs, parsed,
+                                 healthy=healthy, health_reason=None if healthy else f'feedback_status:{feedback_status}')
+                for check, why in checks]
+    shown = findings[:limit]
+    return {**base, 'status': status, 'status_reasons': reasons, 'inputs': inputs, 'actionable': actionable,
+            'evidence_gaps': len(findings) - actionable, 'findings': shown,
+            'below_threshold': below[:FINDINGS_LIMIT], 'insufficient_inputs': insufficient_inputs, 'unsupported': unsupported,
+            'unobserved': unobserved, 'recovery': recovery,
+            'last_good': {'generation': inputs['generation'], 'degraded': degraded,
+                          'detail': 'findings are read from the last successful generation; a stale or interrupted read keeps them '
+                                    'with degraded true and clears none'},
+            'not_inferred': ['a cause before the first established boundary', 'emitter loss', 'later stages of affected items',
+                             'recovery from an empty, overlapping, unhealthy or incompatible read', 'a product change from a coverage change',
+                             'human time'],
+            'truncation': {'total': len(findings), 'shown': len(shown), 'omitted': len(findings) - len(shown), 'limit': limit,
+                           'order': 'actionable before evidence gaps, then severity (high, medium, low), then affected count '
+                                    'descending, then cause_key'}}
+
+
+def _recovery_result(check, why, current, denominators, inputs, parsed, *, healthy, health_reason):
+    """One earlier recovery check against this read. Only a later, healthy, compatible, equivalent read can show recovery."""
+    if check is None:
+        return {'status': 'rejected', 'reason': why, 'cause_key': None}
+    base = {'cause_key': check['cause_key'], 'baseline': {
+        **{k: (_feedback_iso(v) if isinstance(v, dt.datetime) else v) for k, v in check['baseline'].items()}},
+        'original_unknown_effects': 'preserved: the baseline\'s affected items keep their recorded state; recovery is shown only by later '
+                                    'requests and never reclassifies earlier ones'}
+    baseline = check['baseline']
+    reason = check['cause_key'][3:]
+    if check['definitions'] != _findings_definitions():
+        return {**base, 'status': 'incompatible', 'reason': 'definitions_changed',
+                'detail': {'check': check['definitions'], 'reader': _findings_definitions()}}
+    if check['timezone'] != parsed['timezone'] or check['filters'] != parsed['filters']:
+        return {**base, 'status': 'incompatible', 'reason': 'scope_changed'}
+    if reason.startswith(('comparison/', 'measurement/')) or reason not in FINDINGS_CAUSES:
+        return {**base, 'status': 'not_demonstrated', 'reason': 'no_recovery_rule_for_cause'}
+    if current is None:
+        return {**base, 'status': 'not_demonstrated', 'reason': health_reason or 'read_unavailable'}
+    versions = (inputs.get('source_versions') or {}).get('producers') or {}
+    changed = {p: sorted(v) for p, v in versions.items()} != baseline['source_versions'] if baseline['source_versions'] else None
+    base['source_versions_changed'] = changed
+    present = current.get(check['cause_key'])
+    if present is not None and present['affected']['count'] > 0:
+        return {**base, 'status': 'persists', 'reason': 'cause_observed', 'current_affected': present['affected']['count'],
+                'degraded': not healthy}
+    if not healthy:
+        return {**base, 'status': 'not_demonstrated', 'reason': health_reason}
+    run_id = inputs['generation'].get('run_id')
+    if run_id is None or run_id <= baseline['generation_run_id']:
+        return {**base, 'status': 'not_demonstrated', 'reason': 'generation_not_later'}
+    if parsed['start_at'] < baseline['window_end_at'] or parsed['as_of'] <= baseline['as_of']:
+        return {**base, 'status': 'not_demonstrated', 'reason': 'window_overlaps_baseline',
+                'earliest_window_start_at': _feedback_iso(baseline['window_end_at'])}
+    dates = (parsed['end'] - parsed['start']).days
+    minimum = 1 if reason.startswith('ingestion/receipt_root') else FINDINGS_RULES['min_eligible']
+    required = max(minimum, math.ceil(baseline['denominator'] * FINDINGS_RULES['recovery_min_denominator_share'] * dates / baseline['local_dates']))
+    observed = denominators.get(check['cause_key'], 0)
+    if observed < required:
+        return {**base, 'status': 'not_demonstrated', 'reason': 'coverage_not_equivalent', 'denominator': observed, 'required_denominator': required}
+    return {**base, 'status': 'recovered', 'reason': 'cause_absent_with_equivalent_coverage', 'denominator': observed,
+            'required_denominator': required, 'generation_run_id': run_id, 'window_start_at': _feedback_iso(parsed['start_at'])}

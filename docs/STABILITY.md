@@ -1,5 +1,48 @@
 # Stability pass findings and retention report
 
+## AT08 — Actionable findings returned to OA reviews (2026-12-16)
+
+- **As found:** each AT01–AT07 section counted its own symptoms. A missing
+  delivery link in two projects showed up as two project counts. No cause was
+  named, no owner was named, and recovery could not be checked, so a later
+  read with no rows looked like a fix.
+- **Repair:** the opt-in `feedback.findings` (version 1) groups symptoms by a
+  stable `cause_key` and keeps every project count. Each finding is classified
+  at the first boundary the evidence establishes, from source emission through
+  ingestion, OA join, delivery, verified use and human feedback. It names the
+  existing OA owner: AL08/AL09 review, AL17A/AL17B research return,
+  AL19/AL21 stability and AL22–24/AL31 qualification. It also returns a
+  falsifiable `recovery_check`.
+- **Recovery and states:**
+  - Recovery needs all of these:
+    - a later healthy generation
+    - a later window that does not overlap the baseline
+    - the same definitions and scope
+    - an equivalent denominator
+  - A newer empty generation therefore cannot clear a finding.
+  - Stale reads keep their findings as `degraded`.
+  - Failed and unmeasured reads are `unavailable` and clear nothing.
+  - Unsupported versions are `incompatible`.
+  - Partial coverage is `partial`.
+  - Measurement-only coverage changes never carry
+    `product_recommendation: true`.
+- **Compatibility:**
+  - Without `findings`, the feedback response, the default read and their
+    receipt pass count are unchanged. A test asserts that.
+  - A pre-AT08 reader refuses the field by name, which is the caller's
+    signal to repeat the plain read.
+  - Legacy receipts without optional fields still produce the join finding.
+- **Limits:**
+  - At most 20 findings and 20 recovery checks.
+  - 10 project, workflow and kind rows per finding, plus an exact remainder.
+  - At most `min(5, detail_limit)` sample IDs.
+  - No store, schema, collector, publication, scheduler or OA change.
+  - Findings are restricted and never enter the public tier.
+- **Rollback:** revert `outcome_quality.py` and `consumer.py` forward on
+  current main. See [the outcome adapter's AT08
+  section](OUTCOME_ADAPTER.md#actionable-findings-2026-12-16-at08) for the
+  read-only canary and the rollback check.
+
 ## ST-58 — Decisions from the source review: readers, overlays, thresholds and an effort comparison (2026-11-30)
 
 - **As found:** the ST-57 turn signals had no reader in repository code, and a

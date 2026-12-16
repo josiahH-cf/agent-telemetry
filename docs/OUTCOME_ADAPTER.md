@@ -1059,3 +1059,211 @@ ingestion.
   does not include.
 - Raw review and feedback text is dropped at ingestion by the receipt allowlist
   and never stored, logged or returned.
+
+## Actionable findings (2026-12-16, AT08)
+
+The opt-in `findings` object of the `feedback` scope returns at most one typed
+finding per cause, built from the sections of the same feedback read: one
+generation, one `as_of` cutoff and one population. It adds no store scan and
+writes nothing. OA owns every decision and action. Telemetry returns evidence,
+an owner and a check, and never applies a recommendation.
+
+### Request
+
+```json
+{"feedback": {"version": 1, "start": "2026-11-17", "end": "2026-12-15",
+              "findings": {"version": 1, "limit": 20,
+                           "recovery_checks": [ /* recovery_check objects returned by an earlier read, at most 20 */ ]}}}
+```
+
+`findings.version` is required. `limit` (0–20, default 20) bounds the returned
+findings, and `recovery_checks` holds at most 20 checks. Every other field of
+`feedback` keeps its AT01–AT07 meaning. A malformed `findings` object fails
+only this section (`status: "error"`). A malformed check is returned as
+`rejected` with its reason, and the other checks are still evaluated.
+
+### Capability negotiation
+
+1. An old caller sends `feedback` without `findings` and gets exactly the
+   earlier response. The key is absent and no finding is built. A default
+   consumer read without `feedback` is unchanged as well.
+2. A caller that wants findings adds `"findings": {"version": 1}`. A reader
+   released before AT08 answers `feedback.status: "error"` with
+   `feedback has unsupported fields: findings`. That message is the signal to
+   repeat the plain request.
+3. A reader with AT08 that does not support the requested version answers
+   `findings.status: "incompatible"` with `supported_versions`. The rest of the
+   feedback read stays intact.
+
+### Response (`feedback.findings`)
+
+`status` is one of these values:
+
+- `findings`: at least one actionable cause.
+- `no_finding`: a measured, healthy read with no actionable cause. Evidence gaps
+  may still be listed.
+- `insufficient`: fewer than `rules.min_eligible` (5) eligible starts or
+  requests, or a requested comparison that is insufficient.
+- `stale`: the generation is stale or interrupted. Findings come from the last
+  successful generation, are marked `degraded: true` and clear nothing.
+- `partial`: source coverage is partial, the read is provisional, or an input
+  is unsupported (listed in `unsupported`).
+- `incompatible`: the requested findings version is not supported.
+- `unavailable`: there is no store, the feedback read is unmeasured, or a read
+  failed (`read_failed`).
+- `error`: the `findings` request is malformed.
+
+Each finding carries:
+
+| Field | Meaning |
+| --- | --- |
+| `cause_key` | Stable `c1:<boundary>/<reason>`. Never per project, so repeated symptoms group under one key |
+| `boundary`, `established_boundary`, `boundaries` | The first boundary the evidence establishes. Earlier boundaries are `observed`, or `partial` for incomplete ingestion. `emission` is always `not_established` because outcome-receipts-v1 carries no creation count. Later boundaries are `not_inferred` |
+| `evidence_class` | `observed`, `collection_state`, `collector_counter`, `absence`, `derived_matched` or `measurement_change` |
+| `kind`, `actionable` | `defect` (actionable) or `evidence_gap` (a stage nobody has evidenced yet; never counted in `actionable`) |
+| `severity` | Affected share of the cause's own denominator: `high` ≥ 0.5, `medium` ≥ 0.2, otherwise `low`. Absence evidence is capped at medium and unanswered reviews at low |
+| `affected` | `count`, `denominator`, `share`, `unit`, and for outcome-level causes `projects`, `workflows` and `outcome_kinds`. Each has its top 10 rows plus `omitted_keys` and `omitted_count`, so the rows and the remainder sum to the count |
+| `compared` | Comparison causes only: the before and after numerator and denominator |
+| `coverage`, `timestamps`, `inputs` | Source coverage, first and last affected times, as_of, generation run, digest and finish time, comparison key and definition versions |
+| `owner`, `suggested_action`, `producer_gap`, `applied` | Who acts (`oa`, `oa-producer`, `agent-telemetry`), the existing OA owner, the suggested action, the exact producer field and the recovery order. `applied` is always false |
+| `product_recommendation` | False for every measurement-only cause, so a capture change is never presented as a product change |
+| `recovery_check` | A falsifiable check to send back later. Null for comparison and measurement causes, which recover only through a new declared change |
+| `sample_outcome_ids`, `affected_digest` | At most `min(5, detail_limit)` restricted outcome IDs, plus a digest of the full affected set |
+
+The response also contains `below_threshold` (causes seen fewer than
+`min_affected` (2) times), `insufficient_inputs`, `unsupported`, `unobserved`,
+`last_good` and `truncation`. `unobserved` lists what no receipt can establish:
+emission loss, channel (Voice, dictation, text, mobile, handoff) and human
+attention. These are never findings and never zero.
+
+### Causes and owners
+
+| Cause | Boundary | Acts | Existing OA owner |
+| --- | --- | --- | --- |
+| `ingestion/receipt_root_unavailable`, `ingestion/receipt_root_never_collected` | ingestion | agent-telemetry | AL19/AL21 (stability) |
+| `ingestion/receipts_rejected` | ingestion | oa-producer | AL19/AL21 |
+| `oa_join/missing_delivery_link`, `oa_join/conflicting_delivery_link` | oa_join | oa-producer | AL08/AL09 (review) |
+| `oa_join/delivery_link_not_emitted_for_kind` (evidence gap) | oa_join | oa-producer | AL08/AL09 |
+| `delivery/failed` | delivery | oa | AL19/AL21 |
+| `verified_use/observed_use_not_emitted` (evidence gap), `verified_use/reference_without_*` | verified_use | oa-producer | AL17A/AL17B (research and report return) |
+| `human_feedback/delivered_unanswered` (evidence gap) | human_feedback | oa | AL08/AL09 |
+| `comparison/<metric>_regression`, `measurement/<gate>_coverage_changed` | from AT07 | oa | AL19/AL21 |
+
+Every finding also names AL22–24/AL31 for qualification. A missing delivery
+link is a join defect only for outcome kinds that have delivery evidence
+somewhere in the population (`outcome_kinds_with_links`). A kind with no
+delivery evidence at all, such as review outcomes in the December store, is
+the `delivery_link_not_emitted_for_kind` evidence gap. Whether that kind needs
+a link is OA's decision. A start whose
+producer's receipt root is unavailable is counted under the ingestion cause
+(`possibly_affected_starts`) and never under the join. A comparison regression
+is reported only when AT07 marks the matched metric `comparable` and
+`established` in the adverse direction. A coverage change that withheld an
+AT07 claim becomes a `measurement/` finding with
+`product_recommendation: false`.
+
+### Recovery
+
+A finding's `recovery_check` records its baseline: generation run, affected
+count, denominator, window, `as_of`, scope and definitions. Send it back
+unchanged in `findings.recovery_checks`. Each check then returns one of
+`recovered`, `persists`, `not_demonstrated`, `incompatible` or `rejected`:
+
+- `incompatible`: the definition versions, time zone or filters differ.
+- `persists`: the cause is present in this read.
+- `not_demonstrated`: one of these reasons applies:
+  - the read is not healthy (`feedback_status:<status>`)
+  - the generation is not later than the baseline's
+  - the window starts before the baseline window's end, or the cutoff is not
+    later
+  - the denominator is below
+    `max(5, ceil(baseline denominator × 0.5 × dates / baseline dates))`
+    (`coverage_not_equivalent`)
+- `recovered`: only when none of the above applies.
+
+A newer generation with an empty window is therefore `not_demonstrated`. It is
+never a recovery. A producer version change is reported as
+`source_versions_changed`. It does not by itself block recovery, because that
+change is usually the fix. `original_unknown_effects` stays `preserved`:
+recovery is shown only by later requests, and the baseline's affected items
+keep their recorded state in any re-read of the baseline window.
+
+### Synthetic example
+
+Synthetic receipts in project `proj-a` include three started implementation
+outcomes with no delivery link and three delivered ones. Project `proj-b` has
+two of each. The read returns one cause, not two per-project recommendations:
+
+```json
+{"status": "findings", "actionable": 1,
+ "findings": [{"cause_key": "c1:oa_join/missing_delivery_link", "boundary": "oa_join", "severity": "high", "kind": "defect",
+   "affected": {"count": 5, "denominator": 10, "share": 0.5, "unit": "outcomes",
+                "projects": {"distinct": 2, "rows": [{"key": "proj-a", "count": 3}, {"key": "proj-b", "count": 2}],
+                             "omitted_keys": 0, "omitted_count": 0, "total": 5}},
+   "boundaries": {"emission": "not_established", "ingestion": "observed", "oa_join": "gap", "delivery": "not_inferred",
+                  "verified_use": "not_inferred", "human_feedback": "not_inferred"},
+   "owner": {"acts": "oa-producer", "role": "review"}, "producer_gap": {"field": "timing.interval"}, "applied": false,
+   "recovery_check": {"version": 1, "cause_key": "c1:oa_join/missing_delivery_link",
+                      "baseline": {"generation_run_id": 1, "affected": 5, "denominator": 10, "local_dates": 28}}}]}
+```
+
+A later read must meet all of these conditions to return `recovered`:
+
+- it comes from a newer successful generation
+- its window starts at or after the baseline window's end
+- its status is `current`
+- it has at least 5 starts
+- it has no start without a delivery link
+
+The `FindingsRecoveryTests` and `FindingsContractTests` in
+`tests/test_measurement_producer.py` run this through actual receipt
+ingestion and the consumer. One of them exercises a research return, a
+correction, shared usage and unknown Voice evidence.
+
+### Read-only canary
+
+The registered owner can run this on the installed checkout. It opens the
+store read-only (`mode=ro`), performs no collection and writes nothing:
+
+```bash
+python3 consumer.py --json --scope '{"feedback": {"version": 1, "findings": {"version": 1, "limit": 5}}}' \
+  | python3 -c 'import json,sys; f=json.load(sys.stdin)["feedback"]["findings"]; print(f["status"], f["actionable"], [x["cause_key"] for x in f["findings"]])'
+```
+
+Print only the status, the counts and the cause keys. The full response is
+restricted and must not be pasted into a public place. Compare it with the
+same command without `findings`: every other key of `feedback` must be equal.
+
+### Rollback
+
+No store, schema, collector, publication or OA producer change belongs to
+this feature, so rollback is a source revert of `outcome_quality.py` and
+`consumer.py` forward on current main through the existing publisher. After a
+revert, a findings request gets the pre-AT08 `unsupported fields: findings`
+error (step 2 of capability negotiation). Callers that follow negotiation then
+repeat the plain read, which is unchanged. To check a rollback, run the
+canary. It should return that error, and the plain command should match its
+pre-rollback output for the same `as_of`. Earlier findings and checks held by OA
+stay valid evidence of what was read at their generation.
+
+### Read-only OA integration and producer gaps
+
+OA reads `feedback.findings` through its existing restricted consumer path and
+keeps every decision. Telemetry sends no message, starts no poll, creates no
+review and applies no fix. When a finding names `oa-producer`, its
+`producer_gap` lists:
+
+- the receipt interface and field
+- the recovery order: reader first (already released), then producer emission,
+  then a later generation read
+
+The fixtures here are the producer test cases. A synthetic handoff is never
+marked live. These producer gaps remain open:
+
+- `timing.interval` or the exact OA Run proof for every started outcome (the
+  join)
+- `observed_use` with `use_id` on returned research and reports (verified use)
+- `upstream_outcome_id`, `upstream_result_version` and `use_id` on every
+  upstream reference (downstream use)
+
+Emission loss stays unestablished until a producer emits a creation count.

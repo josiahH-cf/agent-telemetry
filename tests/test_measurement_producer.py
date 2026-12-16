@@ -2492,5 +2492,428 @@ class MatchedComparisonReproductionTests(MatchedComparisonCase):
         self.assertIn("## Matched-period comparison (2026-12-16, AT07)", doc)
 
 
+
+# --------------------------------------------------------------------------- AT08 actionable findings
+
+FINDINGS = {"version": 1}
+JOIN = "c1:oa_join/missing_delivery_link"
+FAILED = "c1:delivery/failed"
+
+
+class FindingsCase(MatchedComparisonCase):
+    """Synthetic receipts through the real receipt path into an isolated store; findings are read, never applied."""
+
+    def start(self, oid: str, at: dt.datetime, project: str, *, intent: str | None = None, delivered: bool | None = None,
+              workflow: str = "def-impl", **extra) -> list[dict]:
+        rows = [self.ev("outcome.started", oid, at, project_id=project, workflow_identity=workflow,
+                        parent_intent_id=intent or f"intent-{oid}", attempt_id="att-1", **extra)]
+        if delivered is not None:
+            rows.append(timing(self.next_seq(), oid, at, at + dt.timedelta(minutes=30), "verified" if delivered else "failed"))
+        return rows
+
+    def batch(self, prefix: str, first: dt.date, project: str, count: int, delivered: bool | None, *, days: int = 1) -> list[dict]:
+        rows = []
+        for n in range(count):
+            rows += self.start(f"{prefix}-{n}", local_at(first + dt.timedelta(days=n % days), 9, n), project, delivered=delivered)
+        return rows
+
+    def two_projects(self) -> None:
+        """Repeated missing delivery links in two projects, beside delivered work in both."""
+        day = self.day.astimezone(CHICAGO).date()
+        self.emit(self.batch("a-miss", day, "proj-a", 3, None) + self.batch("b-miss", day + dt.timedelta(days=1), "proj-b", 2, None)
+                  + self.batch("a-ok", day, "proj-a", 3, True) + self.batch("b-ok", day, "proj-b", 2, True))
+
+    def findings(self, findings: dict | None = None, request: dict | None = None, *, now: dt.datetime | None = None) -> dict:
+        view = self.read({"findings": {**FINDINGS, **(findings or {})}, **(request or {})}, now=now)
+        self.assertIn("findings", view, "the feedback read returns no findings section")
+        return view["findings"]
+
+    def cause(self, view: dict, key: str) -> dict:
+        matches = [f for f in view["findings"] if f["cause_key"] == key]
+        self.assertEqual(len(matches), 1, [f["cause_key"] for f in view["findings"]])
+        return matches[0]
+
+
+class FindingsCauseTests(FindingsCase):
+    def test_repeated_signals_across_two_projects_are_one_actionable_cause_with_every_project_count(self) -> None:
+        self.two_projects()
+        plain = self.read()
+        # Counterexample: the earlier read counts the symptom but returns no cause, owner action or recovery check.
+        self.assertEqual(plain["supported_starts"]["missing_by_reason"], {"missing_delivery_link": 5})
+        self.assertNotIn("findings", plain)
+        view = self.findings()
+        self.assertEqual(view["status"], "findings", view.get("status_reasons"))
+        self.assertEqual(view["actionable"], 1)
+        finding = self.cause(view, JOIN)
+        self.assertEqual((finding["boundary"], finding["reason"], finding["evidence_class"]), ("oa_join", "missing_delivery_link", "observed"))
+        affected = finding["affected"]
+        self.assertEqual((affected["count"], affected["denominator"], affected["share"], affected["unit"]), (5, 10, 0.5, "outcomes"))
+        self.assertEqual(affected["projects"]["rows"], [{"key": "proj-a", "count": 3}, {"key": "proj-b", "count": 2}])
+        self.assertEqual((affected["projects"]["distinct"], affected["projects"]["total"]), (2, 5))
+        self.assertEqual(affected["workflows"]["rows"], [{"key": "def-impl", "count": 5}])
+        self.assertEqual(finding["severity"], "high")
+        self.assertEqual(finding["boundaries"], {"emission": "not_established", "ingestion": "observed", "oa_join": "gap",
+                                                 "delivery": "not_inferred", "verified_use": "not_inferred", "human_feedback": "not_inferred"})
+        self.assertEqual(finding["upstream"]["emission"], "not_established")
+        self.assertEqual(finding["owner"]["acts"], "oa-producer")
+        self.assertIn("AL08", finding["owner"]["existing_owner"])
+        self.assertEqual(finding["producer_gap"]["field"], "timing.interval")
+        self.assertFalse(finding["applied"])
+        self.assertEqual(finding["timestamps"]["as_of"], zulu(self.now))
+        self.assertEqual(finding["inputs"]["generation_run_id"], view["inputs"]["generation"]["run_id"])
+        check = finding["recovery_check"]
+        self.assertEqual((check["cause_key"], check["baseline"]["affected"], check["baseline"]["denominator"]), (JOIN, 5, 10))
+        self.assertEqual(check["earliest_window_start_at"], zulu(self.window_end))
+        self.assertEqual(sorted(finding["sample_outcome_ids"]), ["a-miss-0", "a-miss-1", "a-miss-2", "b-miss-0", "b-miss-1"])
+
+    def test_an_independent_second_cause_is_its_own_finding(self) -> None:
+        self.two_projects()
+        day = self.day.astimezone(CHICAGO).date() + dt.timedelta(days=2)
+        self.emit(self.batch("b-fail", day, "proj-b", 2, False))
+        view = self.findings()
+        self.assertEqual(view["actionable"], 2)
+        join, failed = self.cause(view, JOIN), self.cause(view, FAILED)
+        self.assertEqual((join["affected"]["count"], join["affected"]["denominator"]), (5, 12))
+        self.assertEqual((failed["affected"]["count"], failed["affected"]["denominator"]), (2, 7))
+        self.assertEqual(failed["affected"]["projects"]["rows"], [{"key": "proj-b", "count": 2}])
+        self.assertEqual(failed["boundaries"]["oa_join"], "observed")
+        self.assertEqual(failed["boundaries"]["delivery"], "gap")
+        self.assertTrue(failed["product_recommendation"])
+        self.assertFalse(join["product_recommendation"])
+        self.assertNotEqual(join["finding_id"], failed["finding_id"])
+
+    def test_a_kind_the_producer_never_links_is_an_evidence_gap_not_a_join_defect(self) -> None:
+        self.two_projects()
+        self.emit([self.started(f"rev-{n}", self.day + dt.timedelta(hours=n), kind="review", project_id="proj-a") for n in range(4)])
+        view = self.findings()
+        join = self.cause(view, JOIN)
+        self.assertEqual((join["affected"]["count"], join["affected"]["denominator"]), (5, 10))
+        self.assertEqual(join["outcome_kinds_with_links"], ["implementation"])
+        gap = self.cause(view, "c1:oa_join/delivery_link_not_emitted_for_kind")
+        self.assertEqual((gap["kind"], gap["actionable"], gap["evidence_class"]), ("evidence_gap", False, "absence"))
+        self.assertEqual(gap["affected"]["outcome_kinds"]["rows"], [{"key": "review", "count": 4}])
+        self.assertEqual((view["actionable"], view["status"]), (1, "findings"))
+
+    def test_a_single_occurrence_is_below_threshold_and_a_quiet_population_is_no_finding(self) -> None:
+        day = self.day.astimezone(CHICAGO).date()
+        self.emit(self.batch("ok", day, "proj-a", 6, True) + self.batch("fail", day, "proj-a", 1, False))
+        view = self.findings()
+        self.assertEqual((view["status"], view["actionable"]), ("no_finding", 0))
+        self.assertTrue(all(f["kind"] == "evidence_gap" and not f["actionable"] for f in view["findings"]))
+        self.assertEqual(view["below_threshold"], [{"cause_key": FAILED, "boundary": "delivery", "count": 1, "denominator": 7}])
+
+    def test_too_few_requests_are_insufficient_not_healthy(self) -> None:
+        self.emit(self.batch("ok", self.day.astimezone(CHICAGO).date(), "proj-a", 2, True))
+        view = self.findings()
+        self.assertEqual(view["status"], "insufficient")
+        self.assertIn("eligible_below_minimum:2<5", view["status_reasons"])
+
+    def test_missing_upstream_link_evidence_names_the_producer_field(self) -> None:
+        self.two_projects()
+        at = self.day + dt.timedelta(days=3)
+        rows = []
+        for n in range(2):
+            rows += self.start(f"recv-{n}", at + dt.timedelta(hours=n), "proj-b", delivered=True)
+            rows.append(self.ev("phase.changed", f"recv-{n}", at + dt.timedelta(hours=n, minutes=40), upstream_result_version="rv1",
+                                use_id=f"use-{n}", observed_use="used", actor_origin="agent", project_id="proj-b"))
+        self.emit(rows)
+        view = self.findings()
+        finding = self.cause(view, "c1:verified_use/reference_without_upstream_outcome")
+        self.assertEqual(finding["producer_gap"]["field"], "upstream_outcome_id")
+        self.assertEqual(finding["affected"]["unit"], "receipts")
+        self.assertEqual(finding["boundaries"]["delivery"], "observed")
+        self.assertIsNone(finding["affected"]["projects"])
+        self.assertIn("AL17A", finding["owner"]["existing_owner"])
+
+    def test_an_unavailable_root_classifies_its_starts_at_ingestion_not_the_join(self) -> None:
+        self.two_projects()
+        rows = [{**row, "producer": OTHER_PRODUCER} for row in self.batch("o-miss", self.day.astimezone(CHICAGO).date(), "proj-c", 3, None)]
+        write(self.other / "batch-x.jsonl", rows)
+        outcomes.ingest_receipt_roots(self.store, self.config, self.now)
+        import shutil
+        shutil.rmtree(self.other)
+        outcomes.ingest_receipt_roots(self.store, self.config, self.now)
+        view = self.findings()
+        self.assertEqual(view["status"], "partial")
+        root = self.cause(view, "c1:ingestion/receipt_root_unavailable")
+        self.assertEqual((root["affected"]["roots"], root["possibly_affected_starts"]), (["other_outcomes"], 3))
+        self.assertEqual(root["boundaries"]["ingestion"], "gap")
+        self.assertEqual(root["owner"]["acts"], "agent-telemetry")
+        join = self.cause(view, JOIN)
+        self.assertEqual(join["affected"]["count"], 5, "the unavailable root's starts are not blamed on the join")
+        self.assertEqual(join["boundaries"]["ingestion"], "partial")
+
+    def test_a_coverage_change_is_a_measurement_finding_never_a_product_recommendation(self) -> None:
+        rows = []
+        for n in range(10):
+            rows += self.work(f"b{n}", "before", n, delivered=n < 8)
+            rows += self.work(f"a{n}", "after", n, delivered=True if n < 5 else None)
+        self.emit(rows)
+        comparison = {"version": 1, "change_at": zulu(self.change_at), "changed_dimension": "workflow_definition",
+                      "before": "def-old", "after": "def-new"}
+        view = self.findings(request={"comparison": comparison})
+        finding = self.cause(view, "c1:measurement/delivery_coverage_changed")
+        self.assertFalse(finding["product_recommendation"])
+        self.assertEqual(finding["evidence_class"], "measurement_change")
+        self.assertEqual(finding["coverage_change_pp"], -50.0)
+        self.assertEqual(finding["compared"]["after"], {"numerator": 5, "denominator": 10, "value": 0.5})
+        self.assertIsNone(finding["recovery_check"])
+        self.assertFalse(any(f["cause_key"].startswith("c1:comparison/") for f in view["findings"]))
+
+
+class FindingsRecoveryTests(FindingsCase):
+    def baseline(self) -> tuple[dict, dt.date]:
+        """A finding in an earlier closed window, read at an earlier cutoff by the first generation."""
+        early = self.today - dt.timedelta(days=30)
+        for n in range(5):
+            self.emit(self.start(f"old-miss-{n}", local_at(early + dt.timedelta(days=n), 9), "proj-a" if n % 2 else "proj-b"))
+            self.emit(self.start(f"old-ok-{n}", local_at(early + dt.timedelta(days=n), 11), "proj-a", delivered=True))
+        end = early + dt.timedelta(days=10)
+        view = self.findings(request={"start": early.isoformat(), "end": end.isoformat(), "as_of": zulu(local_start(end) + dt.timedelta(days=1))})
+        return self.cause(view, JOIN)["recovery_check"], end
+
+    def later(self, check: dict, start: dt.date, *, now: dt.datetime | None = None) -> dict:
+        # A later window of the baseline's length (10 dates), so the required denominator is not scaled up.
+        view = self.findings({"recovery_checks": [check]}, {"start": start.isoformat(),
+                                                            "end": (start + dt.timedelta(days=10)).isoformat()}, now=now)
+        self.assertEqual(len(view["recovery"]), 1)
+        return view["recovery"][0]
+
+    def test_a_later_healthy_generation_with_equivalent_coverage_demonstrates_recovery(self) -> None:
+        check, end = self.baseline()
+        # The same generation cannot show recovery even on a later window.
+        self.emit(self.batch("new-ok", end + dt.timedelta(days=2), "proj-a", 6, True, days=5))
+        self.assertEqual(self.later(check, end)["reason"], "generation_not_later")
+        self.record_run("success", self.now - dt.timedelta(minutes=1))
+        result = self.later(check, end)
+        self.assertEqual(result["status"], "recovered", json.dumps(result))
+        self.assertEqual((result["denominator"], result["required_denominator"]), (6, 5))
+        self.assertIn("preserved", result["original_unknown_effects"])
+        # The baseline's unknown items keep their state in a re-read of the baseline window.
+        early = end - dt.timedelta(days=10)
+        again = self.findings(request={"start": early.isoformat(), "end": end.isoformat()})
+        self.assertEqual(self.cause(again, JOIN)["affected"]["count"], 5)
+        # A window overlapping the baseline window never shows recovery.
+        self.assertEqual(self.later(check, end - dt.timedelta(days=3))["reason"], "window_overlaps_baseline")
+
+    def test_a_newer_empty_generation_cannot_clear_a_finding(self) -> None:
+        check, end = self.baseline()
+        self.record_run("success", self.now - dt.timedelta(minutes=1))
+        result = self.later(check, end)
+        self.assertEqual((result["status"], result["reason"]), ("not_demonstrated", "coverage_not_equivalent"))
+        self.assertEqual(result["denominator"], 0)
+
+    def test_a_cause_still_present_in_the_later_window_persists(self) -> None:
+        check, end = self.baseline()
+        self.record_run("success", self.now - dt.timedelta(minutes=1))
+        self.emit(self.batch("new-ok", end + dt.timedelta(days=2), "proj-a", 6, True, days=5)
+                  + self.batch("new-miss", end + dt.timedelta(days=3), "proj-b", 2, None))
+        result = self.later(check, end)
+        self.assertEqual((result["status"], result["current_affected"]), ("persists", 2))
+
+    def test_a_changed_definition_or_scope_is_incompatible(self) -> None:
+        check, end = self.baseline()
+        self.record_run("success", self.now - dt.timedelta(minutes=1))
+        self.emit(self.batch("new-ok", end + dt.timedelta(days=2), "proj-a", 6, True, days=5))
+        changed = json.loads(json.dumps(check))
+        changed["definitions"]["result_evidence"] = 99
+        result = self.later(changed, end)
+        self.assertEqual((result["status"], result["reason"]), ("incompatible", "definitions_changed"))
+        rescoped = {**check, "timezone": "UTC"}
+        self.assertEqual(self.later(rescoped, end)["reason"], "scope_changed")
+        # A producer version change is reported beside the result, never a reason to refuse it.
+        versioned = json.loads(json.dumps(check))
+        versioned["baseline"]["source_versions"] = {"obsidian-agent": ["v-old"]}
+        result = self.later(versioned, end)
+        self.assertEqual((result["status"], result["source_versions_changed"]), ("recovered", True))
+
+    def test_a_stale_generation_keeps_findings_degraded_and_clears_nothing(self) -> None:
+        check, end = self.baseline()
+        self.emit(self.batch("new-ok", end + dt.timedelta(days=2), "proj-a", 6, True, days=5))
+        self.record_run("success", self.now - dt.timedelta(hours=1))
+        stale_now = self.now + dt.timedelta(hours=5)
+        view = self.findings({"recovery_checks": [check]}, {"start": (end - dt.timedelta(days=10)).isoformat()}, now=stale_now)
+        self.assertEqual(view["status"], "stale")
+        self.assertTrue(self.cause(view, JOIN)["degraded"])
+        self.assertTrue(view["last_good"]["degraded"])
+        self.assertEqual(view["last_good"]["generation"]["freshness"], "stale")
+        later = self.later(check, end, now=stale_now)
+        self.assertEqual((later["status"], later["reason"]), ("not_demonstrated", "feedback_status:stale"))
+
+    def test_a_failed_read_returns_unavailable_and_clears_nothing(self) -> None:
+        check, end = self.baseline()
+        import sqlite3
+        with mock.patch.object(outcome_quality, "_findings_producers", side_effect=sqlite3.OperationalError("disk I/O error")):
+            view = self.findings({"recovery_checks": [check]})
+        self.assertEqual((view["status"], view["status_reasons"]), ("unavailable", ["read_failed"]))
+        self.assertEqual(view["recovery"][0]["status"], "not_demonstrated")
+        self.assertEqual(view["findings"], [])
+        # An unreadable store answers an opted-in feedback read with a typed failure; the default read still raises as before.
+        state = self.root / "broken"
+        state.mkdir()
+        (state / observatory.STORE_NAME).write_bytes(b"not a database" * 100)
+        broken = consumer.consumer_view(PROJECT_ROOT, state, {"feedback": {"version": 1, "findings": {"version": 1, "recovery_checks": [check]}}},
+                                        now=self.now)
+        findings = broken["feedback"]["findings"]
+        self.assertEqual((broken["status"], findings["status"], findings["recovery"][0]["status"]), ("error", "unavailable", "not_demonstrated"))
+        import sqlite3 as sqlite
+        with self.assertRaises(sqlite.DatabaseError):
+            consumer.consumer_view(PROJECT_ROOT, state, {}, now=self.now)
+
+    def test_rereads_and_a_replayed_import_give_the_same_findings(self) -> None:
+        self.two_projects()
+        first = self.findings()
+        second = self.findings()
+        self.assertEqual(first, second)
+        for path in sorted(self.receipts.glob("*.jsonl")):
+            write(self.receipts / f"replay-{path.name}", [json.loads(line) for line in path.read_text().splitlines()])
+        outcomes.ingest_receipt_roots(self.store, self.config, self.now)
+        self.assertEqual(self.findings()["findings"], first["findings"])
+
+
+class FindingsContractTests(FindingsCase):
+    def test_the_whole_request_to_review_contract_on_isolated_fixtures(self) -> None:
+        """Research return, correction, shared usage and unknown Voice evidence, read through the consumer."""
+        day = self.day.astimezone(CHICAGO).date()
+        t0 = local_at(day, 9)
+        rows = [self.ev("outcome.started", "research-1", t0, parent_intent_id="intent-research", attempt_id="att-1", workflow_kind="research",
+                        project_id="proj-research", native_session_id="sess-shared", vendor="openai"),
+                self.ev("result.produced", "research-1", t0 + dt.timedelta(minutes=20), status="succeeded", result_version="rv1",
+                        project_id="proj-research"),
+                timing(self.next_seq(), "research-1", t0, t0 + dt.timedelta(minutes=30), "verified"),
+                self.ev("phase.changed", "research-1", t0 + dt.timedelta(hours=2), observed_use="used", use_id="use-research",
+                        actor_origin="agent", project_id="proj-research")]
+        rows += self.correction(t0 + dt.timedelta(hours=3), intent="intent-impl", outcome="impl-1")
+        rows.append(self.ev("phase.changed", "impl-1", t0 + dt.timedelta(hours=4), upstream_outcome_id="research-1",
+                            upstream_result_version="rv1", use_id="use-impl", observed_use="used", actor_origin="agent",
+                            native_session_id="sess-shared", vendor="openai"))
+        rows.append(timing(self.next_seq(), "impl-1", t0 + dt.timedelta(hours=3), t0 + dt.timedelta(hours=5), "verified"))
+        rows += self.batch("other", day + dt.timedelta(days=1), "proj-b", 4, None)
+        self.usage_session("sess-shared", 1000, t0, t0 + dt.timedelta(hours=5))
+        self.emit(rows)
+        state = self.root / "state"
+        view = consumer.consumer_view(PROJECT_ROOT, state, {"feedback": {"version": 1, "findings": {"version": 1}}}, now=self.now)
+        feedback = view["feedback"]
+        self.assertEqual(feedback["status"], "current", feedback["status_reasons"])
+        self.assertGreaterEqual(feedback["involvement"]["interventions"]["by_category"]["correction"], 1)
+        self.assertGreaterEqual(feedback["result_evidence"]["totals"]["known_used"], 1)
+        findings = feedback["findings"]
+        join = self.cause(findings, JOIN)
+        # proj-b's four starts and the correction's two delegated children carry no delivery link; one cause, both projects.
+        self.assertEqual(join["affected"]["projects"]["rows"], [{"key": "proj-b", "count": 4}, {"key": "project_private-name", "count": 2}])
+        channel = next(entry for entry in findings["unobserved"] if entry["subject"] == "channel")
+        self.assertGreaterEqual(channel["requests"], 1)
+        self.assertIn("Voice", channel["detail"])
+        self.assertFalse(any("voice" in f["cause_key"] or "channel" in f["cause_key"] for f in findings["findings"]))
+        self.assertFalse(any(f["cause_key"].startswith("c1:verified_use/observed_use") for f in findings["findings"]),
+                         "observed_use is emitted, so use is not an absence finding")
+        # Shared usage stays in downstream use and is never a finding.
+        self.assertFalse(any("shared" in f["cause_key"] for f in findings["findings"]))
+        # Private data never leaves the restricted read: no receipt paths, roots or evidence digests in findings, and no
+        # finding reaches the public tier.
+        text = json.dumps(findings)
+        self.assertNotIn(str(self.root), text)
+        self.assertNotIn("evidence_digest", text)
+        public = json.dumps(outcomes.public_rows(self.store)[0])
+        for private in ("c1:oa_join", "proj-b", "recovery_check", "use-research"):
+            self.assertNotIn(private, public)
+
+    def test_an_old_caller_is_unchanged_and_an_older_reader_refuses_findings_by_name(self) -> None:
+        self.two_projects()
+        plain = self.read()
+        extended = self.read({"findings": FINDINGS})
+        self.assertNotIn("findings", plain)
+        self.assertEqual({k: v for k, v in extended.items() if k != "findings"}, plain)
+        default = consumer.consumer_view(PROJECT_ROOT, self.root / "state", {}, now=self.now)
+        self.assertNotIn("feedback", default)
+        # The pre-AT08 reader names the unsupported field, which is the caller's signal to fall back to the plain read.
+        older = outcome_quality.FEEDBACK_FIELDS - {"findings"}
+        with mock.patch.object(outcome_quality, "FEEDBACK_FIELDS", older):
+            refused = self.read({"findings": FINDINGS})
+        self.assertEqual((refused["status"], refused["error"]), ("error", "feedback has unsupported fields: findings"))
+        # A newer findings version is incompatible here, and the rest of the feedback read is intact.
+        newer = self.read({"findings": {"version": 2}})
+        self.assertEqual((newer["findings"]["status"], newer["findings"]["supported_versions"]), ("incompatible", [1]))
+        self.assertEqual(newer["supported_starts"], plain["supported_starts"])
+        self.assertEqual(consumer.feedback_unavailable(self.now, "no-store", {"version": 1, "findings": FINDINGS})["findings"]["status"],
+                         "unavailable")
+        self.assertNotIn("findings", consumer.feedback_unavailable(self.now, "no-store"))
+
+    def test_an_older_writer_without_optional_fields_still_yields_the_join_finding(self) -> None:
+        rows = []
+        for n in range(4):
+            rows.append(receipt(self.next_seq(), "outcome.started", f"legacy-{n}", at=zulu(self.day + dt.timedelta(hours=n)),
+                                outcome_kind="implementation"))
+        rows += self.batch("ok", self.day.astimezone(CHICAGO).date(), "proj-a", 2, True)
+        self.emit(rows)
+        finding = self.cause(self.findings(), JOIN)
+        self.assertEqual(finding["affected"]["count"], 4)
+        self.assertEqual(finding["affected"]["projects"]["rows"], [{"key": "project_private-name", "count": 4}])
+        self.assertEqual(finding["affected"]["workflows"]["rows"], [{"key": "unattributed", "count": 4}])
+
+    def test_malformed_findings_fail_only_that_section_and_bad_checks_are_rejected(self) -> None:
+        self.two_projects()
+        plain = self.read()
+        for name, raw in (("object", "yes"), ("field", {"version": 1, "extra": 1}), ("version", {"version": True}),
+                          ("limit", {"version": 1, "limit": 21}), ("checks", {"version": 1, "recovery_checks": {}}),
+                          ("many", {"version": 1, "recovery_checks": [{}] * 21})):
+            with self.subTest(name=name):
+                view = self.read({"findings": raw})
+                self.assertEqual(view["findings"]["status"], "error")
+                self.assertTrue(view["findings"]["error"].startswith("feedback.findings"))
+                self.assertEqual(view["supported_starts"], plain["supported_starts"])
+        good = self.cause(self.findings(), JOIN)["recovery_check"]
+        bad = [("text", "not_an_object"), ({**good, "cause_key": "DROP TABLE"}, "invalid_cause_key"),
+               ({**good, "extra": 1}, "unsupported_fields"), ({**good, "filters": {"project_id": "has space"}}, "invalid_filters"),
+               ({**good, "baseline": {**good["baseline"], "affected": -1}}, "invalid_baseline_affected"),
+               ({**good, "baseline": {**good["baseline"], "as_of": "2026-01-01"}}, "invalid_baseline_as_of")]
+        view = self.findings({"recovery_checks": [entry for entry, _ in bad]})
+        self.assertEqual([r["reason"] for r in view["recovery"]], [why for _, why in bad])
+        self.assertTrue(all(r["status"] == "rejected" for r in view["recovery"]))
+        self.assertEqual(view["actionable"], 1)
+
+    def test_detail_is_bounded_without_dropping_project_counts(self) -> None:
+        day = self.day.astimezone(CHICAGO).date()
+        rows = []
+        for p in range(12):
+            rows += self.batch(f"p{p:02d}", day, f"proj-{p:02d}", 2 if p < 11 else 3, None)
+        rows += self.batch("fail", day, "proj-00", 2, False) + self.batch("ok", day, "proj-00", 3, True)
+        self.emit(rows)
+        view = self.findings({"limit": 1})
+        self.assertEqual(view["truncation"]["total"], view["actionable"] + view["evidence_gaps"])
+        self.assertEqual((view["actionable"], view["truncation"]["shown"], view["truncation"]["omitted"]),
+                         (2, 1, view["truncation"]["total"] - 1))
+        projects = view["findings"][0]["affected"]["projects"]
+        self.assertEqual(view["findings"][0]["cause_key"], JOIN)
+        self.assertEqual((projects["distinct"], len(projects["rows"]), projects["omitted_keys"]), (12, 10, 2))
+        self.assertEqual(sum(row["count"] for row in projects["rows"]) + projects["omitted_count"], 25)
+        self.assertEqual(projects["rows"][0], {"key": "proj-11", "count": 3})
+        self.assertEqual(len(view["findings"][0]["sample_outcome_ids"]), 5)
+        self.assertEqual(view["findings"][0]["sample_omitted"], 20)
+        self.assertLessEqual(len(self.read({"findings": FINDINGS, "detail_limit": 2})["findings"]["findings"][0]["sample_outcome_ids"]), 2)
+
+    def test_findings_add_no_store_scan_and_the_default_read_never_builds_them(self) -> None:
+        self.two_projects()
+        with mock.patch.object(outcome_quality, "findings_view", side_effect=AssertionError("built without opt-in")):
+            consumer.consumer_view(PROJECT_ROOT, self.root / "state", {}, now=self.now)
+            consumer.consumer_view(PROJECT_ROOT, self.root / "state", {"feedback": {"version": 1}}, now=self.now)
+        counts = {}
+        for scope in ({"feedback": {"version": 1}}, {"feedback": {"version": 1, "findings": FINDINGS}}):
+            with mock.patch.object(outcome_quality, "_read_receipts", wraps=outcome_quality._read_receipts) as receipts:
+                consumer.consumer_view(PROJECT_ROOT, self.root / "state", scope, now=self.now)
+            counts["findings" in scope["feedback"]] = receipts.call_count
+        self.assertEqual(counts[True], counts[False])
+        self.assertEqual(counts[True], 1)
+
+    def test_the_findings_contract_is_documented_with_its_owners_and_rollback(self) -> None:
+        doc = (PROJECT_ROOT / "docs" / "OUTCOME_ADAPTER.md").read_text(encoding="utf-8")
+        self.assertIn("## Actionable findings (2026-12-16, AT08)", doc)
+        for phrase in ("Capability negotiation", "Read-only canary", "Rollback", "AL19/AL21", "recovery_check"):
+            self.assertIn(phrase, doc)
+        stability_doc = (PROJECT_ROOT / "docs" / "STABILITY.md").read_text(encoding="utf-8")
+        self.assertIn("AT08", stability_doc)
+        self.assertEqual(outcome_quality.FINDINGS_DEFINITION.split("#")[0], "docs/OUTCOME_ADAPTER.md")
+
+
 if __name__ == "__main__":
     unittest.main()
