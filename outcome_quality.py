@@ -1771,6 +1771,7 @@ def feedback_view(connection, request, *, now=None, attention=None):
         view['request_lineage'] = None
         view['workflow_comparison'] = None
         view['involvement'] = None
+        view['result_evidence'] = None
         return view
     found = _feedback_population(connection, parsed)
     filters = parsed['filters']
@@ -1842,6 +1843,7 @@ def feedback_view(connection, request, *, now=None, attention=None):
     view['request_lineage'] = request_lineage_view(connection, parsed)
     view['workflow_comparison'] = workflow_comparison_view(connection, parsed)
     view['involvement'] = involvement_view(connection, parsed, attention=attention)
+    view['result_evidence'] = result_evidence_view(connection, parsed)
     ordered = sorted(first, key=lambda item: (-item['first_at'].timestamp(), item['outcome_id']))
     view['detail'] = [_feedback_detail_row(item, zone) for item in ordered[:parsed['detail_limit']]]
     view['truncation'] = {'total': len(first), 'shown': len(view['detail']), 'omitted': len(first) - len(view['detail']),
@@ -1900,7 +1902,9 @@ def _lineage_outcomes(connection, as_of):
                 'hosts': set(), 'channels': set(), 'start_models': set(), 'start_efforts': set(), 'sessions': set(),
                 # AT04: per-command origin/intent/category, stopped-interval references and observed (non-attention) timing.
                 'command_records': [], 'bindings': [], 'origin_observed': False, 'last_at': at, 'turns': set(),
-                'wait_rows': []}
+                'wait_rows': [],
+                # AT05: the receipts that can evidence a result stage, in ledger order, with their event time.
+                'result_rows': []}
         item['receipts'] += 1
         item['first_at'] = min(item['first_at'], at)
         item['last_at'] = max(item['last_at'], at)
@@ -1916,6 +1920,8 @@ def _lineage_outcomes(connection, as_of):
             item['turns'].add((str(get('vendor')), str(get('native_session_id')), str(get('native_turn_id'))))
         if kind in ('question.opened', 'question.answered', 'outcome.disposition'):
             item['wait_rows'].append(r)
+        if kind in RESULT_EVIDENCE_KINDS or get('observed_use') is not None or get('benefit') is not None:
+            item['result_rows'].append((at, r))
         if intent:
             item['intents'].add(intent)
             if item['first_intent'] is None:
@@ -2764,5 +2770,336 @@ def involvement_view(connection, parsed, *, attention=None):
         'not_inferred': ['time saved', 'voice or channel from prose', 'attention from overlap, session span, turns or project'],
         'detail': detail,
         'truncation': {'total': len(rows), 'shown': len(detail), 'omitted': len(rows) - len(detail), 'limit': limit,
+                       'order': 'anchor_at descending, then producer and request_id ascending'},
+    }
+
+
+# --------------------------------------------------------------------------- AT05 result evidence
+RESULT_EVIDENCE_VERSION = 1
+RESULT_EVIDENCE_DEFINITION = 'docs/OUTCOME_ADAPTER.md#result-evidence-2026-12-16-at05'
+RESULT_EVIDENCE_METRICS = {'stages': 'feedback_result_stages', 'verdicts': 'feedback_result_verdicts'}
+RESULT_EVIDENCE_KINDS = frozenset({'result.produced', 'check.result', 'publication.result', 'review.recorded', 'feedback.recorded'})
+RESULT_FACTS = ('produced', 'delivered', 'verified', 'used', 'accepted', 'needs_changes', 'benefit')
+# Every state a fact can take, and the ones that are evidence (the rest are unknown for coverage).
+RESULT_FACT_STATES = {
+    'produced': ('observed', 'failed', 'unknown'),
+    'delivered': ('verified', 'failed', 'stopped', 'missing_boundary', 'invalid_boundary', 'conflicting_link', 'ambiguous_attempts',
+                  'missing_link', 'not_classified'),
+    'verified': ('passed', 'failed', 'unknown'),
+    'used': ('used', 'not-used', 'unknown'),
+    'accepted': ('accepted', 'needs-changes', 'conflicting', 'unanswered'),
+    'needs_changes': ('observed', 'not_observed'),
+    'benefit': ('stated', 'not-stated', 'conflicting', 'unauthenticated', 'unknown'),
+}
+RESULT_FACT_OBSERVED = {
+    'produced': {'observed', 'failed'}, 'delivered': {'verified', 'failed', 'stopped', 'missing_boundary'},
+    'verified': {'passed', 'failed'}, 'used': {'used', 'not-used'}, 'accepted': {'accepted', 'needs-changes', 'conflicting'},
+    'needs_changes': {'observed'}, 'benefit': {'stated', 'not-stated'},
+}
+# Outcome delivery states, strongest first; a request takes the first state any of its outcomes has.
+DELIVERY_OUTCOME_STATES = ('verified', 'repaired', 'failed', 'stopped', 'missing_boundary', 'invalid_boundary', 'conflicting_link',
+                           'ambiguous_attempts', 'missing_link', 'not_classified')
+RESULT_FAILED = frozenset({'failed', 'red', 'rejected'})
+VERDICT_NOT_COUNTED = ('no_verdict', 'no_actor_origin', 'non_human_origin', 'basis_not_human')
+RESULT_VERSION_LIMIT = 10
+RESULT_HISTORY_LIMIT = 10
+RESULT_FACT_BASIS = {
+    'produced': 'result.produced receipts at or before as_of; a failed status alone is failed. Versions are the producer result_version, '
+                'else the full commit; a draft is a produced artifact and nothing more.',
+    'delivered': 'the established performance projection: linked owner task timing (linked_task) or the exact single-attempt OA Run proof '
+                 '(oa_run_proof). Without either, more than one attempt is ambiguous_attempts (the single-attempt fallback cannot apply), '
+                 'otherwise missing_link. An acknowledgment, notification, check or disposition is never delivery.',
+    'verified': 'the latest automated check.result per outcome (passed, ok, green or succeeded passes; failed or red fails); a request '
+                'passes when any outcome\'s latest check passes. Never acceptance or delivery.',
+    'used': 'explicit producer observed_use per use_id (else event): the latest value per identity. Use never implies acceptance or value.',
+    'accepted': 'the current explicit verdict of an authenticated human (review.recorded with verdict, acceptance_basis human and '
+                'actor_origin human-authenticated), deduplicated by feedback_id. A verdict on a later-produced version supersedes an '
+                'earlier version\'s verdict, which is kept as a snapshot; disagreeing verdicts on one version are a conflict. No verdict '
+                'is unanswered, never a rejection.',
+    'needs_changes': 'any authenticated needs-changes verdict, current or superseded; a correction or repair is not a verdict.',
+    'benefit': 'explicit benefit on a human-authenticated receipt, latest per feedback_id (else event). A benefit on any other receipt '
+               'is unauthenticated and not counted. Never inferred from use, delivery or acceptance.',
+}
+RESULT_EVIDENCE_BASIS = (
+    'One row per AT02 request (same population, cutoff, filters and requests_digest as request_lineage). Each stage is an independent '
+    'fact with its own basis, time, version and coverage; no stage is inferred from another, and the counts are not an ordered funnel. '
+    'The established performance projection, its status, review and UTC date rules are read, never changed.')
+
+
+def _result_version(r):
+    version = outcomes.evidence_value('result_version', r.get('result_version'))
+    if version:
+        return version
+    commit = r.get('commit')
+    return commit if isinstance(commit, str) and re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', commit) else None
+
+
+def _owner_delivery(connection, as_of):
+    return read_memo(connection, ('result_owner_outcomes', as_of), lambda: execution_timing.owner_outcomes(connection, as_of))
+
+
+def _outcome_delivery(key, item, performance, owner):
+    fact = performance.get(key[1])
+    if fact is None:
+        return 'not_classified'
+    status, reason = fact['status'], fact['reason']
+    if status in ('delivered', 'repaired'):
+        return 'verified' if status == 'delivered' else 'repaired'
+    if status == 'failed':
+        return 'failed'
+    if status == 'incomplete':
+        return 'stopped' if reason == 'stopped' else 'missing_boundary'
+    if reason == 'conflicting_delivery_link':
+        return 'conflicting_link'
+    if reason == 'missing_delivery_link':
+        return 'ambiguous_attempts' if len(item['attempts']) > 1 else 'missing_link'
+    return 'invalid_boundary'
+
+
+def _latest(entries):
+    """The latest (at, value) of each identity: entries are (identity, at, value) in ledger order."""
+    latest = {}
+    for identity, at, value in entries:
+        if identity not in latest or at >= latest[identity][0]:
+            latest[identity] = (at, value)
+    return latest
+
+
+def _request_evidence(keys, found, performance, owners, end_at):
+    """The seven independent facts of one request, plus its verdict history, deduplicated identities and counters."""
+    counters = Counter()
+    not_counted = Counter()
+    produced, checks, uses, benefits = [], {}, [], []
+    verdict_receipts, feedback_ids, corrections = [], set(), set()
+    version_born = {}
+    for key in keys:
+        item = found[key]
+        producer, oid = key
+        for _command, actor, intent, category in item['command_records']:
+            if actor == 'human-authenticated' and category == 'correction':
+                corrections.add((producer, intent or _command))
+        for at, r in item['result_rows']:
+            kind = r.get('kind')
+            identity = (producer, str(r.get('feedback_id') or r.get('event_id')))
+            if kind == 'result.produced':
+                version = _result_version(r)
+                failed = r.get('status') in RESULT_FAILED
+                produced.append((at, oid, version, failed))
+                if version is not None and not failed:
+                    version_born.setdefault((oid, version), at)
+            elif kind == 'check.result':
+                status = r.get('status')
+                if status in outcomes.CHECKS_PASSED or status in outcomes.CHECKS_FAILED:
+                    prior = checks.get(oid)
+                    if prior is None or at >= prior[0]:
+                        checks[oid] = (at, status in outcomes.CHECKS_PASSED, _result_version(r))
+            elif kind == 'feedback.recorded':
+                feedback_ids.add(identity)
+            if kind == 'review.recorded':
+                if r.get('verdict') is None:
+                    not_counted['no_verdict'] += 1
+                elif outcomes.evidence_value('actor_origin', r.get('actor_origin')) is None:
+                    not_counted['no_actor_origin'] += 1
+                elif r.get('actor_origin') != 'human-authenticated':
+                    not_counted['non_human_origin'] += 1
+                elif r.get('acceptance_basis') != 'human':
+                    not_counted['basis_not_human'] += 1
+                else:
+                    verdict_receipts.append((identity, at, oid, outcomes.evidence_value('result_version', r.get('result_version')), r['verdict']))
+            use = outcomes.evidence_value('observed_use', r.get('observed_use'))
+            if use in ('used', 'not-used'):
+                uses.append(((producer, str(outcomes.evidence_value('use_id', r.get('use_id')) or r.get('event_id'))), at, use))
+            benefit = outcomes.evidence_value('benefit', r.get('benefit'))
+            if benefit in ('stated', 'not-stated'):
+                benefits.append((identity, at, benefit, r.get('actor_origin') == 'human-authenticated'))
+    # Produced.
+    good = [entry for entry in produced if not entry[3]]
+    versions = []
+    for at, _oid, version, _failed in sorted(good, key=lambda entry: entry[0]):
+        if version is not None and version not in versions:
+            versions.append(version)
+    produced_fact = {'state': 'observed' if good else 'failed' if produced else 'unknown', 'basis': 'result.produced',
+                     'at': _feedback_iso(min(entry[0] for entry in (good or produced))) if produced else None,
+                     'versions': versions[:RESULT_VERSION_LIMIT], 'versions_truncated': len(versions) > RESULT_VERSION_LIMIT}
+    counters['produced_versions'] = len({(oid, version) for _at, oid, version, failed in good if version is not None})
+    # Delivered: the performance projection per outcome, strongest state for the request.
+    outcome_states = {key: _outcome_delivery(key, found[key], performance, owners) for key in keys}
+    request_state = next(state for state in DELIVERY_OUTCOME_STATES if state in outcome_states.values())
+    delivered_keys = [key for key, state in outcome_states.items() if state in ('verified', 'repaired')]
+    bases = {(owners.get(key) or {}).get('basis') for key in delivered_keys} - {None}
+    ends = [owner.get('end') or owner.get('start') for key in delivered_keys if (owner := owners.get(key))]
+    repaired_targets = {target for key in keys if outcome_states[key] == 'repaired'
+                        for target, fields in found[key]['links'].items() if 'repair_of' in fields}
+    acknowledged = any(cls == 'confirmed' for key in keys for receipts in found[key]['effects'].values() for cls, _ in receipts)
+    delivered_versions = sorted({version for at, oid, version, failed in good if version and (keys[0][0], oid) in delivered_keys})
+    delivered_fact = {
+        'state': 'verified' if request_state == 'repaired' else request_state,
+        'basis': (next(iter(bases)) if len(bases) == 1 else 'mixed' if bases else None) if delivered_keys else None,
+        'at': _feedback_iso(min(ends)) if ends else None,
+        'versions': delivered_versions[:RESULT_VERSION_LIMIT],
+        'repaired': 'repaired' in outcome_states.values(),
+        'failed_outcomes': sum(state == 'failed' for state in outcome_states.values()),
+        'acknowledged_without_verified_delivery': acknowledged and not delivered_keys,
+        'outcomes_by_state': dict(sorted(Counter(outcome_states.values()).items())),
+    }
+    counters['original_failures_preserved'] = sum(1 for key, state in outcome_states.items()
+                                                  if state == 'failed' and key[1] in repaired_targets)
+    counters['unverified_repairs'] = sum(bool((performance.get(key[1]) or {}).get('repair_gap')) for key in keys)
+    # Verified (automated checks).
+    passed = [entry for entry in checks.values() if entry[1]]
+    latest_check = max(passed or checks.values(), key=lambda entry: entry[0]) if checks else None
+    verified_fact = {'state': 'passed' if passed else 'failed' if checks else 'unknown', 'basis': 'automated_check',
+                     'at': _feedback_iso(latest_check[0]) if latest_check else None, 'version': latest_check[2] if latest_check else None}
+    # Used.
+    latest_use = _latest(uses)
+    used_values = {value for _at, value in latest_use.values()}
+    used_state = 'used' if 'used' in used_values else 'not-used' if used_values else 'unknown'
+    used_at = [at for at, value in latest_use.values() if value == used_state]
+    used_fact = {'state': used_state, 'basis': 'producer_observed_use', 'at': _feedback_iso(min(used_at)) if used_at else None,
+                 'uses': sum(value == 'used' for _at, value in latest_use.values())}
+    # Verdicts: one identity per feedback_id; a version per (outcome, declared version or the outcome's single version at review time).
+    identities = {}
+    for identity, at, oid, version, verdict in verdict_receipts:
+        if version is None:
+            born = [v for (o, v), when in version_born.items() if o == oid and when <= at]
+            version = born[0] if len(born) == 1 else None
+        entry = identities.setdefault(identity, {'at': at, 'last_at': at, 'key': (oid, version), 'verdicts': set(), 'receipts': 0})
+        entry['verdicts'].add(verdict)
+        entry['receipts'] += 1
+        entry['last_at'] = max(entry['last_at'], at)
+    by_version = {}
+    for entry in identities.values():
+        slot = by_version.setdefault(entry['key'], {'verdicts': set(), 'first_at': entry['at'], 'last_at': entry['last_at'], 'identities': 0})
+        slot['verdicts'] |= entry['verdicts']
+        slot['first_at'] = min(slot['first_at'], entry['at'])
+        slot['last_at'] = max(slot['last_at'], entry['last_at'])
+        slot['identities'] += 1
+    order = sorted(by_version, key=lambda vk: (version_born.get(vk, by_version[vk]['first_at']), vk[0], vk[1] or ''))
+    history = []
+    for index, vk in enumerate(order):
+        slot = by_version[vk]
+        verdict = next(iter(slot['verdicts'])) if len(slot['verdicts']) == 1 else 'conflicting'
+        history.append({'outcome_id': vk[0], 'version': vk[1], 'verdict': verdict, 'status': 'current' if index == len(order) - 1 else 'superseded',
+                        'first_at': _feedback_iso(slot['first_at']), 'last_at': _feedback_iso(slot['last_at']), 'feedback_identities': slot['identities']})
+    current = history[-1] if history else None
+    accepted_fact = {'state': current['verdict'] if current else 'unanswered', 'basis': 'authenticated_human_verdict',
+                     'at': current['last_at'] if current else None, 'version': current['version'] if current else None}
+    asked = [entry for entry in history if entry['verdict'] == 'needs-changes'] + \
+            [entry for entry in history if entry['verdict'] == 'conflicting' and 'needs-changes' in by_version[(entry['outcome_id'], entry['version'])]['verdicts']]
+    needs_fact = {'state': 'observed' if asked else 'not_observed', 'basis': 'authenticated_human_verdict',
+                  'at': min(entry['first_at'] for entry in asked) if asked else None, 'version': asked[-1]['version'] if asked else None}
+    counters.update({'verdict_identities': len(identities), 'verdict_receipts': sum(e['receipts'] for e in identities.values()),
+                     'superseded': sum(entry['status'] == 'superseded' for entry in history),
+                     'conflicts': sum(entry['verdict'] == 'conflicting' for entry in history),
+                     'after_window': sum(1 for _identity, at, *_rest in verdict_receipts if at >= end_at)})
+    # Benefit: authenticated explicit statements only.
+    trusted = _latest([(identity, at, value) for identity, at, value, authenticated in benefits if authenticated])
+    trusted_values = {value for _at, value in trusted.values()}
+    if trusted_values:
+        benefit_state = next(iter(trusted_values)) if len(trusted_values) == 1 else 'conflicting'
+    else:
+        benefit_state = 'unauthenticated' if benefits else 'unknown'
+    benefit_fact = {'state': benefit_state, 'basis': 'authenticated_explicit_benefit',
+                    'at': _feedback_iso(min(at for at, _value in trusted.values())) if trusted else None}
+    facts = {'produced': produced_fact, 'delivered': delivered_fact, 'verified': verified_fact, 'used': used_fact,
+             'accepted': accepted_fact, 'needs_changes': needs_fact, 'benefit': benefit_fact}
+    conflicts = [entry for entry in history if entry['verdict'] == 'conflicting']
+    return facts, history, outcome_states, not_counted, counters, len(corrections), len(feedback_ids), conflicts
+
+
+RESULT_PROJECT_SCOPE = {
+    'reviews': None, 'feedback': None, 'authenticated_verdicts': None, 'reason': 'outside_the_shared_receipt_pass',
+    'basis': 'A review or feedback receipt that names no outcome is never assigned to a request, outcome or result version; it stays at '
+             'project scope. The shared receipt pass reads only receipts that name an outcome, so this read does not count them.'}
+
+
+def result_evidence_view(connection, parsed, *, performance=None):
+    """AT05: per request, produced, delivered, verified, used, accepted, needs-changes and benefit as independent facts."""
+    as_of, zone, start_at, end_at, filters = parsed['as_of'], parsed['zone'], parsed['start_at'], parsed['end_at'], parsed['filters']
+    performance = performance if performance is not None else performance_rows(connection, as_of)
+    owners = _owner_delivery(connection, as_of)
+    found, decided = lineage(connection, as_of)
+    _members, population, eligible, excluded = _lineage_requests(found, decided, start_at, end_at, filters)
+    by_state = {fact: {state: 0 for state in RESULT_FACT_STATES[fact]} for fact in RESULT_FACTS}
+    outcomes_by_state = {state: 0 for state in DELIVERY_OUTCOME_STATES}
+    not_counted = {reason: 0 for reason in VERDICT_NOT_COUNTED}
+    totals, counters, conflicting_versions = Counter(), Counter(), []
+    evidence = Counter()
+    rows = []
+    for request, keys, anchor in eligible:
+        keys = sorted(keys)
+        facts, history, states, skipped, extra, corrections, feedback, conflicts = _request_evidence(keys, found, performance, owners, end_at)
+        for fact, value in facts.items():
+            by_state[fact][value['state']] += 1
+        for state in states.values():
+            outcomes_by_state[state] += 1
+        for reason, count in skipped.items():
+            not_counted[reason] += count
+        counters.update(extra)
+        for key in keys:
+            evidence.update(found[key]['evidence'])
+        conflicting_versions.extend({'producer': request[0], 'request_id': request[1], 'outcome_id': entry['outcome_id'],
+                                     'version': entry['version']} for entry in conflicts)
+        reviewed = bool(history)
+        totals.update({'reviewed': reviewed, 'accepted': facts['accepted']['state'] == 'accepted',
+                       'needs_changes': facts['needs_changes']['state'] == 'observed', 'known_used': facts['used']['state'] == 'used',
+                       'explicit_benefit': facts['benefit']['state'] == 'stated',
+                       'delivered_unanswered': facts['delivered']['state'] == 'verified' and not reviewed,
+                       'acknowledged_without_verified_delivery': facts['delivered']['acknowledged_without_verified_delivery'],
+                       'corrections': corrections, 'feedback': feedback})
+        ordered_ids = [key[1] for key in keys]
+        rows.append({'request_id': request[1], 'producer': request[0], 'anchor_at': anchor, **facts,
+                     'verdict_history': history[-RESULT_HISTORY_LIMIT:], 'verdict_history_omitted': max(0, len(history) - RESULT_HISTORY_LIMIT),
+                     'corrections': corrections, 'feedback': feedback,
+                     'outcome_ids': ordered_ids[:REQUEST_OUTCOME_IDS], 'outcome_ids_truncated': len(ordered_ids) > REQUEST_OUTCOME_IDS})
+    orphans = sum(1 for key, (request, _gap) in decided.items()
+                  if request is None and start_at <= found[key]['first_at'] < end_at and not _lineage_excluded(found[key], filters))
+    count = len(rows)
+    facts_block = {}
+    for fact in RESULT_FACTS:
+        observed = sum(by_state[fact][state] for state in RESULT_FACT_OBSERVED[fact])
+        facts_block[fact] = {'by_state': by_state[fact], 'requests_observed': observed, 'requests_unknown': count - observed,
+                             'basis': RESULT_FACT_BASIS[fact]}
+    facts_block['produced']['versions'] = counters['produced_versions']
+    rows.sort(key=lambda row: (-row['anchor_at'].timestamp(), row['producer'], row['request_id']))
+    limit = parsed['detail_limit']
+    detail = [{**row, 'anchor_at': _feedback_iso(row['anchor_at']), 'local_date': row['anchor_at'].astimezone(zone).date().isoformat()}
+              for row in rows[:limit]]
+    support = {field: evidence.get(field, 0) for field in ('result_version', 'observed_use', 'use_id', 'benefit')}
+    return {
+        'status': 'observed', 'version': RESULT_EVIDENCE_VERSION, 'definition': RESULT_EVIDENCE_DEFINITION,
+        'metric_ids': dict(RESULT_EVIDENCE_METRICS), 'metric_versions': {metric: 1 for metric in RESULT_EVIDENCE_METRICS.values()},
+        'basis': RESULT_EVIDENCE_BASIS, 'funnel_inferred': False,
+        'population': population, 'eligible': count, 'excluded': sum(excluded.values()), 'excluded_by_reason': dict(sorted(excluded.items())),
+        'requests_digest': _digest(f'{row["producer"]}\x1f{row["request_id"]}' for row in rows),
+        'outcomes_without_request': orphans,
+        'totals': {'eligible': count, 'reviewed': totals['reviewed'], 'unanswered': count - totals['reviewed'],
+                   'accepted': totals['accepted'], 'needs_changes': totals['needs_changes'], 'known_used': totals['known_used'],
+                   'explicit_benefit': totals['explicit_benefit'], 'delivered_unanswered': totals['delivered_unanswered'],
+                   'corrections': totals['corrections'], 'feedback': totals['feedback'],
+                   'basis': 'independent counts over the same eligible requests; none is a subset of another and no rate between them '
+                            'is implied. reviewed counts requests with at least one authenticated verdict; unanswered is the rest, '
+                            'never a rejection.'},
+        'facts': facts_block,
+        'delivery': {'outcomes': sum(outcomes_by_state.values()), 'outcomes_by_state': outcomes_by_state,
+                     'original_failures_preserved': counters['original_failures_preserved'],
+                     'unverified_repairs': counters['unverified_repairs'],
+                     'acknowledged_without_verified_delivery': totals['acknowledged_without_verified_delivery'],
+                     'basis': RESULT_FACT_BASIS['delivered']},
+        'verdicts': {'authenticated': counters['verdict_identities'], 'receipts': counters['verdict_receipts'],
+                     'duplicate_receipts': counters['verdict_receipts'] - counters['verdict_identities'],
+                     'superseded': counters['superseded'], 'conflicts': counters['conflicts'],
+                     'conflicting_versions': conflicting_versions[:limit], 'after_window': counters['after_window'],
+                     'not_counted_by_reason': {reason: n for reason, n in not_counted.items() if n},
+                     'basis': RESULT_FACT_BASIS['accepted']},
+        'project_scope': dict(RESULT_PROJECT_SCOPE),
+        'producer_support': {'receipts_with': support,
+                             'status': {field: 'observed' if n else 'not_emitted' for field, n in support.items()},
+                             'basis': 'valid optional values on the eligible requests\' receipts; until a producer emits a field its '
+                                      'stage stays unknown, never zero'},
+        'not_inferred': ['acceptance or value from use', 'use from delivery', 'delivery from a check, acknowledgment or disposition',
+                         'rejection from a missing review', 'needs-changes from a correction or repair', 'an ordered funnel'],
+        'detail': detail,
+        'truncation': {'total': count, 'shown': len(detail), 'omitted': count - len(detail), 'limit': limit,
                        'order': 'anchor_at descending, then producer and request_id ascending'},
     }

@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 import consumer
 import economics
+import metric_catalog
 import observatory
 import outcome_quality
 import outcomes
@@ -1506,6 +1507,438 @@ class InvolvementAttentionTests(InvolvementCase):
         no_store = consumer.consumer_view(self.project_root, self.root / "absent", {"feedback": {"version": 1}}, now=self.now)
         self.assertIsNone(no_store["feedback"]["involvement"])
 
+
+
+# --------------------------------------------------------------------------- AT05 result evidence
+SECRET_PROSE = "SENTINEL-PROSE-the-operator-wrote-this-feedback"
+
+
+class ResultEvidenceCase(RequestLineageCase):
+    """Synthetic receipts through the real receipt path into an isolated store; every stage is an independent fact."""
+
+    def evidence(self, request: dict | None = None, **kwargs) -> dict:
+        view = self.read(request, **kwargs)
+        self.assertIn("result_evidence", view, "the feedback read has no result evidence matrix")
+        return view["result_evidence"]
+
+    def row(self, view: dict, request_id: str) -> dict:
+        return next(row for row in view["detail"] if row["request_id"] == request_id)
+
+    def report(self, t0: dt.datetime, outcome: str = "rep-1", intent: str = "intent-rep", *, verified: bool = True) -> list[dict]:
+        """A report produced as version v1 and, when ``verified``, delivered under a linked owner task."""
+        rows = [
+            self.ev("outcome.started", outcome, t0, parent_intent_id=intent, attempt_id="att-1"),
+            self.ev("result.produced", outcome, t0 + dt.timedelta(minutes=5), status="succeeded", result_version="v1"),
+        ]
+        if verified:
+            rows.append(timing(self.next_seq(), outcome, t0, t0 + dt.timedelta(minutes=10), "verified"))
+        return rows
+
+    def review(self, outcome: str, at: dt.datetime, verdict: str, feedback_id: str, *, version: str | None = "v1",
+               basis: str = "human", origin: str | None = "human-authenticated", **extra) -> dict:
+        fields = {"verdict": verdict, "acceptance_basis": basis, "feedback_id": feedback_id, **extra}
+        if version:
+            fields["result_version"] = version
+        if origin:
+            fields["actor_origin"] = origin
+        return self.ev("review.recorded", outcome, at, **fields)
+
+    def used(self, outcome: str, at: dt.datetime, use_id: str = "use-1", **extra) -> dict:
+        return self.ev("phase.changed", outcome, at, observed_use="used", use_id=use_id, actor_origin="agent", **extra)
+
+    def assertMatrixReconciles(self, view: dict) -> None:
+        eligible = view["eligible"]
+        self.assertEqual(view["population"], eligible + view["excluded"])
+        for name, fact in view["facts"].items():
+            self.assertEqual(sum(fact["by_state"].values()), eligible, name)
+            self.assertEqual(fact["requests_observed"] + fact["requests_unknown"], eligible, name)
+        totals = view["totals"]
+        self.assertEqual(totals["reviewed"] + totals["unanswered"], eligible)
+        self.assertEqual(sum(view["delivery"]["outcomes_by_state"].values()), view["delivery"]["outcomes"])
+
+
+class ResultEvidenceStageTests(ResultEvidenceCase):
+    def test_a_delivered_unreviewed_report_that_is_later_used_shows_delivery_and_use_but_no_verdict_or_value(self) -> None:
+        t0 = self.day
+        self.emit(self.report(t0) + [self.used("rep-1", t0 + dt.timedelta(hours=3))])
+        view = self.evidence()
+        self.assertEqual(view["status"], "observed")
+        self.assertEqual(view["eligible"], 1)
+        row = self.row(view, "intent-rep")
+        self.assertEqual(row["delivered"]["state"], "verified")
+        self.assertEqual(row["delivered"]["basis"], "linked_task")
+        self.assertEqual(row["produced"]["state"], "observed")
+        self.assertEqual(row["produced"]["versions"], ["v1"])
+        self.assertEqual(row["used"]["state"], "used")
+        # Use alone establishes neither acceptance nor value: the verdict is unanswered and benefit unknown.
+        self.assertEqual(row["accepted"]["state"], "unanswered")
+        self.assertEqual(row["needs_changes"]["state"], "not_observed")
+        self.assertEqual(row["benefit"]["state"], "unknown")
+        totals = view["totals"]
+        self.assertEqual((totals["eligible"], totals["reviewed"], totals["known_used"], totals["explicit_benefit"], totals["unanswered"]),
+                         (1, 0, 1, 0, 1))
+        self.assertEqual(totals["accepted"], 0)
+        self.assertFalse(view["funnel_inferred"])
+        self.assertMatrixReconciles(view)
+
+    def test_use_without_delivery_and_an_unauthenticated_benefit_claim_establish_only_use(self) -> None:
+        t0 = self.day
+        self.emit(self.report(t0, verified=False) + [
+            self.used("rep-1", t0 + dt.timedelta(hours=1), benefit="stated"),
+            self.ev("feedback.recorded", "rep-1", t0 + dt.timedelta(hours=2), feedback_id="fb-anon", benefit="stated"),
+        ])
+        row = self.row(self.evidence(), "intent-rep")
+        self.assertEqual(row["used"]["state"], "used")
+        self.assertEqual(row["delivered"]["state"], "missing_link")
+        self.assertEqual(row["accepted"]["state"], "unanswered")
+        self.assertEqual(row["benefit"]["state"], "unauthenticated")
+        view = self.evidence()
+        self.assertEqual(view["totals"]["explicit_benefit"], 0)
+        self.assertEqual(view["totals"]["known_used"], 1)
+        self.assertMatrixReconciles(view)
+
+    def test_an_explicit_authenticated_benefit_counts_separately_from_acceptance(self) -> None:
+        t0 = self.day
+        self.emit(self.report(t0) + [
+            self.ev("feedback.recorded", "rep-1", t0 + dt.timedelta(hours=2), feedback_id="fb-1", benefit="stated",
+                    actor_origin="human-authenticated"),
+        ])
+        view = self.evidence()
+        row = self.row(view, "intent-rep")
+        self.assertEqual(row["benefit"]["state"], "stated")
+        self.assertEqual(row["accepted"]["state"], "unanswered")
+        self.assertEqual(row["used"]["state"], "unknown")
+        self.assertEqual((view["totals"]["explicit_benefit"], view["totals"]["reviewed"], view["totals"]["known_used"]), (1, 0, 0))
+
+    def test_automated_checks_and_a_draft_are_neither_delivery_nor_acceptance(self) -> None:
+        t0 = self.day
+        self.emit([
+            self.ev("outcome.started", "draft-1", t0, parent_intent_id="intent-draft", attempt_id="att-1"),
+            self.ev("result.produced", "draft-1", t0 + dt.timedelta(minutes=2), status="draft", result_version="d1"),
+            self.ev("check.result", "draft-1", t0 + dt.timedelta(minutes=3), status="passed", result_version="d1"),
+        ])
+        view = self.evidence()
+        row = self.row(view, "intent-draft")
+        self.assertEqual(row["produced"]["state"], "observed")
+        self.assertEqual(row["verified"]["state"], "passed")
+        self.assertEqual(row["verified"]["basis"], "automated_check")
+        self.assertEqual(row["delivered"]["state"], "missing_link")
+        self.assertEqual(row["accepted"]["state"], "unanswered")
+        self.assertEqual(view["facts"]["verified"]["by_state"]["passed"], 1)
+        self.assertMatrixReconciles(view)
+
+    def test_a_failed_check_after_a_pass_is_the_latest_verification(self) -> None:
+        t0 = self.day
+        self.emit(self.report(t0) + [
+            self.ev("check.result", "rep-1", t0 + dt.timedelta(minutes=6), status="passed"),
+            self.ev("check.result", "rep-1", t0 + dt.timedelta(minutes=7), status="failed"),
+        ])
+        row = self.row(self.evidence(), "intent-rep")
+        self.assertEqual(row["verified"]["state"], "failed")
+        self.assertEqual(row["delivered"]["state"], "verified")
+
+    def test_an_acknowledgment_without_delivery_evidence_stays_unknown_delivery(self) -> None:
+        t0 = self.day
+        self.emit(self.report(t0, verified=False) + [
+            self.ev("publication.result", "rep-1", t0 + dt.timedelta(minutes=8), status="succeeded", effect_id="eff-1",
+                    destination_digest=digest("dest")),
+        ])
+        view = self.evidence()
+        row = self.row(view, "intent-rep")
+        self.assertEqual(row["delivered"]["state"], "missing_link")
+        self.assertTrue(row["delivered"]["acknowledged_without_verified_delivery"])
+        self.assertEqual(view["delivery"]["acknowledged_without_verified_delivery"], 1)
+        self.assertEqual(view["facts"]["delivered"]["by_state"]["verified"], 0)
+
+
+class ResultEvidenceVerdictTests(ResultEvidenceCase):
+    def test_unauthenticated_and_machine_recorded_verdicts_are_not_counted(self) -> None:
+        t0 = self.day
+        self.emit(self.report(t0) + [
+            self.review("rep-1", t0 + dt.timedelta(hours=1), "accepted", "fb-anon", origin=None),
+            self.review("rep-1", t0 + dt.timedelta(hours=2), "accepted", "fb-agent", origin="agent"),
+            self.review("rep-1", t0 + dt.timedelta(hours=3), "accepted", "fb-recorded", basis="review-recorded"),
+        ])
+        view = self.evidence()
+        row = self.row(view, "intent-rep")
+        self.assertEqual(row["accepted"]["state"], "unanswered")
+        verdicts = view["verdicts"]
+        self.assertEqual(verdicts["authenticated"], 0)
+        self.assertEqual(verdicts["not_counted_by_reason"], {"basis_not_human": 1, "no_actor_origin": 1, "non_human_origin": 1})
+        self.assertEqual(view["totals"]["reviewed"], 0)
+        self.assertMatrixReconciles(view)
+
+    def test_duplicate_feedback_counts_once(self) -> None:
+        t0 = self.day
+        self.emit(self.report(t0) + [
+            self.review("rep-1", t0 + dt.timedelta(hours=1), "accepted", "fb-1"),
+            self.review("rep-1", t0 + dt.timedelta(hours=1, minutes=1), "accepted", "fb-1"),
+        ])
+        view = self.evidence()
+        self.assertEqual(view["verdicts"]["authenticated"], 1)
+        self.assertEqual(view["verdicts"]["receipts"], 2)
+        self.assertEqual(view["verdicts"]["duplicate_receipts"], 1)
+        self.assertEqual((view["totals"]["reviewed"], view["totals"]["accepted"]), (1, 1))
+
+    def test_changes_requested_stays_visible_beside_the_delivery(self) -> None:
+        t0 = self.day
+        self.emit(self.report(t0) + [self.review("rep-1", t0 + dt.timedelta(hours=1), "needs-changes", "fb-1")])
+        view = self.evidence()
+        row = self.row(view, "intent-rep")
+        self.assertEqual(row["delivered"]["state"], "verified")
+        self.assertEqual(row["needs_changes"]["state"], "observed")
+        self.assertEqual(row["accepted"]["state"], "needs-changes")
+        self.assertEqual((view["totals"]["reviewed"], view["totals"]["accepted"], view["totals"]["needs_changes"]), (1, 0, 1))
+
+    def test_a_verdict_on_a_newer_version_supersedes_and_keeps_the_earlier_snapshot(self) -> None:
+        t0 = self.day
+        self.emit(self.report(t0) + [
+            self.review("rep-1", t0 + dt.timedelta(hours=1), "needs-changes", "fb-1", version="v1"),
+            self.ev("result.produced", "rep-1", t0 + dt.timedelta(hours=2), status="succeeded", result_version="v2"),
+            self.review("rep-1", t0 + dt.timedelta(hours=3), "accepted", "fb-2", version="v2"),
+        ])
+        view = self.evidence()
+        row = self.row(view, "intent-rep")
+        self.assertEqual(row["produced"]["versions"], ["v1", "v2"])
+        self.assertEqual(row["accepted"]["state"], "accepted")
+        self.assertEqual(row["accepted"]["version"], "v2")
+        self.assertEqual(row["needs_changes"]["state"], "observed")
+        self.assertEqual([(s["version"], s["verdict"], s["status"]) for s in row["verdict_history"]],
+                         [("v1", "needs-changes", "superseded"), ("v2", "accepted", "current")])
+        self.assertEqual(view["verdicts"]["superseded"], 1)
+        self.assertEqual(view["verdicts"]["conflicts"], 0)
+
+    def test_disagreeing_verdicts_on_one_version_are_a_conflict_not_a_supersession(self) -> None:
+        t0 = self.day
+        self.emit(self.report(t0) + [
+            self.review("rep-1", t0 + dt.timedelta(hours=1), "accepted", "fb-1"),
+            self.review("rep-1", t0 + dt.timedelta(hours=2), "needs-changes", "fb-2"),
+        ])
+        view = self.evidence()
+        row = self.row(view, "intent-rep")
+        self.assertEqual(row["accepted"]["state"], "conflicting")
+        self.assertEqual(row["accepted"]["version"], "v1")
+        self.assertEqual((view["verdicts"]["conflicts"], view["verdicts"]["superseded"]), (1, 0))
+        self.assertEqual(view["verdicts"]["conflicting_versions"][0]["version"], "v1")
+        self.assertEqual(view["totals"]["accepted"], 0)
+        self.assertEqual(view["totals"]["reviewed"], 1)
+
+    def test_a_late_review_of_an_earlier_version_does_not_supersede_the_newer_verdict(self) -> None:
+        t0 = self.day
+        self.emit(self.report(t0) + [
+            self.ev("result.produced", "rep-1", t0 + dt.timedelta(hours=1), status="succeeded", result_version="v2"),
+            self.review("rep-1", t0 + dt.timedelta(hours=2), "accepted", "fb-2", version="v2"),
+            self.review("rep-1", t0 + dt.timedelta(hours=3), "needs-changes", "fb-1", version="v1"),
+        ])
+        row = self.row(self.evidence(), "intent-rep")
+        self.assertEqual((row["accepted"]["state"], row["accepted"]["version"]), ("accepted", "v2"))
+        self.assertEqual([s["status"] for s in row["verdict_history"]], ["superseded", "current"])
+
+    def test_late_reviews_join_later_reads_without_rewriting_an_earlier_cutoff(self) -> None:
+        # A window that closed yesterday, so the cutoff after it is always in the past whatever the clock says.
+        end_day = self.today - dt.timedelta(days=1)
+        window_end = local_start(end_day)
+        bounds = {"end": end_day.isoformat()}
+        t0 = window_end - dt.timedelta(hours=6)
+        self.emit(self.report(t0))
+        cutoff = window_end + dt.timedelta(hours=2)
+        first = self.evidence({**bounds, "as_of": zulu(cutoff)})
+        # A review timed after the window but before the cutoff joins the request; one after the cutoff does not.
+        self.emit([self.review("rep-1", window_end + dt.timedelta(minutes=30), "accepted", "fb-late")])
+        again = self.evidence({**bounds, "as_of": zulu(cutoff)})
+        self.assertEqual(self.row(again, "intent-rep")["accepted"]["state"], "accepted")
+        self.assertEqual(again["verdicts"]["after_window"], 1)
+        self.assertEqual(self.row(first, "intent-rep")["accepted"]["state"], "unanswered")
+        self.emit([self.review("rep-1", window_end + dt.timedelta(hours=3), "needs-changes", "fb-later", version="v1")])
+        pinned = self.evidence({**bounds, "as_of": zulu(cutoff)})
+        self.assertEqual(pinned["totals"], again["totals"])
+        self.assertEqual(pinned["detail"], again["detail"])
+        later = self.evidence(bounds)
+        self.assertEqual(self.row(later, "intent-rep")["accepted"]["state"], "conflicting")
+
+    def test_a_project_only_review_stays_at_project_scope(self) -> None:
+        t0 = self.day
+        project_review = self.review("rep-1", t0 + dt.timedelta(hours=1), "accepted", "fb-project")
+        del project_review["outcome_id"]
+        self.emit(self.report(t0) + [project_review])
+        view = self.evidence()
+        self.assertEqual(self.row(view, "intent-rep")["accepted"]["state"], "unanswered")
+        self.assertEqual(view["totals"]["reviewed"], 0)
+        self.assertEqual(view["verdicts"]["authenticated"], 0)
+        # It is stored, joins no request, and is not counted by this read (it is outside the shared receipt pass).
+        stored = self.store.execute("SELECT count(*) FROM outcome_events WHERE outcome_id IS NULL AND kind='review.recorded'").fetchone()[0]
+        self.assertEqual(stored, 1)
+        self.assertEqual(view["project_scope"]["reason"], "outside_the_shared_receipt_pass")
+        self.assertIsNone(view["project_scope"]["reviews"])
+
+    def test_corrections_and_feedback_identities_are_deduplicated(self) -> None:
+        t0 = self.day
+        fix = dict(command_id="cmd-fix", action="correct", actor_origin="human-authenticated", parent_intent_id="intent-fix",
+                   intervention_category="correction")
+        self.emit(self.report(t0) + [
+            self.ev("human.intervention", "rep-1", t0 + dt.timedelta(hours=1), **fix),
+            self.ev("human.intervention", "rep-1", t0 + dt.timedelta(hours=1, minutes=1), **fix),
+            self.ev("feedback.recorded", "rep-1", t0 + dt.timedelta(hours=2), feedback_id="fb-9", actor_origin="human-authenticated"),
+            self.ev("feedback.recorded", "rep-1", t0 + dt.timedelta(hours=2, minutes=1), feedback_id="fb-9", actor_origin="human-authenticated"),
+        ])
+        view = self.evidence()
+        row = self.row(view, "intent-rep")
+        self.assertEqual((row["corrections"], row["feedback"]), (1, 1))
+        # A correction is not a verdict and never becomes needs-changes.
+        self.assertEqual(row["needs_changes"]["state"], "not_observed")
+        self.assertEqual(view["totals"]["corrections"], 1)
+        self.assertEqual(view["totals"]["feedback"], 1)
+
+    def test_raw_feedback_text_never_leaves_the_producer(self) -> None:
+        t0 = self.day
+        prose = self.review("rep-1", t0 + dt.timedelta(hours=1), "needs-changes", "fb-1")
+        prose.update({"comment": SECRET_PROSE, "text": SECRET_PROSE, "feedback_text": SECRET_PROSE})
+        note = self.ev("feedback.recorded", "rep-1", t0 + dt.timedelta(hours=2), feedback_id="fb-2", body=SECRET_PROSE,
+                       actor_origin="human-authenticated", benefit=SECRET_PROSE)
+        self.emit(self.report(t0) + [prose, note])
+        stored = "\n".join(row[0] for row in self.store.execute("SELECT record_json FROM outcome_events"))
+        self.assertNotIn(SECRET_PROSE, stored)
+        view = self.read()
+        self.assertNotIn(SECRET_PROSE, json.dumps(view, default=str))
+        # An invalid benefit value is dropped at ingestion: the benefit is unknown, not stated.
+        self.assertEqual(self.row(view["result_evidence"], "intent-rep")["benefit"]["state"], "unknown")
+
+
+class ResultEvidenceDeliveryTests(ResultEvidenceCase):
+    def test_delivery_states_reconcile_separately_and_a_repair_keeps_the_original_failure(self) -> None:
+        t0 = self.day
+        hour = lambda n: t0 + dt.timedelta(hours=n)
+        start_only = timing(self.next_seq(), "open-1", hour(6), hour(7), "verified")
+        del start_only["end_at"], start_only["terminal_state"]
+        start_only["at"] = zulu(hour(6))
+        conflicting = [timing(self.next_seq(), "conf-1", hour(8), hour(9), "verified"),
+                       {**timing(self.next_seq(), "conf-1", hour(8), hour(9), "verified"), "task_id": "task-other"}]
+        self.emit([
+            # clean delivery
+            self.ev("outcome.started", "clean-1", hour(0), parent_intent_id="i-clean", attempt_id="a1"),
+            timing(self.next_seq(), "clean-1", hour(0), hour(1), "verified"),
+            # confirmed failure
+            self.ev("outcome.started", "fail-1", hour(1), parent_intent_id="i-fail", attempt_id="a1"),
+            timing(self.next_seq(), "fail-1", hour(1), hour(2), "failed"),
+            # stop
+            self.ev("outcome.started", "stop-1", hour(2), parent_intent_id="i-stop", attempt_id="a1"),
+            timing(self.next_seq(), "stop-1", hour(2), hour(3), "stopped"),
+            # exact repair of a confirmed failure
+            self.ev("outcome.started", "orig-1", hour(3), parent_intent_id="i-repair", attempt_id="a1"),
+            timing(self.next_seq(), "orig-1", hour(3), hour(4), "failed"),
+            self.ev("outcome.started", "fix-1", hour(4), repair_of="orig-1", attempt_id="a1"),
+            timing(self.next_seq(), "fix-1", hour(4), hour(5), "verified"),
+            # missing link
+            self.ev("outcome.started", "miss-1", hour(5), parent_intent_id="i-miss", attempt_id="a1"),
+            # missing boundary
+            self.ev("outcome.started", "open-1", hour(6), parent_intent_id="i-open", attempt_id="a1"),
+            start_only,
+            # ambiguous multiple attempts without a task link: the single-attempt fallback cannot apply
+            self.ev("outcome.started", "multi-1", hour(7), parent_intent_id="i-multi", attempt_id="a1"),
+            self.ev("session.bound", "multi-1", hour(7), attempt_id="a1", vendor="openai", native_session_id="s1"),
+            self.ev("session.bound", "multi-1", hour(7), attempt_id="a2", vendor="openai", native_session_id="s2"),
+            # conflicting delivery links
+            self.ev("outcome.started", "conf-1", hour(8), parent_intent_id="i-conf", attempt_id="a1"),
+            *conflicting,
+        ])
+        view = self.evidence()
+        state = {row["request_id"]: row["delivered"]["state"] for row in view["detail"]}
+        self.assertEqual(state, {"i-clean": "verified", "i-fail": "failed", "i-stop": "stopped", "i-repair": "verified",
+                                 "i-miss": "missing_link", "i-open": "missing_boundary", "i-multi": "ambiguous_attempts",
+                                 "i-conf": "conflicting_link"})
+        repair = self.row(view, "i-repair")["delivered"]
+        self.assertTrue(repair["repaired"])
+        self.assertEqual(repair["failed_outcomes"], 1)
+        delivery = view["delivery"]
+        self.assertEqual(delivery["outcomes"], 9)
+        self.assertEqual(delivery["outcomes_by_state"]["failed"], 2)
+        self.assertEqual(delivery["outcomes_by_state"]["repaired"], 1)
+        self.assertEqual(delivery["original_failures_preserved"], 1)
+        self.assertEqual(view["facts"]["delivered"]["by_state"]["verified"], 2)
+        self.assertMatrixReconciles(view)
+        # The matrix sits beside the legacy projection; it never changes it.
+        legacy = outcome_quality.performance_rows(self.store, self.now)
+        self.assertEqual(legacy["fix-1"]["status"], "repaired")
+        self.assertEqual(legacy["orig-1"]["status"], "failed")
+        self.assertEqual(legacy["multi-1"]["reason"], "missing_delivery_link")
+        self.assertEqual(legacy["conf-1"]["reason"], "conflicting_delivery_link")
+
+    def test_an_exact_oa_run_proof_is_named_as_its_basis(self) -> None:
+        t0 = self.day
+        commit = "c" * 40
+        run = lambda kind, minute, **extra: receipt(self.next_seq(), kind, "run-1", **{
+            "at": zulu(t0 + dt.timedelta(minutes=minute)), "outcome_kind": "implementation", "measurement_version": 2,
+            "attempt_id": "att-run", "native_session_id": "sess-run", **extra})
+        self.emit([
+            run("outcome.started", 0, attempt_id=None, native_session_id=None, parent_intent_id="i-run"),
+            run("session.bound", 1),
+            run("result.produced", 2, status="succeeded", commit=commit),
+            run("check.result", 3, status="succeeded", commit=commit),
+            run("outcome.disposition", 4, disposition="satisfied"),
+        ])
+        row = self.row(self.evidence(), "i-run")
+        self.assertEqual((row["delivered"]["state"], row["delivered"]["basis"]), ("verified", "oa_run_proof"))
+        self.assertEqual(row["verified"]["state"], "passed")
+        self.assertEqual(row["produced"]["versions"], [commit])
+
+    def test_two_versions_of_one_result_are_one_request_with_two_versions(self) -> None:
+        t0 = self.day
+        self.emit(self.report(t0) + [
+            self.ev("result.produced", "rep-1", t0 + dt.timedelta(minutes=7), status="succeeded", result_version="v2"),
+            self.ev("result.produced", "rep-1", t0 + dt.timedelta(minutes=8), status="succeeded", result_version="v2"),
+        ])
+        view = self.evidence()
+        self.assertEqual(view["eligible"], 1)
+        row = self.row(view, "intent-rep")
+        self.assertEqual(row["produced"]["versions"], ["v1", "v2"])
+        self.assertEqual(view["facts"]["produced"]["versions"], 2)
+
+    def test_legacy_performance_totals_and_utc_dates_are_unchanged_by_reviews_use_and_benefit(self) -> None:
+        t0 = self.day
+        self.emit(self.report(t0) + self.report(t0, "rep-2", "intent-2", verified=False))
+        with outcome_quality.read_scope(self.store):
+            before = outcome_quality.quality_view(self.store, now=self.now)
+        self.emit([
+            self.review("rep-1", t0 + dt.timedelta(hours=1), "needs-changes", "fb-1"),
+            self.used("rep-2", t0 + dt.timedelta(hours=2)),
+            self.ev("feedback.recorded", "rep-1", t0 + dt.timedelta(hours=3), feedback_id="fb-2", benefit="stated",
+                    actor_origin="human-authenticated"),
+        ])
+        with outcome_quality.read_scope(self.store):
+            after = outcome_quality.quality_view(self.store, now=self.now)
+            self.read()
+        self.assertEqual(after["performance"], before["performance"])
+        self.assertEqual(after["performance_outcomes"], before["performance_outcomes"])
+        self.assertEqual({row["outcome_id"]: row["date"] for row in after["performance_outcomes"]},
+                         {row["outcome_id"]: row["date"] for row in before["performance_outcomes"]})
+        rep1 = next(row for row in after["performance_outcomes"] if row["outcome_id"] == "rep-1")
+        self.assertEqual(rep1["date"], (t0 + dt.timedelta(minutes=10)).astimezone(UTC).date().isoformat())
+
+    def test_the_matrix_uses_the_request_lineage_population(self) -> None:
+        t0 = self.day
+        self.emit(self.report(t0) + self.report(t0 + dt.timedelta(hours=1), "rep-2", "intent-2") + [
+            self.ev("outcome.started", "orphan-1", t0, attempt_id="a1")])
+        view = self.read()
+        matrix, lineage = view["result_evidence"], view["request_lineage"]
+        self.assertEqual((matrix["eligible"], matrix["requests_digest"]), (lineage["eligible"], lineage["requests_digest"]))
+        self.assertEqual(matrix["outcomes_without_request"], 1)
+        limited = self.evidence({"detail_limit": 1})
+        self.assertEqual(limited["truncation"], {"total": 2, "shown": 1, "omitted": 1, "limit": 1,
+                                                 "order": "anchor_at descending, then producer and request_id ascending"})
+        self.assertEqual(limited["totals"], matrix["totals"])
+
+
+class ResultEvidenceConsumerTests(ResultEvidenceCase):
+    def test_default_reads_do_not_carry_the_matrix_and_unmeasured_reads_are_null(self) -> None:
+        self.assertIsNone(consumer.feedback_unavailable(self.now, "no-store")["result_evidence"])
+        with outcome_quality.read_scope(self.store):
+            self.store.execute("DELETE FROM runs")
+            self.store.commit()
+            view = outcome_quality.feedback_view(self.store, {"version": 1}, now=self.now)
+        self.assertIsNone(view["result_evidence"])
+        catalog = {row["metric_id"] for row in metric_catalog.catalog_rows()}
+        for metric in outcome_quality.RESULT_EVIDENCE_METRICS.values():
+            self.assertIn(metric, catalog)
 
 if __name__ == "__main__":
     unittest.main()

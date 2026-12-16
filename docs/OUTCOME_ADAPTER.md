@@ -922,3 +922,140 @@ The free text never reaches storage, logs or the response. The full fixture is
   dimension.
 - The mapping lists only kinds seen in the producer's source; a new kind stays
   `unmapped_kind` until a later mapping version names it.
+
+## Result evidence (2026-12-16, AT05)
+
+The opt-in `feedback` scope (version 1, unchanged request fields) adds
+`result_evidence`: for each AT02 request, whether a result was produced,
+delivered, verified, used, accepted, sent back for changes or explicitly
+valuable. Each of these is an independent fact with its own basis, time,
+version and coverage. None is inferred from another, and the counts are not an
+ordered funnel (`funnel_inferred` is always `false`). It is read in the same
+transaction and from the same memoized receipt pass as the rest of `feedback`;
+without the scope nothing is computed. On the no-store and unmeasured paths
+`result_evidence` is `null`.
+
+The established performance projection (`quality.performance`, the public
+`outcomes.performance` object, its UTC dates and gap reasons) and the legacy
+review fields and counts are read here and never changed. The legacy
+`human_accepted` group count keeps its original rule; the stricter verdict rule
+below applies only to this section.
+
+### Facts
+
+| Fact | States | Evidence |
+| --- | --- | --- |
+| `produced` | `observed`, `failed`, `unknown` | `result.produced`; versions are `result_version`, else the full commit. A draft is produced and nothing more. |
+| `delivered` | `verified`, `failed`, `stopped`, `missing_boundary`, `invalid_boundary`, `conflicting_link`, `ambiguous_attempts`, `missing_link`, `not_classified` | The performance projection per outcome. `basis` is `linked_task` (owner task timing carrying the outcome) or `oa_run_proof` (the exact single-attempt OA Run proof). |
+| `verified` | `passed`, `failed`, `unknown` | The latest automated `check.result` per outcome. |
+| `used` | `used`, `not-used`, `unknown` | The producer's `observed_use`, latest per `use_id` (else event). |
+| `accepted` | `accepted`, `needs-changes`, `conflicting`, `unanswered` | The current authenticated verdict. |
+| `needs_changes` | `observed`, `not_observed` | Any authenticated `needs-changes` verdict, current or superseded. |
+| `benefit` | `stated`, `not-stated`, `conflicting`, `unauthenticated`, `unknown` | Explicit `benefit` on a `human-authenticated` receipt, latest per `feedback_id` (else event). |
+
+Each row also carries `at` (the earliest establishing receipt, or for delivery
+the owner's end bound), the version or versions involved, `verdict_history`,
+deduplicated `corrections` and `feedback`, and up to 20 outcome ids.
+
+### Rules
+
+- **Delivery.** An outcome is `verified` or `repaired` only with linked task
+  evidence or the exact OA Run proof. Without either, an outcome with more than
+  one `attempt_id` is `ambiguous_attempts`, because the single-attempt fallback
+  cannot apply; otherwise it is `missing_link`. Two task links to one outcome
+  are `conflicting_link`; a reversed clock or disagreeing boundary is
+  `invalid_boundary`. A request takes its strongest outcome state in that
+  order. A repaired request is `verified` with `repaired: true`, and its
+  original failed outcome still counts as `failed`
+  (`delivery.original_failures_preserved`). A confirmed effect, notification,
+  passing check or satisfied disposition never establishes delivery; a request
+  with a confirmed effect but no verified delivery is
+  `acknowledged_without_verified_delivery`.
+- **Verdicts.** A verdict counts only on `review.recorded` with `verdict`
+  `accepted` or `needs-changes`, `acceptance_basis` `human` and `actor_origin`
+  `human-authenticated`. Others are reported in `not_counted_by_reason`
+  (`no_verdict`, `no_actor_origin`, `non_human_origin`, `basis_not_human`). One
+  identity is one `(producer, feedback_id)`, else the event; a redelivered
+  identity is a `duplicate_receipt`. Each identity attaches to its declared
+  `result_version`, else the outcome's single version produced by then, else
+  the unversioned outcome.
+- **Supersession and conflict.** Versions are ordered by first production
+  (else first review). The latest reviewed version is `current`; earlier ones
+  stay in `verdict_history` as `superseded` snapshots. A late review of an
+  earlier version does not supersede the newer one. Two different verdicts on
+  one version are `conflicting`, listed in `verdicts.conflicting_versions` with
+  the affected version, and count as neither accepted nor needs-changes.
+- **No inference.** Use never establishes acceptance or value. A missing review
+  is `unanswered`, never a rejection. A correction or repair is not a verdict.
+  Benefit on an unauthenticated receipt is `unauthenticated` and not counted.
+- **Project scope.** Review and feedback receipts that name no outcome stay at
+  project scope: they are never assigned to a request, outcome or version.
+  `project_scope` counts are `null` with reason
+  `outside_the_shared_receipt_pass`, because this read stays on the one shared
+  receipt pass, which reads only receipts that name an outcome.
+- **Cutoff.** Every receipt is used only when timed at or before `as_of`. A
+  verdict timed after the window but before `as_of` joins its request and is
+  counted in `verdicts.after_window`. A later receipt joins a later read; a read
+  at the same `as_of` returns the same totals and rows.
+
+### Response
+
+`result_evidence` gives `status`, `version`, `definition`, `metric_ids`,
+`basis`, `funnel_inferred`, `population`, `eligible`, `excluded`,
+`requests_digest` (equal to `request_lineage.requests_digest`),
+`outcomes_without_request`, `totals`, `facts` (per fact `by_state`,
+`requests_observed`, `requests_unknown`, `basis`), `delivery`, `verdicts`,
+`project_scope`, `producer_support`, `not_inferred`, a bounded `detail` and
+`truncation`.
+
+`totals` exposes separately the reviewed numerator (`reviewed`), the eligible
+population (`eligible`), `unanswered` (eligible minus reviewed), `accepted`,
+`needs_changes`, `known_used`, `explicit_benefit`, `delivered_unanswered`,
+`corrections` and `feedback`. No rate between them is implied.
+
+Synthetic example: a report `rep-1` (request `intent-rep`) is produced as
+`v1` and delivered under a linked owner task. Nobody reviews it, and three
+hours later the producer records `observed_use: used`. The response
+(abbreviated):
+
+```json
+{"totals": {"eligible": 1, "reviewed": 0, "unanswered": 1, "accepted": 0, "known_used": 1, "explicit_benefit": 0},
+ "detail": [{"request_id": "intent-rep",
+   "produced": {"state": "observed", "versions": ["v1"]},
+   "delivered": {"state": "verified", "basis": "linked_task"},
+   "used": {"state": "used"}, "accepted": {"state": "unanswered"}, "benefit": {"state": "unknown"}}]}
+```
+
+A later authenticated `needs-changes` review of `v1` sets `accepted.state` to
+`needs-changes` and `needs_changes.state` to `observed`; the delivery stays
+`verified`. An `accepted` review of a new `v2` then becomes current and the
+`v1` verdict is kept as a superseded snapshot.
+
+### Independent recomputation
+
+From the restricted store, for one request: read its outcomes' receipts at or
+before `as_of`; delivery is `outcome_quality.performance_rows(store,
+as_of)[outcome]['status']`; count distinct `feedback_id` values on
+`review.recorded` rows with `actor_origin` `human-authenticated`,
+`acceptance_basis` `human` and a verdict; check `observed_use` and `benefit`
+directly. The fixtures in `tests/test_measurement_producer.py`
+(`ResultEvidence*Tests`) recompute every count through actual receipt
+ingestion.
+
+### Evidence gaps
+
+- No producer emits `observed_use`, `benefit` or `use_id` yet, and
+  `result_version` only where a producer declares it; `producer_support`
+  reports `not_emitted` and those stages stay unknown until a separate
+  producer release, verified by ingestion and readback against the same
+  generation and cutoff.
+- Live reviews often lack `actor_origin`; they appear in
+  `not_counted_by_reason.no_actor_origin` rather than as acceptance.
+- `ambiguous_attempts` is detected from the outcome's own `attempt_id` values;
+  one attempt claimed by two outcomes is excluded by the OA Run proof and reads
+  as `missing_link` here.
+- Project-only reviews are not counted in this read (see Rules); a count needs
+  one further indexed statement, which the feedback read's statement budget
+  does not include.
+- Raw review and feedback text is dropped at ingestion by the receipt allowlist
+  and never stored, logged or returned.

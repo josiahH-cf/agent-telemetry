@@ -269,6 +269,29 @@ class OutcomeReceiptTests(unittest.TestCase):
         current=outcome_quality.quality_view(self.store)
         self.assertEqual(current['groups'][0]['human_accepted'],1)
 
+    def test_result_stage_evidence_is_ingested_typed_while_legacy_review_counts_are_unchanged(self):
+        import outcome_quality
+        rows=[receipt(1,'outcome.started'), receipt(2,'outcome.disposition',disposition='satisfied'),
+            receipt(3,'result.produced',status='succeeded',result_version='v-1'),
+            receipt(4,'phase.changed',observed_use='used',use_id='use-1'),
+            receipt(5,'feedback.recorded',feedback_id='fb-1',benefit='stated',actor_origin='human-authenticated',comment='CONTENT_SENTINEL'),
+            receipt(6,'review.recorded',verdict='accepted',acceptance_basis='human',feedback_id='fb-2',result_version='v-1',note='CONTENT_SENTINEL'),
+            receipt(7,'phase.changed',observed_use='maybe',benefit='CONTENT_SENTINEL',result_version='has spaces')]
+        write(self.receipts/'a.jsonl',rows)
+        outcomes.ingest_receipt_roots(self.store,self.config,NOW)
+        stored={json.loads(r)['ledger_seq']:json.loads(r) for (r,) in self.store.execute("SELECT record_json FROM outcome_events")}
+        self.assertEqual(len(stored),7)
+        self.assertEqual(stored[3]['result_version'],'v-1')
+        self.assertEqual((stored[4]['observed_use'],stored[4]['use_id']),('used','use-1'))
+        self.assertEqual((stored[5]['benefit'],stored[5]['actor_origin']),('stated','human-authenticated'))
+        self.assertEqual(stored[6]['result_version'],'v-1')
+        # Invalid optional values are dropped, the receipt is kept, and no prose is stored.
+        self.assertFalse({'observed_use','benefit','result_version'} & set(stored[7]))
+        self.assertNotIn('CONTENT_SENTINEL',json.dumps(stored))
+        # The legacy quality group still counts an explicit human acceptance exactly as before.
+        group=outcome_quality.quality_view(self.store,now=NOW)['groups'][0]
+        self.assertEqual((group['human_accepted'],group['needs_changes'],group['feedback']),(1,0,1))
+
     def test_shared_session_cost_is_never_assigned_whole_to_each_outcome(self):
         import outcome_quality
         rows=[receipt(1,'outcome.started','one'),receipt(2,'outcome.disposition','one',disposition='satisfied'),receipt(3,'outcome.started','two')]

@@ -67,6 +67,22 @@ class ImplementationProof(unittest.TestCase):
                 self.assertEqual([(r['metric_id'], r['duration_us']) for r in rows],
                                  [('timing_runner', 300_000_000)])
 
+    def test_the_exact_run_proof_is_named_and_owner_timing_overrides_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            write(root / 'feeds' / 'sample.jsonl', delivery())
+            config = {'observatory': {'receipt_roots': [{'root_id': 'oa', 'producer': 'obsidian-agent',
+                                                       'environment': 'personal', 'path': str(root / 'feeds')}]}}
+            store = observatory.connect_store(root / 'state' / 'observatory.sqlite3')
+            try:
+                outcomes.ingest_receipt_roots(store, config, NOW)
+                owner = execution_timing.owner_outcomes(store, NOW)[('obsidian-agent', 'oc-1')]
+                self.assertEqual((owner['basis'], owner['state'], owner['attempts']), ('oa_run_proof', 'verified', 1))
+                facts = outcome_quality.performance_rows(store, NOW)['oc-1']
+                self.assertNotIn('basis', facts)
+            finally:
+                store.close()
+
     def test_no_credit_for_weaker_or_superseded_evidence(self):
         for idx, patch in ((0, {'outcome_kind': 'direct'}), (1, {'attempt_id': None}),
                            (2, {'status': 'pending'}), (3, {'commit': 'e' * 40}),

@@ -241,6 +241,25 @@ class ExecutionTimingTests(unittest.TestCase):
                     timing.preserve_rebuild_history(root / "state" / observatory.STORE_NAME, rebuilt)
                     self.assertEqual(timing.public_rows(timing.read_observations(rebuilt, NOW)), timing.public_rows(after))
 
+    def test_owner_delivery_names_its_basis_without_changing_public_rows(self):
+        linked = receipt(1, "task", "linked-task", 0, 5, terminal_state="verified", outcome_id="oc-linked")
+        second = receipt(2, "task", "other-task", 0, 5, terminal_state="verified", outcome_id="oc-twice")
+        third = receipt(3, "task", "third-task", 0, 5, terminal_state="verified", outcome_id="oc-twice")
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            source = {"root_id": "fixture_receipts", "producer": SOURCE, "environment": "work", "path": root / "receipts"}
+            with closing(observatory.connect_store(root / "state" / observatory.STORE_NAME)) as store:
+                write_lines(root / "receipts" / "receipts.jsonl", [linked, second, third])
+                outcomes.ingest_receipt_root(store, source, NOW)
+                owners = timing.owner_outcomes(store, NOW)
+                self.assertEqual(owners[SOURCE, "oc-linked"]["basis"], "linked_task")
+                self.assertEqual(owners[SOURCE, "oc-linked"]["state"], "verified")
+                # Two tasks naming one outcome stay a conflicting link; the basis is still the task owner.
+                self.assertEqual(owners[SOURCE, "oc-twice"], {"issue": "conflicting_delivery_link", "basis": "linked_task"})
+                public = timing.public_rows(timing.read_observations(store, NOW))
+                self.assertTrue(public)
+                self.assertFalse(any("basis" in row for row in public))
+
     def test_high_cardinality_machine_input_keeps_fixed_page_and_group_sizes(self):
         from test_dashboard import synthetic_snapshot
 

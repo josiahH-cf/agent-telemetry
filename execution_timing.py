@@ -291,7 +291,7 @@ def _implementation(rows, as_of):
     else:
         return None
     return {"start": start_at, "end": end_at, "state": state, "issue": None, "attempts": 1,
-            "failed_attempts": 0, "attempt": attempt,
+            "failed_attempts": 0, "attempt": attempt, "basis": "oa_run_proof",
             "dimensions": {"runner": "obsidian-agent", "client": safe_dimension(end.get("client")),
                            "workflow": safe_dimension(end.get("workflow_identity")),
                            "model": _one_dimension(safe_dimension(r.get("model")) for r in lifecycle)}}
@@ -317,7 +317,11 @@ def _implementations(connection, as_of):
 
 
 def owner_outcomes(connection: sqlite3.Connection, as_of: dt.datetime) -> dict:
-    """Explicit linked task timing takes precedence over OA Run evidence, even on a conflict."""
+    """Explicit linked task timing takes precedence over OA Run evidence, even on a conflict.
+
+    Each entry names its ``basis``: ``linked_task`` (an owner task interval carrying the outcome id) or
+    ``oa_run_proof`` (the producer's exact single-attempt OA Run delivery proof).
+    """
     grouped = _receipt_groups(connection, as_of)
     attempts = defaultdict(list)
     linked = defaultdict(list)
@@ -337,11 +341,11 @@ def owner_outcomes(connection: sqlite3.Connection, as_of: dt.datetime) -> dict:
     result = _implementations(connection, as_of).copy()
     for key, tasks in linked.items():
         if len(tasks) != 1 or tasks[0][-1]:
-            result[key] = {"issue": "conflicting_delivery_link"}
+            result[key] = {"issue": "conflicting_delivery_link", "basis": "linked_task"}
             continue
         task, start, end, state, issue, _ = tasks[0]
         runs = attempts[key[0], task]
-        result[key] = {"start": start, "end": end, "state": state,
+        result[key] = {"start": start, "end": end, "state": state, "basis": "linked_task",
                        "issue": issue or ("clock_reversal" if start and end and end < start else None),
                        "attempts": len(runs) if runs else None,
                        "failed_attempts": runs.count("failed") if any(runs) else None}
