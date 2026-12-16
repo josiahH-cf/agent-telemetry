@@ -659,7 +659,21 @@ receipts, and the request's classification: the changed dimension, workload
 class, workflow definition, source version and every held-constant value. So a
 later receipt carrying a new version never moves a request into
 `mixed_versions` or another stratum. An outcome first seen after the horizon is
-not part of the request. An eligible request in a window is excluded by the first reason that
+not part of the request.
+
+Delivery is judged at the horizon from only the link, attempt and boundary
+receipts timed by it (rules version 2, AT11). A request is `verified`, `failed`
+or `stopped` when that evidence is terminal by the horizon. It is
+`not_by_horizon` when it is not, but the read shows the outcome terminal later,
+including a receipt timed after the horizon that reports an earlier boundary.
+Otherwise it is `unknown`, with the reason the horizon's evidence gives:
+`conflicting_link`, `missing_link`, `ambiguous_attempts`, `missing_boundary` or
+`invalid_boundary`. A second task link, attempt or boundary received after the
+horizon creates no conflict for the request and changes neither its state nor
+its unknown reason; one received by the horizon still counts. Outside the
+comparison, the AT05 projection keeps judging delivery as of `as_of`.
+
+An eligible request in a window is excluded by the first reason that
 applies:
 
 | Reason | Meaning |
@@ -783,7 +797,10 @@ request identity, definitions and windows. The same request at the same `as_of`
 reads the same populations and values after later receipts and runs. Only
 `pinned.generation` and `coverage.sources`, which describe the read, differ. A
 receipt timed before `as_of` but ingested later (a backfill) changes the
-population digests.
+population digests. A rule change raises a definition version, so an earlier
+`comparison_key` reads as a different comparison and is never silently
+re-judged: rules version 2 (AT11) replaced version 1, which took unknown
+delivery states as of `as_of`.
 
 ### Synthetic example
 

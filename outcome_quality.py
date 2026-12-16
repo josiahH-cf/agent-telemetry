@@ -198,41 +198,48 @@ def _performance_rows(connection, as_of):
     by_outcome = _receipts(connection)[0]
     measured = {}
     for oid, rows in by_outcome.items():
-        observed = [(at, r) for r in rows if (at := _performance_receipt_at(r, as_of)) is not None]
-        if not observed:
-            continue
-        producers = {r['producer'] for _, r in observed}
-        owner = next(iter(producers)) if len(producers) == 1 else None
-        task = evidence.get((owner, oid), {})
-        start, end = task.get('start'), task.get('end')
-        reason = task.get('issue')
-        status = 'unknown'
-        if not task:
-            reason = 'missing_delivery_link' if owner else 'conflicting_delivery_link'
-        elif reason is None:
-            if start is None or end is None:
-                status, reason = 'incomplete', 'missing_boundary'
-            elif task['state'] == 'stopped':
-                status, reason = 'incomplete', 'stopped'
-            else:
-                status = 'delivered' if task['state'] == 'verified' else 'failed'
-        repairs = {r['repair_of'] for _, r in observed if r.get('repair_of') and r.get('linkage') == 'exact'}
-        repair_gap = False
-        if status == 'delivered' and repairs:
-            for target in repairs - {oid}:
-                prior = evidence.get((owner, target), {})
-                if (prior.get('state') == 'failed' and not prior['issue']
-                        and prior['start'] is not None and prior['end'] <= start
-                        and {r['producer'] for r in by_outcome.get(target, ()) if _performance_receipt_at(r, as_of)} == {owner}):
-                    status = 'repaired'
-                    break
-            repair_gap = status != 'repaired'
-        anchor = (end or start) if status != 'unknown' else None
-        measured[oid] = {
-            'status': status, 'reason': reason, 'date': (anchor or max(at for at, _ in observed)).date().isoformat(),
-            'attempts': task.get('attempts'), 'failed_attempts': task.get('failed_attempts'), 'repair_gap': repair_gap,
-        }
+        fact = _performance_fact(oid, rows, lambda key: evidence.get(key, {}), by_outcome, as_of)
+        if fact is not None:
+            measured[oid] = fact
     return measured
+
+
+def _performance_fact(oid, rows, evidence, by_outcome, as_of):
+    """One outcome's classification from its receipts and owner ``evidence(key)``, both as they stood at ``as_of``."""
+    observed = [(at, r) for r in rows if (at := _performance_receipt_at(r, as_of)) is not None]
+    if not observed:
+        return None
+    producers = {r['producer'] for _, r in observed}
+    owner = next(iter(producers)) if len(producers) == 1 else None
+    task = evidence((owner, oid))
+    start, end = task.get('start'), task.get('end')
+    reason = task.get('issue')
+    status = 'unknown'
+    if not task:
+        reason = 'missing_delivery_link' if owner else 'conflicting_delivery_link'
+    elif reason is None:
+        if start is None or end is None:
+            status, reason = 'incomplete', 'missing_boundary'
+        elif task['state'] == 'stopped':
+            status, reason = 'incomplete', 'stopped'
+        else:
+            status = 'delivered' if task['state'] == 'verified' else 'failed'
+    repairs = {r['repair_of'] for _, r in observed if r.get('repair_of') and r.get('linkage') == 'exact'}
+    repair_gap = False
+    if status == 'delivered' and repairs:
+        for target in repairs - {oid}:
+            prior = evidence((owner, target))
+            if (prior.get('state') == 'failed' and not prior['issue']
+                    and prior['start'] is not None and prior['end'] <= start
+                    and {r['producer'] for r in by_outcome.get(target, ()) if _performance_receipt_at(r, as_of)} == {owner}):
+                status = 'repaired'
+                break
+        repair_gap = status != 'repaired'
+    anchor = (end or start) if status != 'unknown' else None
+    return {
+        'status': status, 'reason': reason, 'date': (anchor or max(at for at, _ in observed)).date().isoformat(),
+        'attempts': task.get('attempts'), 'failed_attempts': task.get('failed_attempts'), 'repair_gap': repair_gap,
+    }
 
 
 def _performance_receipt_at(row, as_of):
@@ -3928,7 +3935,13 @@ COMPARISON_CHANGED = {
 COMPARISON_MATCH = ('project', 'workflow_family', 'originating_system', 'provider', 'client', 'workload_class',
                     'requested_model', 'requested_effort', 'workflow_definition')
 COMPARISON_RULES = {
-    'version': 1, 'min_matched_per_side': 10, 'max_coverage_change_pp': 10.0, 'interval_z': 1.96,
+    # Version 2 (AT11): delivery is judged at each request's horizon; a version-1 comparison key reads as a different comparison.
+    'version': 2, 'min_matched_per_side': 10, 'max_coverage_change_pp': 10.0, 'interval_z': 1.96,
+    'delivery': 'judged at anchor + horizon from only the link, attempt and boundary receipts timed by it: verified, failed or stopped '
+                'when that evidence is terminal by the horizon; not_by_horizon when it is not, but the read shows the outcome terminal '
+                'later; otherwise unknown with the reason the horizon\'s evidence gives (a conflicting link, a missing link, ambiguous '
+                'attempts, a missing or invalid boundary). A receipt timed after the horizon never creates a conflict, attempt or '
+                'boundary for the request',
     'standardization': 'direct: each stratum matched on both sides is weighted by its share of both sides\' matched requests; '
                        'a metric uses the strata whose denominator is positive on both sides and renormalizes their weights',
     'interval': 'normal approximation of the standardized difference (binary p(1-p)/n, or the Agresti-Coull p~(1-p~)/(n+z^2) with '
@@ -4054,24 +4067,62 @@ def _distribution(values):
     return {'n': len(values), 'p25': rank(0.25), 'median': _median(values), 'p75': rank(0.75), 'p90': rank(0.9), 'max': values[-1]}
 
 
-def _horizon_delivery(keys, found, performance, owners, cutoff):
-    """(state, first verified delivery, unknown reason): the AT05 delivery projection, counted only when timed by ``cutoff``."""
+DELIVERY_TERMINAL = ('verified', 'repaired', 'failed', 'stopped')
+
+
+def _horizon_evidence(connection, keys, found, cutoff, as_of):
+    """(performance, owners, items) of a request's outcomes from only the link, attempt and boundary evidence timed by ``cutoff``.
+
+    The AT05 classification (``_performance_fact``) over each outcome's own receipts and owner evidence as
+    ``performance_rows(connection, cutoff)`` would read them, without recomputing the whole pass for the cutoff: a conflict,
+    attempt or boundary first timed after the horizon does not exist for this request.
+    """
+    by_outcome = _receipts(connection)[0]
+    owners = {}
+
+    def evidence(key):
+        if key not in owners:
+            owners[key] = execution_timing.owner_outcome_at(connection, key, cutoff, as_of) or {}
+        return owners[key]
+
+    performance = {}
+    for key in keys:
+        if key[1] not in performance and (fact := _performance_fact(key[1], by_outcome.get(key[1], ()), evidence, by_outcome, cutoff)):
+            performance[key[1]] = fact
+    value = outcomes.evidence_value
+    items = {key: {**found[key], 'attempts': {attempt for at, r in found[key]['timed_rows']
+                                              if at <= cutoff and (attempt := value('attempt_id', r.get('attempt_id')))}}
+             for key in keys}
+    return performance, {key: owner for key, owner in owners.items() if owner}, items
+
+
+def _horizon_delivery(keys, found, performance, owners, cutoff, horizon):
+    """(state, first verified delivery, unknown reason): the AT05 delivery projection, judged at ``cutoff``.
+
+    ``horizon`` is ``_horizon_evidence``: a terminal state counts only when its boundary and receipts are timed by the cutoff.
+    An outcome that is not terminal by then is not_by_horizon when the read's own projection (``performance`` and ``owners``
+    as of as_of) shows it terminal later; otherwise it is unknown for the reason the horizon's evidence gives, so a later
+    conflict, attempt or boundary changes neither the state nor the reason.
+    """
+    timed_performance, timed_owners, items = horizon
     states, delivered, unknown = [], [], []
     for key in keys:
-        state = _outcome_delivery(key, found[key], performance, owners)
-        owner = owners.get(key) or {}
+        state = _outcome_delivery(key, items[key], timed_performance, timed_owners)
+        owner = timed_owners.get(key) or {}
         at = owner.get('end') or owner.get('start')
-        if state in ('verified', 'repaired', 'failed', 'stopped'):
-            if at is None or at > cutoff:
-                states.append('not_by_horizon')
-            elif state in ('verified', 'repaired'):
+        if state in DELIVERY_TERMINAL and at is not None and at <= cutoff:
+            if state in ('verified', 'repaired'):
                 states.append('verified')
                 delivered.append(at)
             else:
                 states.append(state)
-        else:
+        elif state in DELIVERY_TERMINAL or _outcome_delivery(key, found[key], performance, owners) in DELIVERY_TERMINAL:
+            states.append('not_by_horizon')
+        elif state != 'not_classified' or key[1] in timed_performance:
             states.append('unknown')
             unknown.append(state)
+    if not states:  # no outcome of the request had a delivery-relevant receipt by the horizon
+        states, unknown = ['unknown'], ['not_classified']
     state = next(name for name in DELIVERY_HORIZON_STATES if name in states)
     return state, (min(delivered) if delivered else None), (sorted(unknown)[0] if state == 'unknown' else None)
 
@@ -4384,9 +4435,12 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
             if changed != declared[side]:
                 reasons['other_version'] += 1
                 continue
-            delivery, delivered_at, missing = _horizon_delivery(keys, found, performance, owners, cutoff)
-            bounded = _horizon_items(keys, found, cutoff)
-            facts, history, *_rest = _request_evidence(keys, bounded, performance, owners, cutoff)
+            # Delivery and its unknown reason from the link, attempt and boundary evidence timed by the horizon (AT11).
+            timed = _horizon_evidence(connection, keys, found, cutoff, as_of)
+            delivery, delivered_at, missing = _horizon_delivery(keys, found, performance, owners, cutoff, timed)
+            horizon_performance, horizon_owners, horizon_found = timed
+            bounded = _horizon_items(keys, horizon_found, cutoff)
+            facts, history, *_rest = _request_evidence(keys, bounded, horizon_performance, horizon_owners, cutoff)
             units = _intervention_units(request, _command_units(found, keys, cutoff))[0]
             touches = sum(1 for unit in units if len(unit_owners[unit]) == 1)
             # One rule with involvement and result_evidence: corrections are unshared intervention units of category correction.
@@ -4395,9 +4449,9 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
             measured = any(found[key]['origin_at'] is not None and found[key]['origin_at'] <= cutoff for key in keys)
             repaired = any(info['roles'][key] == 'repair' for key in pool_keys)
             needs_changes = facts['needs_changes']['state'] == 'observed'
-            timed = [at for key in keys if (at := (owners.get(key) or {}).get('end') or (owners.get(key) or {}).get('start')) is not None
-                     and at <= cutoff]
-            last = max([at for at in (_last_receipt(keys, found, receipts[0], cutoff), *timed) if at is not None], default=None)
+            bounds = [at for key in keys if (at := (horizon_owners.get(key) or {}).get('end') or (horizon_owners.get(key) or {}).get('start'))
+                      is not None and at <= cutoff]
+            last = max([at for at in (_last_receipt(keys, found, receipts[0], cutoff), *bounds) if at is not None], default=None)
             records.append({
                 'request': request, 'keys': keys, 'pool_keys': pool_keys, 'anchor': anchor, 'cutoff': cutoff, 'values': values,
                 'source_versions': sorted(v for v in versions if isinstance(v, str) and outcomes.IDENTIFIER_RE.fullmatch(v)), 'eligible': True,

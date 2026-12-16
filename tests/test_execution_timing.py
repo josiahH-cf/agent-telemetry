@@ -376,5 +376,56 @@ class MatchedComparisonTimingTests(unittest.TestCase):
             self.assertEqual({surfaces.get("feedback_matched_comparison"), surfaces.get("feedback_matched_token_efficiency")} - {None},
                              set() if "feedback_matched_comparison" not in surfaces else {"machine-only"})
 
+class OwnerAtCutoffTests(unittest.TestCase):
+    """AT11: one outcome's owner evidence at a cutoff equals the full owner pass at that cutoff, from its own receipts only."""
+
+    def linked(self, event: int, task: str, outcome: str, start: float | None, end: float | None, at: float, **extra) -> dict:
+        state = {"terminal_state": extra.pop("terminal_state", "verified")} if end is not None else {}
+        return {**receipt(event, "task", task, start, end, **state, **extra), "outcome_id": outcome, "at": timestamp(at).isoformat()}
+
+    def test_owner_outcome_at_equals_owner_outcomes_at_every_cutoff(self):
+        rows = [
+            # A link that a second task, received later, turns into a conflict.
+            self.linked(1, "task-a", "out-late-conflict", 0, 10, 10, terminal_state="failed"),
+            self.linked(2, "task-b", "out-late-conflict", 20, 30, 300),
+            # A conflict already timed early, and a link whose end arrives later than its start.
+            self.linked(3, "task-c", "out-early-conflict", 0, 5, 5),
+            self.linked(4, "task-d", "out-early-conflict", 0, 6, 6),
+            self.linked(5, "task-e", "out-open", 0, None, 2),
+            self.linked(6, "task-e", "out-open", 0, 40, 40),
+            # A later redelivery of the same event with different evidence, and one task naming two outcomes later on.
+            self.linked(7, "task-f", "out-redelivered", 0, 3, 3),
+            {**self.linked(7, "task-f", "out-redelivered", 1, 3, 200)},
+            self.linked(8, "task-g", "out-shared", 0, 4, 4),
+            self.linked(9, "task-g", "out-other", 0, 4, 250),
+            # Attempts of a linked task, one received only later.
+            {**receipt(10, "run", "task-a", 0, 5, attempt_id="att-1", terminal_state="failed"), "at": timestamp(5).isoformat()},
+            {**receipt(11, "run", "task-a", 6, 9, attempt_id="att-2", terminal_state="succeeded"), "at": timestamp(400).isoformat()},
+            # A boundary received after its own end.
+            self.linked(12, "task-h", "out-backfilled", 0, 1, 500),
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = {"root_id": "fixture_receipts", "producer": SOURCE, "environment": "work", "path": root / "receipts"}
+            write_lines(root / "receipts" / "evidence.jsonl", rows)
+            as_of = timestamp(600)
+            with closing(observatory.connect_store(root / "state" / observatory.STORE_NAME)) as connection:
+                outcomes.ingest_receipt_root(connection, source, NOW)
+                stored = connection.execute("SELECT COUNT(*) FROM execution_timing_receipts").fetchone()[0]
+                self.assertEqual(stored, len(rows))  # every variant, including the redelivery, is evidence
+                keys = {(SOURCE, row["outcome_id"]) for row in rows if "outcome_id" in row}
+                with observatory.read_scope(connection):
+                    late = timing.owner_outcomes(connection, as_of)[SOURCE, "out-late-conflict"]
+                    self.assertEqual(late["issue"], "conflicting_delivery_link")
+                    for minutes in (0, 2, 3, 5, 10, 39, 40, 199, 200, 250, 299, 300, 400, 499, 500, 600):
+                        cutoff = timestamp(minutes)
+                        full = timing.owner_outcomes(connection, cutoff)
+                        for key in sorted(keys):
+                            with self.subTest(cutoff=minutes, outcome=key[1]):
+                                self.assertEqual(timing.owner_outcome_at(connection, key, cutoff, as_of), full.get(key))
+                    early = timing.owner_outcome_at(connection, (SOURCE, "out-late-conflict"), timestamp(100), as_of)
+                    self.assertEqual((early["state"], early["issue"], early["attempts"], early["failed_attempts"]), ("failed", None, 1, 1))
+
+
 if __name__ == "__main__":
     unittest.main()

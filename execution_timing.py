@@ -213,25 +213,65 @@ def _receipt_groups(connection: sqlite3.Connection, as_of: dt.datetime):
 
 
 def _read_receipt_groups(connection: sqlite3.Connection, as_of: dt.datetime):
+    grouped = defaultdict(list)
+    for producer, records in _timed_receipts(connection, as_of)[0]:
+        redelivered = _redelivered(records)
+        for record in records:
+            grouped[_group_key(producer, record)].append((record, redelivered))
+    return grouped
+
+
+def _group_key(producer, record):
+    return (producer, record["task_id"], record.get("attempt_id"), record["timing_type"], record.get("interval_id"))
+
+
+def _redelivered(records) -> bool:
+    """Redelivery can add the optional join without changing the timing evidence; any other difference is a conflict."""
+    if len(records) < 2:
+        return False
+    return len({json.dumps({k: v for k, v in row.items() if k != "outcome_id"}, sort_keys=True) for row in records}) > 1
+
+
+def _timed_receipts(connection: sqlite3.Connection, as_of: dt.datetime):
+    """One scan: each event's variants timed by ``as_of`` as (producer, records), in ledger order, and each group's events."""
     import observatory
 
-    grouped = defaultdict(list)
+    return observatory.read_memo(connection, ("timing_receipts_timed", as_of),
+                                 lambda: _read_timed_receipts(connection, as_of))
+
+
+def _read_timed_receipts(connection: sqlite3.Connection, as_of: dt.datetime):
+    import observatory
+
+    events, by_group = [], defaultdict(list)
     if not observatory.has_table(connection, "execution_timing_receipts"):
-        return grouped
-    events = connection.execute("""
+        return events, by_group
+    rows = connection.execute("""
         SELECT producer, event_id, payload FROM execution_timing_receipts ORDER BY producer, event_id
     """)
-    for (producer, _), variants in groupby(events, key=lambda row: (row[0], row[1])):
+    for (producer, _), variants in groupby(rows, key=lambda row: (row[0], row[1])):
         records = [json.loads(row[2]) for row in variants]
         records = [record for record in records if instant(record["at"]) <= as_of]
-        # Redelivery can add the optional join without changing the timing evidence.
-        distinct = {json.dumps({k: v for k, v in row.items() if k != "outcome_id"}, sort_keys=True)
-                    for row in records} if len(records) > 1 else ()
+        if not records:
+            continue
         for record in records:
-            key = (producer, record["task_id"], record.get("attempt_id"),
-                   record["timing_type"], record.get("interval_id"))
-            grouped[key].append((record, len(distinct) > 1))
-    return grouped
+            groups = by_group[_group_key(producer, record)]
+            if not groups or groups[-1] != len(events):
+                groups.append(len(events))
+        events.append((producer, records))
+    return events, by_group
+
+
+def _group_at(connection, as_of, group, cutoff):
+    """One group's (record, redelivered) events as ``_receipt_groups(connection, cutoff)`` holds them, from its own events only."""
+    events, by_group = _timed_receipts(connection, as_of)
+    output = []
+    for index in by_group.get(group, ()):
+        producer, records = events[index]
+        records = [record for record in records if instant(record["at"]) <= cutoff]
+        redelivered = _redelivered(records)
+        output.extend((record, redelivered) for record in records if _group_key(producer, record) == group)
+    return output
 
 
 def _implementation(rows, as_of):
@@ -340,16 +380,95 @@ def owner_outcomes(connection: sqlite3.Connection, as_of: dt.datetime) -> dict:
             linked[producer, outcome_id].append((task, start, end, state, issue, len(identities) > 1))
     result = _implementations(connection, as_of).copy()
     for key, tasks in linked.items():
-        if len(tasks) != 1 or tasks[0][-1]:
-            result[key] = {"issue": "conflicting_delivery_link", "basis": "linked_task"}
-            continue
-        task, start, end, state, issue, _ = tasks[0]
-        runs = attempts[key[0], task]
-        result[key] = {"start": start, "end": end, "state": state, "basis": "linked_task",
-                       "issue": issue or ("clock_reversal" if start and end and end < start else None),
-                       "attempts": len(runs) if runs else None,
-                       "failed_attempts": runs.count("failed") if any(runs) else None}
+        result[key] = _linked_owner(tasks, attempts[key[0], tasks[0][0]])
     return result
+
+
+def _linked_owner(tasks, runs) -> dict:
+    """One outcome's owner entry from its linked tasks; ``runs`` are the attempts of its single task."""
+    if len(tasks) != 1 or tasks[0][-1]:
+        return {"issue": "conflicting_delivery_link", "basis": "linked_task"}
+    _task, start, end, state, issue, _ = tasks[0]
+    return {"start": start, "end": end, "state": state, "basis": "linked_task",
+            "issue": issue or ("clock_reversal" if start and end and end < start else None),
+            "attempts": len(runs) if runs else None,
+            "failed_attempts": runs.count("failed") if any(runs) else None}
+
+
+def _owner_links(connection, as_of):
+    """Per read: each (producer, outcome)'s task groups naming it, each (producer, task)'s run groups and each OA attempt's
+    candidate outcomes, all as visible at ``as_of``; a cutoff at or before ``as_of`` sees a subset of each."""
+    import observatory
+    import outcome_quality
+
+    def read():
+        links, runs, candidates = defaultdict(list), defaultdict(list), defaultdict(set)
+        events, by_group = _timed_receipts(connection, as_of)
+        for group, indexes in by_group.items():
+            producer, task, _attempt, kind, _interval = group
+            if kind == "run":
+                runs[producer, task].append(group)
+            elif kind == "task":
+                named = {record["outcome_id"] for index in indexes for record in events[index][1]
+                         if "outcome_id" in record and _group_key(producer, record) == group}
+                for outcome_id in named:
+                    links[producer, outcome_id].append(group)
+        if observatory.has_table(connection, "outcome_events"):
+            for oid, rows in outcome_quality._receipts(connection)[0].items():
+                if any(r.get("outcome_kind") == "implementation" for r in rows):
+                    for r in rows:
+                        if r["kind"] == "outcome.disposition" and isinstance(r.get("attempt_id"), str):
+                            candidates[r["attempt_id"]].add(oid)
+        return links, runs, candidates
+
+    return observatory.read_memo(connection, ("owner_links", as_of), read)
+
+
+def owner_outcome_at(connection: sqlite3.Connection, key, cutoff: dt.datetime, as_of: dt.datetime) -> dict | None:
+    """``owner_outcomes(connection, cutoff).get(key)``, derived from only this outcome's own link, attempt and boundary
+    receipts timed by ``cutoff`` (``cutoff <= as_of``), without recomputing every owner at that cutoff."""
+    import outcome_quality
+
+    producer, outcome_id = key
+    links, run_groups, candidates = _owner_links(connection, as_of)
+    tasks = []
+    for group in links.get(key, ()):
+        events = _group_at(connection, as_of, group, cutoff)
+        if not events:
+            continue
+        start, end, state, issue, _ = _resolve_parts(events)
+        if (start is not None and start > cutoff) or (end is not None and end > cutoff):
+            continue
+        identities = {row["outcome_id"] for row, _ in events if "outcome_id" in row}
+        if outcome_id in identities:
+            tasks.append((group[1], start, end, state, issue, len(identities) > 1))
+    if tasks:
+        runs = []
+        for group in run_groups.get((producer, tasks[0][0]), ()):
+            events = _group_at(connection, as_of, group, cutoff)
+            if not events:
+                continue
+            start, end, state, issue, _ = _resolve_parts(events)
+            if (start is not None and start > cutoff) or (end is not None and end > cutoff):
+                continue
+            if start is not None and issue is None and (end is None or start <= end):
+                runs.append(state if end is not None else None)
+        return _linked_owner(tasks, runs)
+    import observatory
+
+    if producer != "obsidian-agent" or not observatory.has_table(connection, "outcome_events"):
+        return None
+    by_outcome = outcome_quality._receipts(connection)[0]
+    rows = by_outcome.get(outcome_id)
+    if not rows or not any(r.get("outcome_kind") == "implementation" for r in rows):
+        return None
+    evidence = _implementation(rows, cutoff)
+    if evidence is None:
+        return None
+    # An attempt proven by two outcomes at the cutoff proves neither, as in _implementations.
+    owners = sum(1 for peer in candidates.get(evidence["attempt"], ())
+                 if (other := _implementation(by_outcome[peer], cutoff)) is not None and other["attempt"] == evidence["attempt"])
+    return evidence if owners == 1 else None
 
 
 def _receipt_observations(connection: sqlite3.Connection, as_of: dt.datetime):

@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 import consumer
 import economics
+import execution_timing
 import metric_catalog
 import observatory
 import outcome_quality
@@ -1746,6 +1747,25 @@ class ResultEvidenceCase(RequestLineageCase):
     def used(self, outcome: str, at: dt.datetime, use_id: str = "use-1", **extra) -> dict:
         return self.ev("phase.changed", outcome, at, observed_use="used", use_id=use_id, actor_origin="agent", **extra)
 
+    def assertHorizonMatchesFullPass(self) -> None:
+        """AT11 drift guard: each outcome's horizon classification equals the whole performance pass at that cutoff."""
+        with outcome_quality.read_scope(self.store):
+            found, _decided = outcome_quality.lineage(self.store, self.now)
+            keys = sorted(found)
+            seen = 0
+            for cutoff in sorted({at for item in found.values() for at, _r in item["timed_rows"]} | {self.now}):
+                full = outcome_quality.performance_rows(self.store, cutoff)
+                owners = execution_timing.owner_outcomes(self.store, cutoff)
+                performance, timed_owners, items = outcome_quality._horizon_evidence(self.store, keys, found, cutoff, self.now)
+                with self.subTest(cutoff=zulu(cutoff)):
+                    self.assertEqual(performance, {key[1]: full[key[1]] for key in keys if key[1] in full})
+                    seen += len(timed_owners)
+                    for key, owner in timed_owners.items():
+                        self.assertEqual(owner, owners.get(key), key)
+                    for key in keys:
+                        self.assertTrue(items[key]["attempts"] <= found[key]["attempts"])
+            self.assertTrue(seen)  # the fixture exercises owner evidence, so equal empty results cannot pass by accident
+
     def assertMatrixReconciles(self, view: dict) -> None:
         eligible = view["eligible"]
         self.assertEqual(view["population"], eligible + view["excluded"])
@@ -2062,6 +2082,7 @@ class ResultEvidenceDeliveryTests(ResultEvidenceCase):
         self.assertEqual(legacy["orig-1"]["status"], "failed")
         self.assertEqual(legacy["multi-1"]["reason"], "missing_delivery_link")
         self.assertEqual(legacy["conf-1"]["reason"], "conflicting_delivery_link")
+        self.assertHorizonMatchesFullPass()
 
     def test_an_exact_oa_run_proof_is_named_as_its_basis(self) -> None:
         t0 = self.day
@@ -2080,6 +2101,19 @@ class ResultEvidenceDeliveryTests(ResultEvidenceCase):
         self.assertEqual((row["delivered"]["state"], row["delivered"]["basis"]), ("verified", "oa_run_proof"))
         self.assertEqual(row["verified"]["state"], "passed")
         self.assertEqual(row["produced"]["versions"], [commit])
+        # A second outcome proving the same attempt later makes the attempt prove neither, only from that time on.
+        self.emit([receipt(self.next_seq(), kind, "run-2", **{
+            "at": zulu(t0 + dt.timedelta(minutes=minute)), "outcome_kind": "implementation", "measurement_version": 2,
+            "attempt_id": "att-run", "native_session_id": "sess-run", **extra}) for kind, minute, extra in (
+                ("outcome.started", 10, {"attempt_id": None, "native_session_id": None, "parent_intent_id": "i-run-2"}),
+                ("session.bound", 11, {}), ("result.produced", 12, {"status": "succeeded", "commit": commit}),
+                ("check.result", 13, {"status": "succeeded", "commit": commit}), ("outcome.disposition", 14, {"disposition": "satisfied"}))])
+        self.assertHorizonMatchesFullPass()
+        with outcome_quality.read_scope(self.store):
+            found, _decided = outcome_quality.lineage(self.store, self.now)
+            early = outcome_quality._horizon_evidence(self.store, [("obsidian-agent", "run-1")], found, t0 + dt.timedelta(minutes=5), self.now)
+        self.assertEqual((early[0]["run-1"]["status"], early[1][("obsidian-agent", "run-1")]["basis"]), ("delivered", "oa_run_proof"))
+        self.assertEqual(outcome_quality.performance_rows(self.store, self.now)["run-1"]["status"], "unknown")
 
     def test_two_versions_of_one_result_are_one_request_with_two_versions(self) -> None:
         t0 = self.day
@@ -2942,6 +2976,140 @@ class MatchedComparisonSeamTests(MatchedComparisonCase):
         rebuilt = {side: round(sum((s["before"] + s["after"]) / total / covered * s["tokens"][side]["tokens"] / s["tokens"][side]["verified_results"]
                                    for s in used), 2) for side in ("before", "after")}
         self.assertEqual((rebuilt["before"], rebuilt["after"]), (tokens["before"], tokens["after"]))
+
+    # AT11: delivery, its unknown reason and every claim are judged only from link, attempt and boundary evidence timed by
+    # each request's horizon; a receipt after the horizon never re-judges a request.
+
+    def delivery_pair(self) -> tuple[list[dict], dt.datetime]:
+        """12 before requests (2 verified, 10 failed) and 12 after (11 verified, a0 failed), all mature at now."""
+        rows = []
+        for n in range(12):
+            rows += self.work(f"b{n}", "before", n, delivered=n < 2)
+            rows += self.work(f"a{n}", "after", n, delivered=n != 0)
+        return rows, self.anchor("after", 0)
+
+    def delivery_of(self, view: dict, request: str) -> str:
+        return next(row["delivery"] for row in view["detail"] if row["request_id"] == request)
+
+    def claims(self, view: dict) -> dict:
+        return {name: (metric["claim"], metric["established"], metric.get("withheld_reasons"), metric["matched"])
+                for name, metric in view["metrics"].items()}
+
+    def late_task(self, outcome: str, at: dt.datetime, task: str = "task-second", state: str = "verified") -> dict:
+        return {**timing(self.next_seq(), outcome, at - dt.timedelta(minutes=30), at, state), "task_id": task}
+
+    def test_a_late_receipt_naming_a_second_task_never_rejudges_a_request_after_its_horizon(self) -> None:
+        rows, anchor = self.delivery_pair()
+        self.emit(rows)
+        pinned_at = zulu(self.now - dt.timedelta(hours=2))
+        pinned = self.compare(request={"as_of": pinned_at})
+        self.assertEqual(self.delivery_of(pinned, "intent-a0"), "failed")
+        self.assertEqual(pinned["metrics"]["delivery_coverage"]["matched"]["after"]["numerator"], 12)
+        for name in ("verified_results", "verified_given_evidence"):
+            self.assertEqual((pinned["metrics"][name]["claim"], pinned["metrics"][name]["established"]), ("comparable", True), name)
+        # Weeks after a0's 72-hour horizon, a receipt names a second task for its outcome.
+        late = self.now - dt.timedelta(hours=1)
+        self.assertGreater(late - anchor, dt.timedelta(days=7))
+        self.emit([self.late_task("out-a0", late)])
+        current = self.compare()
+        self.assertEqual(self.delivery_of(current, "intent-a0"), "failed")
+        self.assertEqual(current["coverage"]["missing"]["after"]["delivery_unknown_by_reason"], {})
+        self.assertEqual(current["metrics"]["delivery_coverage"]["matched"], pinned["metrics"]["delivery_coverage"]["matched"])
+        self.assertEqual(current["coverage"]["changes_pp"], pinned["coverage"]["changes_pp"])
+        self.assertEqual(self.claims(current), self.claims(pinned))
+        self.assertEqual(current["detail"], pinned["detail"])
+        self.assertEqual(current["elapsed"], pinned["elapsed"])
+        # The pinned read at its own as_of is unchanged by the late receipt.
+        def evidence(view: dict) -> dict:
+            view = json.loads(json.dumps(view))
+            view["pinned"].pop("generation")
+            view["coverage"].pop("sources")
+            return view
+
+        self.assertEqual(evidence(self.compare(request={"as_of": pinned_at})), evidence(pinned))
+        # The unpinned read differs from the pinned one only in its as_of and identity, never in what it says about a request.
+        self.assertEqual(current["counts"], pinned["counts"])
+        self.assertEqual(current["strata"], pinned["strata"])
+        # Outside the comparison the AT05 projection still sees the conflict as of the read.
+        with outcome_quality.read_scope(self.store):
+            facts = outcome_quality.performance_rows(self.store, self.now)
+        self.assertEqual((facts["out-a0"]["status"], facts["out-a0"]["reason"]), ("unknown", "conflicting_delivery_link"))
+
+    def test_a_conflict_timed_by_the_horizon_still_counts(self) -> None:
+        rows, anchor = self.delivery_pair()
+        rows.append(self.late_task("out-a0", anchor + dt.timedelta(hours=3)))
+        self.emit(rows)
+        view = self.compare()
+        self.assertEqual(self.delivery_of(view, "intent-a0"), "unknown")
+        self.assertEqual(view["coverage"]["missing"]["after"]["delivery_unknown_by_reason"], {"conflicting_link": 1})
+        self.assertEqual(view["metrics"]["delivery_coverage"]["matched"]["after"]["numerator"], 11)
+        # A receipt after the horizon that would resolve nothing leaves the reason as the horizon saw it.
+        self.emit([self.late_task("out-a0", self.now - dt.timedelta(hours=1), task="task-third")])
+        self.assertEqual(self.compare()["coverage"]["missing"]["after"]["delivery_unknown_by_reason"], {"conflicting_link": 1})
+
+    def test_a_late_attempt_or_boundary_changes_neither_the_state_nor_the_unknown_reason(self) -> None:
+        rows = []
+        for n in range(12):
+            rows += self.work(f"b{n}", "before", n)
+            rows += self.work(f"a{n}", "after", n, delivered=True if n > 3 else None)
+        # a0, a1: no delivery link. a1 has a second attempt by its horizon; a2, a3 have only a start boundary, and a3 a
+        # disagreeing second start by its horizon.
+        for name in ("a1",):
+            rows.append(self.ev("session.bound", f"out-{name}", self.anchor("after", 1) + dt.timedelta(hours=1), attempt_id="att-2"))
+        for index, name in ((2, "a2"), (3, "a3")):
+            t0 = self.anchor("after", index)
+            start = {**timing(self.next_seq(), f"out-{name}", t0, t0, "verified"), "at": zulu(t0 + dt.timedelta(minutes=5))}
+            start.pop("end_at"), start.pop("terminal_state")
+            rows.append(start)
+            if name == "a3":
+                rows.append({**start, "event_id": hashlib.sha256(f"second-{name}".encode()).hexdigest()[:32], "start_at": zulu(t0 + dt.timedelta(minutes=1)),
+                             "at": zulu(t0 + dt.timedelta(minutes=6))})
+        self.emit(rows)
+        expected = {"intent-a0": "missing_link", "intent-a1": "ambiguous_attempts", "intent-a2": "missing_boundary",
+                    "intent-a3": "invalid_boundary"}
+
+        def reasons(view: dict) -> tuple[dict, dict]:
+            return (view["coverage"]["missing"]["after"]["delivery_unknown_by_reason"],
+                    {row["request_id"]: row["delivery"] for row in view["detail"] if row["request_id"] in expected})
+
+        clean = self.compare()
+        self.assertEqual(reasons(clean), (dict(Counter(expected.values())), dict.fromkeys(expected, "unknown")))
+        # Weeks later: a second attempt for a0, a disagreeing start for a2 and a second task for a1; none was known by the horizon.
+        late = self.now - dt.timedelta(hours=1)
+        a2 = self.anchor("after", 2)
+        self.emit([self.ev("session.bound", "out-a0", late, attempt_id="att-9"),
+                   {**timing(self.next_seq(), "out-a2", a2 + dt.timedelta(minutes=2), a2, "verified"), "at": zulu(late),
+                    "task_id": "task-out-a2", "end_at": None, "terminal_state": None},
+                   {**self.late_task("out-a1", late), "end_at": None, "terminal_state": None}])
+        later = self.compare()
+        self.assertEqual(reasons(later), reasons(clean))
+        self.assertEqual(self.claims(later), self.claims(clean))
+
+    def test_a_terminal_delivery_known_only_after_the_horizon_stays_not_by_horizon(self) -> None:
+        rows = []
+        for n in range(12):
+            rows += self.work(f"b{n}", "before", n)
+            rows += self.work(f"a{n}", "after", n, delivered=True if n > 0 else None)
+        self.emit(rows)
+        t0 = self.anchor("after", 0)
+        # A receipt timed after the horizon reports a delivery inside it: it was not known by the horizon.
+        self.emit([{**timing(self.next_seq(), "out-a0", t0, t0 + dt.timedelta(hours=1), "verified"),
+                    "at": zulu(t0 + dt.timedelta(days=5))}])
+        view = self.compare()
+        self.assertEqual(self.delivery_of(view, "intent-a0"), "not_by_horizon")
+        self.assertEqual(view["metrics"]["verified_results"]["matched"]["after"]["numerator"], 11)
+
+    def test_the_delivery_horizon_rule_is_versioned_in_the_comparison_key(self) -> None:
+        rows, _anchor = self.delivery_pair()
+        self.emit(rows)
+        view = self.compare()
+        self.assertEqual((view["pinned"]["rules"]["version"], view["pinned"]["definitions"]["rules"]), (2, 2))
+        self.assertEqual(view["pinned"]["definitions"]["matched_comparison"], 1)  # the request shape is unchanged
+        self.assertIn("horizon", view["pinned"]["rules"]["delivery"])
+        # An earlier (rules version 1) key for the same request and as_of reads as a different comparison, never the same one.
+        with mock.patch.dict(outcome_quality.COMPARISON_RULES, {"version": 1}):
+            earlier = self.compare()
+        self.assertNotEqual(earlier["comparison_key"], view["comparison_key"])
 
     def test_horizon_classification_declares_what_the_lineage_pass_declares(self) -> None:
         # Drift guard: the horizon re-classification over every visible receipt equals the lineage pass's own facts.
