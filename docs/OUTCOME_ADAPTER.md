@@ -628,3 +628,159 @@ same population for a published snapshot: filter `outcomes.jsonl` rows by parsed
 snapshot's generation time, so compare it with a read whose `as_of` is the
 manifest's `generated_at`. A test performs this recomputation on synthetic
 receipts.
+
+## Request lineage (2026-12-16, AT02)
+
+The opt-in `feedback` scope (version 1, unchanged request fields) adds
+`request_lineage`: one original request followed through its attempts, child
+and repair work, effects and delivery without counting it twice. It is read in
+the same transaction and from the same memoized receipt pass as the rest of
+`feedback`; without the scope nothing is computed and the view is unchanged. On
+the no-store and unmeasured paths `request_lineage` is `null`.
+
+### Producer contract (outcome-receipts-v1, optional)
+
+Every non-forecast receipt kind may carry these fields. Each is a documented
+enum, a 64-hex digest or a bounded opaque identifier
+(`[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}`). A missing or invalid value is dropped
+before storage and read as unknown; it never rejects a receipt, so every record
+an earlier adapter accepted is still accepted. No map, list or prose crosses.
+`workflow_kind` belongs to AT03 and is not admitted here.
+
+| Field | Values | Used by |
+| --- | --- | --- |
+| `parent_intent_id` (existing) | identifier | the original request |
+| `parent_outcome_id` | identifier | delegated child or fork, same producer |
+| `child_kind` | `delegated`, `fork`, `unknown` | child role |
+| `request_origin` | `manual`, `automation`, `scheduled-promotion`, `unknown` | origin |
+| `effect_id`, `effect_kind` | identifier | one external effect |
+| `destination_digest` | 64-hex | the effect's target, never its name |
+| `result_version` | identifier | scoped result; AT05 |
+| `channel` | `text`, `voice`, `dictation`, `mobile`, `handoff`, `unknown` | AT03 |
+| `intervention_category` | `correction`, `repeated-explanation`, `manual-transfer`, `intervention`, `stop`, `resume`, `unknown` | AT04 |
+| `stopped_interval_id` | identifier of an attested, stopped interval | AT04 |
+| `observed_use` | `used`, `not-used`, `unknown` | AT05 |
+| `benefit` | `stated`, `not-stated`, `unknown` | AT05 |
+| `upstream_outcome_id`, `upstream_result_version`, `use_id` | identifier | AT06 |
+
+Only the producer that observed a fact should send it. Telemetry never derives
+a channel from a client or a host, a category from a turn or a verdict, or use
+and benefit from delivery. These fields stay in private `record_json`; the
+public `outcomes` dataset and its schema are unchanged.
+
+Install this reader before a producer emits the fields. A producer release then
+sends them prospectively through the existing restricted receipt path; there is
+no backfill and no historical guess. Until a producer emits them their counts
+are observed zero within the measured population, reported per field in
+`optional_evidence.receipts_with`.
+
+### Event identity, collisions and enrichment
+
+A receipt whose `event_id` is already stored is compared with the stored one.
+It is the same evidence when `producer`, `kind`, `outcome_id`, event time and
+`evidence_digest` agree. Then any optional lineage or evidence key the stored
+record lacks is added (compatible enrichment) and no stored value is replaced.
+Otherwise the stored original stays, the delivery counts once as the named
+rejection `event_id_conflict` on its receipt root, and one content-free row
+(event id, a digest of the incoming record, root, producer, kind, reason
+`incompatible_evidence` or `enrichment_value_differs`) is kept in the private
+table `outcome_event_conflicts`. Re-importing the same conflicting line adds
+nothing and is not counted again. A rebuild re-reads the configured roots in
+root and file order, so the first delivery in that order is the one kept.
+
+### Counting rules
+
+- **Boundary.** Identifiers are compared only inside one producer. The same
+  outcome or intent identifier from two producers names two things. An outcome
+  whose receipts declare two environments is reported as `environment_conflict`.
+  Text, timing, native session, folder and project never join.
+- **Request.** The producer's `parent_intent_id` on the outcome's
+  `outcome.started` receipts, else on its earliest receipt that names one. Two
+  different intents on start receipts are `contradictory_request`. Without its
+  own intent an outcome joins the request of the outcome its `parent_outcome_id`
+  or `repair_of` names. Links are resolved by a worklist, not recursion: a link
+  to an outcome not visible at `as_of` is `unresolved_link`, a loop (including a
+  self-link) is `cyclic_link`, a link to an outcome without a request is
+  `linked_outcome_without_request`, and no link at all is `no_request_link`.
+  These reasons partition `outcomes_without_request` (outcomes first seen in the
+  window). Nothing is invented.
+- **Roles.** An outcome whose parent link resolves is a `child` (or `fork` when
+  every `child_kind` says so); one whose `repair_of` resolves is a `repair`; any
+  other member is a `root`. A child whose own intent differs from its parent's
+  request keeps its own request and the edge is `contradictory_parent_request`.
+- **Intents and commands.** `intents` are the distinct intents the request's
+  receipts name; `intents_beyond_origin` excludes the request's own (for
+  example a correction). `commands` are distinct `human.intervention` command
+  ids, so a replayed command counts once.
+- **Attempts.** Distinct `attempt_id` per outcome. `attempts` and `retries`
+  (attempts beyond the first) cover root outcomes; children and repairs have
+  their own counts. A resumed attempt (one attempt bound to two native
+  sessions) is still one attempt and counts in `resumed_attempts`.
+- **Effects.** One effect is one producer `effect_id`. A further receipt for it
+  is a `repeated_acknowledgment`, never a second effect. Confirmed statuses
+  (`succeeded`, `applied`, `ok`, `done`, `published`, `delivered`, `passed`)
+  prove it; `failed`, `red` or `rejected` fail it; anything else (`unknown`,
+  `pending`, `parked`, none) leaves it `uncertain`, which is never proven.
+  Confirmed and failed together, two targets, or one effect under two requests
+  is `contradictory`. Two effect ids on one `destination_digest` are two
+  effects (`targets_with_multiple_effects`, `effects_on_shared_targets`).
+  Telemetry never issues, retries or reconciles an effect.
+- **Delivery.** The existing per-outcome performance classification (task
+  owner timing or the exact OA Run proof). A missing link stays unknown.
+- **Origin.** The `request_origin` declared on the request's root outcomes.
+  `manual` also needs a `human.intervention` with `actor_origin`
+  `human-authenticated` carrying the request's intent; otherwise it is
+  `unknown` with `manual_not_authenticated`. A command parent alone never
+  authenticates a human. With no declaration an authenticated human command
+  makes it `manual`; else `unknown` with `not_declared`. Two declarations are
+  `conflicting_origin`.
+- **Cutoff and window.** Every receipt, and so every edge, is used only when
+  timed at or before `as_of`. A request is in the window when its anchor (the
+  earliest receipt of any member outcome) is. A member's later receipts still
+  count, so a repair after local midnight stays with its request. A receipt that
+  arrives late joins a later read; earlier responses are never rewritten, and
+  `requests_digest` (SHA-256 of sorted `producer`, unit separator, request id)
+  changes to show it.
+
+### Response
+
+`request_lineage` gives `status`, `version`, `definition`, `anchor`, `basis`,
+`population`, `eligible`, `excluded` (by the AT01 filters, when no member
+outcome passes), `requests_digest`, `identities` (requests, intents, outcomes by
+role, attempts, retries, resumed attempts, commands, scoped results, reviews,
+effects), `effects`, `delivery`, `origin`, `outcomes_without_request` (total,
+partition, bounded detail), `gaps` (`by_reason`, `event_id_conflicts` across all
+time, `orphan_receipts`), `optional_evidence`, a bounded `detail` per request
+(newest anchor first; at most 20 outcome ids each) and `truncation`.
+
+Synthetic example: request `intent-r` starts `req-parent` (declared `manual`,
+human-authenticated `cmd-go`). Attempt `att-1` dispatches `eff-first` with status
+`unknown`; attempt `att-2` publishes `eff-second` to the same target, which is
+acknowledged twice. A coordinator admits `req-child` with `parent_outcome_id`.
+The owner verifies `req-parent`. The response (abbreviated):
+
+```json
+{"identities": {"requests": 1, "root_outcomes": 1, "child_outcomes": 1, "attempts": 2, "retries": 1,
+  "child_attempts": 1, "intents": 1, "commands": 2},
+ "effects": {"effects": 2, "receipts": 3, "repeated_acknowledgments": 1, "proven": 1, "uncertain": 1,
+  "targets": 1, "targets_with_multiple_effects": 1},
+ "delivery": {"requests_with_verified_delivery": 1, "verified_delivered_outcomes": 1},
+ "origin": {"by_origin": {"manual": 1, "automation": 0, "scheduled-promotion": 0, "unknown": 0}}}
+```
+
+AT01's `first_seen_outcomes` counts two outcomes for the same request.
+
+### Evidence gaps
+
+- No producer emits the new optional fields yet; each is observed zero until a
+  separate producer release, verified by ingestion and readback against the
+  same generation and cutoff.
+- The definitions live in this section rather than in `metric_catalog.py`,
+  which is outside AT02's edit scope; a catalog row can follow additively.
+- Receipts that name no outcome cannot reach a request and are not counted here
+  (`receipts_without_outcome` is null with its reason), so the read stays on the
+  one shared receipt pass.
+- `event_id_conflicts` is cumulative, not windowed, and exists only from this
+  reader's first collection; earlier collisions were ignored without record.
+- Effects without `effect_id`, such as earlier `publication.result` receipts,
+  are not counted as effects; their delivery is still classified per outcome.

@@ -1767,6 +1767,7 @@ def feedback_view(connection, request, *, now=None):
         view['truncation'] = {'total': None, 'shown': 0, 'omitted': None, 'limit': parsed['detail_limit']}
         boundaries['collection'] = {'status': 'unavailable'}
         boundaries['oa_join'] = {'status': 'unavailable'}
+        view['request_lineage'] = None
         return view
     found = _feedback_population(connection, parsed)
     filters = parsed['filters']
@@ -1835,8 +1836,329 @@ def feedback_view(connection, request, *, now=None):
                              'starts_with_conflicting_link': view['supported_starts']['missing_by_reason'].get('conflicting_delivery_link', 0),
                              'starts_with_delivery_evidence': sum(starts_by_status[key] for key in FEEDBACK_OBSERVED),
                              'detail': 'ingested starts whose owner timing or exact OA Run proof is absent or conflicting at as_of'}
+    view['request_lineage'] = request_lineage_view(connection, parsed)
     ordered = sorted(first, key=lambda item: (-item['first_at'].timestamp(), item['outcome_id']))
     view['detail'] = [_feedback_detail_row(item, zone) for item in ordered[:parsed['detail_limit']]]
     view['truncation'] = {'total': len(first), 'shown': len(view['detail']), 'omitted': len(first) - len(view['detail']),
                           'limit': parsed['detail_limit'], 'order': 'first_seen_at descending, then outcome_id ascending'}
     return view
+
+
+# --------------------------------------------------------------------------- AT02 request lineage
+REQUEST_LINEAGE_VERSION = 1
+REQUEST_LINEAGE_DEFINITION = 'docs/OUTCOME_ADAPTER.md#request-lineage-2026-12-16-at02'
+REQUEST_ORIGINS = ('manual', 'automation', 'scheduled-promotion', 'unknown')
+EFFECT_CONFIRMED = frozenset({'succeeded', 'applied', 'ok', 'done', 'published', 'delivered', 'passed'})
+EFFECT_FAILED = frozenset({'failed', 'red', 'rejected'})
+REQUEST_OUTCOME_IDS = 20
+REQUEST_LINEAGE_BASIS = (
+    'A request is one producer parent_intent_id: the intent on the outcome.started receipts of an outcome (else its earliest receipt '
+    'naming one), or the request of the outcome its parent_outcome_id or repair_of names inside the same producer. Identifiers are '
+    'compared only inside one producer; text, timing, session, folder and project never join. Every edge comes from a receipt timed '
+    'at or before as_of. Attempts are distinct attempt_id values per outcome; effects are distinct producer effect_id values, and a '
+    'second receipt for one effect is an acknowledgment, not a second effect. A missing, unresolved, cyclic or contradictory link is a '
+    'named gap; no parent or request is invented.')
+
+
+def _effect_class(status):
+    status = str(status) if isinstance(status, str) else None
+    return 'confirmed' if status in EFFECT_CONFIRMED else 'failed' if status in EFFECT_FAILED else 'uncertain'
+
+
+def _lineage_outcomes(connection, as_of):
+    """Each (producer, outcome) visible at as_of with the structured links and identities its receipts carry."""
+    value = outcomes.evidence_value
+    found = {}
+    for _row, r in _outcome_records(connection):
+        at = usage.parse_timestamp(r.get('at'))
+        if at is None or at > as_of:
+            continue
+        key = (str(r.get('producer')), str(r.get('outcome_id')))
+        item = found.get(key)
+        if item is None:
+            item = found[key] = {
+                'key': key, 'first_at': at, 'start_intents': set(), 'first_intent': None, 'intents': set(), 'links': {}, 'child_kinds': set(),
+                'attempts': set(), 'attempt_sessions': defaultdict(set), 'commands': set(), 'authenticated': set(), 'origins': set(),
+                'effects': defaultdict(list), 'results': set(), 'reviews': set(), 'environments': set(), 'projects': set(),
+                'workflows': set(), 'evidence': Counter(), 'receipts': 0}
+        item['receipts'] += 1
+        item['first_at'] = min(item['first_at'], at)
+        kind, get = r.get('kind'), r.get
+        intent = value('parent_intent_id', get('parent_intent_id'))
+        if intent:
+            item['intents'].add(intent)
+            if item['first_intent'] is None:
+                item['first_intent'] = intent
+            if kind == 'outcome.started':
+                item['start_intents'].add(intent)
+        for field in ('parent_outcome_id', 'repair_of'):
+            target = value(field, get(field))
+            if target:
+                item['links'].setdefault(target, set()).add(field)
+        if value('child_kind', get('child_kind')):
+            item['child_kinds'].add(get('child_kind'))
+        attempt = value('attempt_id', get('attempt_id'))
+        if attempt:
+            item['attempts'].add(attempt)
+            if kind == 'session.bound' and get('native_session_id'):
+                item['attempt_sessions'][attempt].add((str(get('vendor')), str(get('native_session_id'))))
+        if kind == 'human.intervention':
+            item['commands'].add(str(get('command_id') or get('event_id')))
+            if get('actor_origin') == 'human-authenticated' and intent:
+                item['authenticated'].add(intent)
+        if value('request_origin', get('request_origin')):
+            item['origins'].add(get('request_origin'))
+        effect = value('effect_id', get('effect_id'))
+        if effect:
+            item['effects'][effect].append((_effect_class(get('status')), value('destination_digest', get('destination_digest'))))
+        if kind == 'result.produced':
+            item['results'].add(str(value('result_version', get('result_version')) or get('commit') or get('event_id')))
+        if kind == 'review.recorded':
+            item['reviews'].add(str(get('feedback_id') or get('event_id')))
+        if isinstance(get('environment'), str):
+            item['environments'].add(get('environment'))
+        if get('project_id'):
+            item['projects'].add(get('project_id'))
+        if get('workflow_identity') is not None:
+            item['workflows'].add(get('workflow_identity'))
+        for field in outcomes.EVIDENCE_FIELDS:
+            if field not in ('parent_outcome_id', 'child_kind', 'request_origin', 'effect_id', 'destination_digest') and value(field, get(field)) is not None:
+                item['evidence'][field] += 1
+    return found
+
+
+def _resolve_requests(found):
+    """Assign each outcome a request or one named gap, by a worklist over structured links: no recursion, so a cycle stops."""
+    decided = {}
+    dependents = defaultdict(set)
+    pending = []
+    for key, item in found.items():
+        producer = key[0]
+        if len(item['start_intents']) > 1:
+            decided[key] = (None, 'contradictory_request')
+        elif item['start_intents'] or item['first_intent']:
+            decided[key] = ((producer, next(iter(item['start_intents'])) if item['start_intents'] else item['first_intent']), None)
+        elif not item['links']:
+            decided[key] = (None, 'no_request_link')
+        else:
+            pending.append(key)
+            for target in item['links']:
+                if (producer, target) in found:
+                    dependents[(producer, target)].add(key)
+    queue = list(decided)
+    waiting = set(pending)
+    while queue:
+        done = queue.pop()
+        for key in dependents.get(done, ()):
+            if key not in waiting:
+                continue
+            producer = key[0]
+            targets = [(producer, target) for target in found[key]['links']]
+            present = [target for target in targets if target in found]
+            if any(target not in decided for target in present):
+                continue
+            requests = {decided[target][0] for target in present if decided[target][0] is not None}
+            if len(requests) > 1:
+                decided[key] = (None, 'contradictory_request')
+            elif requests:
+                decided[key] = (next(iter(requests)), None)
+            elif len(present) < len(targets):
+                decided[key] = (None, 'unresolved_link')
+            elif any(decided[target][1] == 'cyclic_link' for target in present):
+                decided[key] = (None, 'cyclic_link')
+            else:
+                decided[key] = (None, 'linked_outcome_without_request')
+            waiting.discard(key)
+            queue.append(key)
+    for key in waiting:
+        present = [(key[0], target) for target in found[key]['links'] if (key[0], target) in found]
+        # Still undecided: every remaining path waits on itself, or a missing target with no other route.
+        decided[key] = (None, 'cyclic_link' if present else 'unresolved_link')
+    return decided
+
+
+def _request_role(key, item, found, decided):
+    """root, child, fork or repair, and whether a parent edge contradicts the outcome's own request."""
+    request = decided[key][0]
+    producer = key[0]
+    parents = [(producer, t) for t, fields in item['links'].items() if 'parent_outcome_id' in fields and (producer, t) in found]
+    repairs = [(producer, t) for t, fields in item['links'].items() if 'repair_of' in fields and (producer, t) in found]
+    contradicts = any(decided[t][0] is not None and decided[t][0] != request for t in parents + repairs)
+    if parents and not contradicts:
+        return ('fork' if item['child_kinds'] == {'fork'} else 'child'), contradicts
+    if repairs and not contradicts:
+        return 'repair', contradicts
+    return 'root', contradicts
+
+
+def request_lineage_view(connection, parsed, *, performance=None):
+    """AT02: one row per original request, its outcomes, attempts, effects, delivery and origin, with explicit gaps."""
+    as_of, zone, start_at, end_at, filters = parsed['as_of'], parsed['zone'], parsed['start_at'], parsed['end_at'], parsed['filters']
+    performance = performance if performance is not None else performance_rows(connection, as_of)
+    found = _lineage_outcomes(connection, as_of)
+    decided = _resolve_requests(found)
+    excluded_reason = lambda item: _feedback_excluded({'project_ids': item['projects'], 'workflows': item['workflows']}, filters)
+    members = defaultdict(list)
+    for key, (request, _gap) in decided.items():
+        if request is not None:
+            members[request].append(key)
+    gaps = Counter()
+    effect_owners = defaultdict(set)
+    for request, keys in members.items():
+        for key in keys:
+            for effect in found[key]['effects']:
+                effect_owners[(key[0], effect)].add(request)
+    rows, excluded = [], Counter()
+    population = 0
+    totals = Counter()
+    origin_counts, origin_unknown = {name: 0 for name in REQUEST_ORIGINS}, Counter()
+    effect_totals, targets = Counter(), defaultdict(set)
+    evidence = Counter()
+    delivered_requests = 0
+    for request, keys in members.items():
+        anchor = min(found[key]['first_at'] for key in keys)
+        if not start_at <= anchor < end_at:
+            continue
+        population += 1
+        reasons = [excluded_reason(found[key]) for key in keys]
+        if all(reasons):
+            excluded[reasons[0]] += 1
+            continue
+        roles = {key: _request_role(key, found[key], found, decided) for key in keys}
+        request_gaps = Counter()
+        for key in keys:
+            if roles[key][1]:
+                request_gaps['contradictory_parent_request'] += 1
+            if len(found[key]['environments']) > 1:
+                request_gaps['environment_conflict'] += 1
+        roots = [key for key in keys if roles[key][0] == 'root']
+        children = [key for key in keys if roles[key][0] in ('child', 'fork')]
+        repairs = [key for key in keys if roles[key][0] == 'repair']
+        attempts = sum(len(found[key]['attempts']) for key in roots)
+        retries = sum(max(0, len(found[key]['attempts']) - 1) for key in roots)
+        commands = {(key[0], command) for key in keys for command in found[key]['commands']}
+        intents = {intent for key in keys for intent in found[key]['intents']}
+        effects = {}
+        for key in keys:
+            for effect, receipts in found[key]['effects'].items():
+                effects.setdefault(effect, []).extend(receipts)
+        proven = uncertain = failed = contradictory = acknowledgments = 0
+        for effect, receipts in effects.items():
+            classes = {cls for cls, _target in receipts}
+            destinations = {target for _cls, target in receipts if target}
+            acknowledgments += len(receipts) - 1
+            if {'confirmed', 'failed'} <= classes or len(destinations) > 1 or len(effect_owners[(request[0], effect)]) > 1:
+                contradictory += 1
+                request_gaps['contradictory_effect'] += 1
+            elif 'confirmed' in classes:
+                proven += 1
+            elif 'failed' in classes:
+                failed += 1
+            else:
+                uncertain += 1
+            if len(destinations) == 1:
+                targets[(request[0], next(iter(destinations)))].add(effect)
+            elif not destinations:
+                effect_totals['effects_without_target'] += 1
+        effect_totals.update({'effects': len(effects), 'receipts': sum(len(r) for r in effects.values()), 'repeated_acknowledgments': acknowledgments,
+                              'proven': proven, 'uncertain': uncertain, 'failed': failed, 'contradictory': contradictory})
+        statuses = [(performance.get(key[1]) or {}).get('status') for key in keys]
+        verified = sum(status in ('delivered', 'repaired') for status in statuses)
+        delivered_requests += verified > 0
+        declared = set().union(*(found[key]['origins'] for key in roots)) if roots else set()
+        authenticated = any(request[1] in found[key]['authenticated'] for key in keys)
+        if not declared:
+            origin, why = ('manual', None) if authenticated else ('unknown', 'not_declared')
+        elif len(declared) > 1:
+            origin, why = 'unknown', 'conflicting_origin'
+        else:
+            origin = next(iter(declared))
+            why = None
+            if origin == 'manual' and not authenticated:
+                origin, why = 'unknown', 'manual_not_authenticated'
+            elif origin == 'unknown':
+                why = 'declared_unknown'
+        origin_counts[origin] += 1
+        if why:
+            origin_unknown[why] += 1
+        resumed = sum(len(sessions) > 1 for key in keys for sessions in found[key]['attempt_sessions'].values())
+        totals.update({
+            'requests': 1, 'intents': len(intents), 'intents_beyond_origin': len(intents - {request[1]}), 'outcomes': len(keys),
+            'root_outcomes': len(roots), 'child_outcomes': len(children), 'fork_outcomes': sum(roles[key][0] == 'fork' for key in keys),
+            'repair_outcomes': len(repairs), 'attempts': attempts, 'retries': retries,
+            'child_attempts': sum(len(found[key]['attempts']) for key in children), 'repair_attempts': sum(len(found[key]['attempts']) for key in repairs),
+            'outcomes_without_attempt_id': sum(not found[key]['attempts'] for key in keys), 'resumed_attempts': resumed,
+            'commands': len(commands), 'scoped_results': sum(len(found[key]['results']) for key in keys),
+            'reviews': sum(len(found[key]['reviews']) for key in keys), 'effects': len(effects)})
+        gaps.update(request_gaps)
+        for key in keys:
+            evidence.update(found[key]['evidence'])
+        ordered_ids = sorted(key[1] for key in keys)
+        rows.append({'request_id': request[1], 'producer': request[0], 'anchor_at': anchor, 'origin': origin, 'origin_reason': why,
+                     'outcomes': len(keys), 'root_outcomes': len(roots), 'child_outcomes': len(children), 'repair_outcomes': len(repairs),
+                     'attempts': attempts, 'retries': retries, 'effects': len(effects), 'proven_effects': proven, 'uncertain_effects': uncertain,
+                     'verified_delivered_outcomes': verified, 'gaps': sorted(request_gaps),
+                     'outcome_ids': ordered_ids[:REQUEST_OUTCOME_IDS], 'outcome_ids_truncated': len(ordered_ids) > REQUEST_OUTCOME_IDS})
+    # Outcomes first seen in the window that reach no request: each keeps one reason, so the reasons partition them.
+    orphans = []
+    for key, (request, gap) in decided.items():
+        item = found[key]
+        if request is None and start_at <= item['first_at'] < end_at and not excluded_reason(item):
+            orphans.append((key, gap, item))
+            evidence.update(item['evidence'])
+            effect_totals['effects_without_request'] += len(item['effects'])
+    orphan_reasons = Counter(gap for _key, gap, _item in orphans)
+    gaps.update(orphan_reasons)
+    shared_targets = {target: effects for target, effects in targets.items() if len(effects) > 1}
+    effects_block = {key: effect_totals.get(key, 0) for key in ('effects', 'receipts', 'repeated_acknowledgments', 'proven', 'failed', 'uncertain',
+                                                               'contradictory', 'effects_without_target', 'effects_without_request')}
+    effects_block.update({'targets': len(targets), 'targets_with_multiple_effects': len(shared_targets),
+                          'effects_on_shared_targets': sum(len(effects) for effects in shared_targets.values()),
+                          'basis': 'distinct producer effect_id; confirmed by a succeeded, applied, ok, done, published, delivered or passed '
+                                   'status, failed by failed, red or rejected, otherwise uncertain. Uncertain dispatches are never proven.'})
+    # The conflict table exists only once a collection has seen a conflicting delivery; until then no statement is added.
+    conflicts = 0
+    if observatory.has_table(connection, 'outcome_event_conflicts'):
+        conflicts = connection.execute('SELECT count(*) FROM outcome_event_conflicts').fetchone()[0]
+    rows.sort(key=lambda row: (-row['anchor_at'].timestamp(), row['producer'], row['request_id']))
+    limit = parsed['detail_limit']
+    detail = []
+    for row in rows[:limit]:
+        detail.append({**row, 'anchor_at': _feedback_iso(row['anchor_at']), 'local_date': row['anchor_at'].astimezone(zone).date().isoformat()})
+    orphans.sort(key=lambda entry: (-entry[2]['first_at'].timestamp(), entry[0]))
+    identities = {name: totals.get(name, 0) for name in (
+        'requests', 'intents', 'intents_beyond_origin', 'outcomes', 'root_outcomes', 'child_outcomes', 'fork_outcomes', 'repair_outcomes',
+        'attempts', 'retries', 'child_attempts', 'repair_attempts', 'outcomes_without_attempt_id', 'resumed_attempts', 'commands',
+        'scoped_results', 'reviews', 'effects')}
+    return {
+        'status': 'observed', 'version': REQUEST_LINEAGE_VERSION, 'definition': REQUEST_LINEAGE_DEFINITION,
+        'anchor': 'the earliest receipt, timed at or before as_of, of any outcome that belongs to the request', 'basis': REQUEST_LINEAGE_BASIS,
+        'population': population, 'eligible': len(rows), 'excluded': sum(excluded.values()), 'excluded_by_reason': dict(sorted(excluded.items())),
+        'requests_digest': _digest(f'{row["producer"]}\x1f{row["request_id"]}' for row in rows),
+        'identities': identities, 'effects': effects_block,
+        'delivery': {'requests_with_verified_delivery': delivered_requests,
+                     'verified_delivered_outcomes': sum(row['verified_delivered_outcomes'] for row in rows),
+                     'requests_without_verified_delivery': len(rows) - delivered_requests,
+                     'basis': 'task-owner timing or the exact OA Run proof per outcome (performance); a missing link is unknown, not a failure'},
+        'origin': {'by_origin': origin_counts, 'unknown_by_reason': dict(sorted(origin_unknown.items())),
+                   'basis': 'the producer request_origin on the request\'s root outcomes; manual also needs a human-authenticated command carrying '
+                            'the request\'s intent. A command parent alone never authenticates a human.'},
+        'outcomes_without_request': {
+            'total': len(orphans), 'by_reason': dict(sorted(orphan_reasons.items())),
+            'detail': [{'producer': key[0], 'outcome_id': key[1], 'reason': gap, 'first_seen_at': _feedback_iso(item['first_at'])}
+                       for key, gap, item in orphans[:limit]],
+            'omitted': max(0, len(orphans) - limit)},
+        'gaps': {'by_reason': dict(sorted(gaps.items())), 'event_id_conflicts': conflicts,
+                 'orphan_receipts': sum(item['receipts'] for _key, _gap, item in orphans),
+                 'receipts_without_outcome': None, 'receipts_without_outcome_reason': 'outside_the_shared_receipt_pass',
+                 'detail': ('event_id_conflicts counts distinct conflicting deliveries ever seen (not windowed); the stored original is kept. '
+                            'orphan_receipts counts the receipts of outcomes first seen in the window that reach no request. Receipts that '
+                            'name no outcome cannot reach a request and are not read here.')},
+        'optional_evidence': {'receipts_with': {field: evidence.get(field, 0) for field in outcomes.EVIDENCE_FIELDS
+                                                if field not in ('parent_outcome_id', 'child_kind', 'request_origin', 'effect_id', 'destination_digest')},
+                              'basis': 'valid optional values on receipts of the eligible requests and of outcomes without a request; '
+                                       'invalid values were dropped at ingestion and count as absent'},
+        'detail': detail,
+        'truncation': {'total': len(rows), 'shown': len(detail), 'omitted': len(rows) - len(detail), 'limit': limit,
+                       'order': 'anchor_at descending, then producer and request_id ascending'},
+    }

@@ -8,6 +8,7 @@ test-built from synthetic receipts.
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import random
@@ -221,6 +222,61 @@ class ReceiptPassTests(unittest.TestCase):
         self.assertEqual(shared, start)
         self.assertEqual(list(shared), list(start))
         self.assertLessEqual({(str(vendor), native) for vendor in odd}, set(shared))
+
+
+class RequestLineageReaderTests(unittest.TestCase):
+    """AT02 through actual ingestion and the private consumer reader, with the default read checked separately."""
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.base = Path(self.temporary.name)
+        self.state = self.base / "state"
+        self.receipts = self.base / "receipts"
+        self.now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def build(self) -> None:
+        at = self.now - datetime.timedelta(days=3)
+        stamp = lambda minutes: (at + datetime.timedelta(minutes=minutes)).isoformat(timespec="seconds").replace("+00:00", "Z")
+        row = lambda seq, kind, outcome, **extra: {"interface": "outcome-receipts-v1", "producer": "obsidian-agent", "event_id": hashlib.sha256(f"r{seq}".encode()).hexdigest(),
+                                                   "ledger_seq": seq, "kind": kind, "at": stamp(seq), "outcome_id": outcome, "linkage": "exact",
+                                                   "evidence_digest": hashlib.sha256(f"e{seq}".encode()).hexdigest(), **extra}
+        rows = [row(1, "outcome.started", "run-a", parent_intent_id="intent-a", attempt_id="a1"),
+                row(2, "outcome.started", "run-a-child", parent_outcome_id="run-a", child_kind="delegated"),
+                row(3, "publication.result", "run-a", status="succeeded", effect_id="effect-1"),
+                row(4, "publication.result", "run-a", status="succeeded", effect_id="effect-1"),
+                row(5, "outcome.started", "run-orphan", parent_outcome_id="run-missing")]
+        self.receipts.mkdir()
+        (self.receipts / "a.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        connection = observatory.connect_store(self.state / observatory.STORE_NAME)
+        try:
+            config = {"observatory": {"receipt_roots": [{"root_id": "oa_outcomes", "producer": "obsidian-agent", "environment": "personal", "path": str(self.receipts)}]}}
+            outcomes.ingest_receipt_roots(connection, config, self.now)
+            finished = (self.now - datetime.timedelta(minutes=5)).isoformat(timespec="seconds").replace("+00:00", "Z")
+            connection.execute("INSERT INTO runs(started_at, finished_at, mode, status, semantic_digest) VALUES(?,?,?,?,?)",
+                               (finished, finished, "incremental", "success", "d" * 64))
+            connection.commit()
+        finally:
+            connection.close()
+
+    def test_the_private_reader_returns_the_request_lineage_only_under_the_feedback_scope(self) -> None:
+        project = Path(__file__).resolve().parents[1]
+        self.build()
+        plain = consumer.consumer_view(project, self.state, {}, now=self.now)
+        self.assertNotIn("feedback", plain)
+        self.assertNotIn("request_lineage", json.dumps(plain))
+        view = consumer.consumer_view(project, self.state, {"feedback": {"version": 1}}, now=self.now)
+        lineage = view["feedback"]["request_lineage"]
+        self.assertEqual((lineage["identities"]["requests"], lineage["identities"]["child_outcomes"], lineage["identities"]["attempts"]), (1, 1, 1))
+        self.assertEqual((lineage["effects"]["effects"], lineage["effects"]["proven"], lineage["effects"]["repeated_acknowledgments"]), (1, 1, 1))
+        self.assertEqual(lineage["outcomes_without_request"]["by_reason"], {"unresolved_link": 1})
+        # Everything else the feedback scope added leaves the rest of the view unchanged.
+        for key in ("projects", "sessions", "quality", "accounting", "coverage"):
+            self.assertEqual(view[key], plain[key], key)
+        empty = consumer.consumer_view(project, self.base / "no-state", {"feedback": {"version": 1}}, now=self.now)
+        self.assertIsNone(empty["feedback"]["request_lineage"])
 
 
 if __name__ == "__main__":

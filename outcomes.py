@@ -52,6 +52,38 @@ LINEAGE_FIELDS = LINEAGE_IDENTIFIERS + ("scope_revision", "actor_origin")
 ACTOR_ORIGINS = {"human-authenticated", "coordinator", "watcher", "agent", "unknown"}
 IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 LINEAGE_BACKFILL_KEY = "receipt_lineage_v1:"
+DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+# AT02 optional request-lineage and evidence metadata (outcome-receipts-v1, every non-forecast kind). Each value is a
+# documented enum, a 64-hex digest or a bounded opaque identifier; a missing or invalid value is dropped (unknown) and
+# never rejects a receipt. No map, list or prose crosses. AT03 owns workflow_kind, which is not defined here.
+EVIDENCE_IDENTIFIERS = ("parent_outcome_id", "effect_id", "effect_kind", "result_version", "stopped_interval_id",
+                        "upstream_outcome_id", "upstream_result_version", "use_id")
+EVIDENCE_DIGESTS = ("destination_digest",)
+EVIDENCE_ENUMS = {
+    "child_kind": frozenset({"delegated", "fork", "unknown"}),
+    "request_origin": frozenset({"manual", "automation", "scheduled-promotion", "unknown"}),
+    "channel": frozenset({"text", "voice", "dictation", "mobile", "handoff", "unknown"}),
+    "intervention_category": frozenset({"correction", "repeated-explanation", "manual-transfer", "intervention", "stop", "resume", "unknown"}),
+    "observed_use": frozenset({"used", "not-used", "unknown"}),
+    "benefit": frozenset({"stated", "not-stated", "unknown"}),
+}
+EVIDENCE_FIELDS = EVIDENCE_IDENTIFIERS + EVIDENCE_DIGESTS + tuple(EVIDENCE_ENUMS)
+# Keys a compatible redelivery may add to a stored receipt; a stored value is never replaced.
+ENRICHMENT_FIELDS = LINEAGE_FIELDS + tuple(key for key in EVIDENCE_FIELDS if key not in LINEAGE_FIELDS)
+# A stored event and a redelivery are the same evidence only when these agree; anything else is an event id conflict.
+EVENT_IDENTITY = ("producer", "kind", "outcome_id", "evidence_digest")
+CONFLICT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS outcome_event_conflicts (
+  event_id TEXT NOT NULL,
+  incoming_digest TEXT NOT NULL,
+  root_id TEXT NOT NULL,
+  producer TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  PRIMARY KEY(event_id, incoming_digest)
+)
+"""
 
 MIGRATION_2 = """
 PRAGMA foreign_keys=OFF;
@@ -212,7 +244,7 @@ def _validate(record: Any, root: dict[str, Any]) -> tuple[dict[str, Any] | None,
         return {"kind": kind, "producer": root["producer"], "event_id": event_id, "timing": timing}, None
     # Only defined metadata crosses this boundary, including into private
     # record_json. Feedback words and arbitrary extra content stay with producer.
-    allowed = {'interface','producer','event_id','ledger_seq','kind','at','outcome_id','project_id','outcome_kind','evidence_digest','linkage','vendor','client','host_os','environment','native_session_id','native_turn_id','status','disposition','phase','source_version','route_id','question_id','question_kind','source','adopted','effect_id','effect_kind','detail_digest','destination_digest','reason_digest','commit','model','usage','workflow_identity','policy_revision','effort','measurement_version','verdict','acceptance_basis','feedback_id','repair_of','command_id','action','tool_call_digest','tool_status','usage_scope','attempt_id'} | set(LINEAGE_FIELDS)
+    allowed = {'interface','producer','event_id','ledger_seq','kind','at','outcome_id','project_id','outcome_kind','evidence_digest','linkage','vendor','client','host_os','environment','native_session_id','native_turn_id','status','disposition','phase','source_version','route_id','question_id','question_kind','source','adopted','effect_id','effect_kind','detail_digest','destination_digest','reason_digest','commit','model','usage','workflow_identity','policy_revision','effort','measurement_version','verdict','acceptance_basis','feedback_id','repair_of','command_id','action','tool_call_digest','tool_status','usage_scope','attempt_id'} | set(LINEAGE_FIELDS) | set(EVIDENCE_FIELDS)
     clean = {k:v for k,v in record.items() if k in allowed}
     for key in LINEAGE_IDENTIFIERS:
         if key in clean and (not isinstance(clean[key], str) or not IDENTIFIER_RE.fullmatch(clean[key])):
@@ -221,6 +253,15 @@ def _validate(record: Any, root: dict[str, Any]) -> tuple[dict[str, Any] | None,
         del clean['scope_revision']
     if 'actor_origin' in clean and clean['actor_origin'] not in ACTOR_ORIGINS:
         del clean['actor_origin']
+    for key in EVIDENCE_IDENTIFIERS:
+        if key in clean and (not isinstance(clean[key], str) or not IDENTIFIER_RE.fullmatch(clean[key])):
+            del clean[key]
+    for key in EVIDENCE_DIGESTS:
+        if key in clean and (not isinstance(clean[key], str) or not DIGEST_RE.fullmatch(clean[key])):
+            del clean[key]
+    for key, values in EVIDENCE_ENUMS.items():
+        if key in clean and (not isinstance(clean[key], str) or clean[key] not in values):
+            del clean[key]
     if 'usage' in clean and clean['usage'] is not None:
         if not isinstance(clean['usage'], dict):
             return None, 'usage_metadata_invalid'
@@ -246,10 +287,27 @@ def _validate(record: Any, root: dict[str, Any]) -> tuple[dict[str, Any] | None,
     return clean, None
 
 
-def _merge_lineage(connection: sqlite3.Connection, event_id: str, record: dict[str, Any]) -> None:
-    """Add allowlisted lineage keys an earlier adapter discarded; never replace a stored value."""
+def evidence_value(key: str, value: Any) -> Any:
+    """A stored optional lineage or evidence value re-checked at read time, or None when it is not valid.
 
-    lineage = {key: record[key] for key in LINEAGE_FIELDS if record.get(key) is not None}
+    Stores written before a field was validated may hold any value; readers treat such a value as absent.
+    """
+
+    if key in LINEAGE_IDENTIFIERS or key in EVIDENCE_IDENTIFIERS or key in ("repair_of", "attempt_id"):
+        return value if isinstance(value, str) and IDENTIFIER_RE.fullmatch(value) else None
+    if key in EVIDENCE_DIGESTS:
+        return value if isinstance(value, str) and DIGEST_RE.fullmatch(value) else None
+    if key in EVIDENCE_ENUMS:
+        return value if isinstance(value, str) and value in EVIDENCE_ENUMS[key] else None
+    if key == "actor_origin":
+        return value if isinstance(value, str) and value in ACTOR_ORIGINS else None
+    return None
+
+
+def _merge_lineage(connection: sqlite3.Connection, event_id: str, record: dict[str, Any]) -> None:
+    """Add allowlisted lineage and evidence keys an earlier delivery lacked; never replace a stored value."""
+
+    lineage = {key: record[key] for key in ENRICHMENT_FIELDS if record.get(key) is not None}
     if not lineage:
         return
     stored_row = connection.execute("SELECT producer, kind, record_json FROM outcome_events WHERE event_id=?", (event_id,)).fetchone()
@@ -259,6 +317,35 @@ def _merge_lineage(connection: sqlite3.Connection, event_id: str, record: dict[s
     missing = {key: value for key, value in lineage.items() if key not in stored}
     if missing:
         connection.execute("UPDATE outcome_events SET record_json=? WHERE event_id=?", (json.dumps({**stored, **missing}, sort_keys=True, separators=(",", ":")), event_id))
+
+
+def _event_conflict(connection: sqlite3.Connection, event_id: str, record: dict[str, Any], at: str) -> str | None:
+    """Why a redelivered ``event_id`` is not the stored evidence, or None when it is compatible.
+
+    The stored receipt always stays. Compatible means the same producer, kind, outcome, event time and evidence
+    digest, and no enrichment field naming a different value than the stored one.
+    """
+
+    stored_row = connection.execute("SELECT at, record_json FROM outcome_events WHERE event_id=?", (event_id,)).fetchone()
+    if stored_row is None:
+        return None
+    stored = json.loads(stored_row[1])
+    if any(stored.get(key) != record.get(key) for key in EVENT_IDENTITY) or stored_row[0] != at:
+        return "incompatible_evidence"
+    if any(key in stored and record.get(key) is not None and stored[key] != record[key] for key in ENRICHMENT_FIELDS):
+        return "enrichment_value_differs"
+    return None
+
+
+def _record_conflict(connection: sqlite3.Connection, root_id: str, event_id: str, record: dict[str, Any], reason: str, observed_at: str) -> bool:
+    """Keep one content-free row per distinct conflicting delivery; True only the first time it is seen."""
+
+    connection.execute(CONFLICT_SCHEMA)
+    incoming = hashlib.sha256(json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    before = connection.total_changes
+    connection.execute("INSERT OR IGNORE INTO outcome_event_conflicts VALUES(?,?,?,?,?,?,?)",
+                       (event_id, incoming, root_id, str(record.get("producer")), str(record.get("kind")), reason, observed_at))
+    return connection.total_changes > before
 
 
 def _usage_row(file_id: str, record: dict[str, Any]) -> tuple[Any, ...] | None:
@@ -398,7 +485,13 @@ def ingest_receipt_root(connection: sqlite3.Connection, root: dict[str, Any], no
                 added = connection.total_changes - before
                 ingested += added
                 if not added:
-                    _merge_lineage(connection, row[0], json.loads(row[19]))
+                    incoming = json.loads(row[19])
+                    conflict = _event_conflict(connection, row[0], incoming, row[7])
+                    if conflict is None:
+                        _merge_lineage(connection, row[0], incoming)
+                    elif _record_conflict(connection, root["root_id"], row[0], incoming, conflict, observed_at):
+                        rejected += 1
+                        rejections["event_id_conflict"] = rejections.get("event_id_conflict", 0) + 1
             connection.execute(
                 "INSERT INTO receipt_cursors(root_id,relative_path,offset,tail_sha256,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(root_id,relative_path) DO UPDATE SET offset=excluded.offset, tail_sha256=excluded.tail_sha256, updated_at=excluded.updated_at",
                 (root["root_id"], relative, consumed, tail_digest, observed_at),
@@ -541,4 +634,4 @@ def _public_rows(connection: sqlite3.Connection, economics: Any, outcome_quality
     return public, local
 
 
-__all__ = ["ENVIRONMENTS", "KINDS", "MIGRATION_2", "RECEIPT_INTERFACE", "configured_receipt_roots", "ingest_receipt_root", "ingest_receipt_roots", "normalize_environment", "public_rows"]
+__all__ = ["ENRICHMENT_FIELDS", "ENVIRONMENTS", "EVIDENCE_ENUMS", "EVIDENCE_FIELDS", "KINDS", "MIGRATION_2", "RECEIPT_INTERFACE", "configured_receipt_roots", "ingest_receipt_root", "ingest_receipt_roots", "normalize_environment", "public_rows"]

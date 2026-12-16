@@ -819,5 +819,320 @@ class FeedbackRequestTests(FeedbackCase):
         self.assertIn("oa-1.2.3", text)
 
 
+
+# --------------------------------------------------------------------------- AT02 request lineage
+OTHER_PRODUCER = "other-agent"
+
+
+def digest(label: str) -> str:
+    return hashlib.sha256(label.encode()).hexdigest()
+
+
+class RequestLineageCase(FeedbackCase):
+    """Every fixture is synthetic and goes through the real receipt path into an isolated temporary store."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.other = self.root / "other-receipts"
+        self.config["observatory"]["receipt_roots"].append(
+            {"root_id": "other_outcomes", "producer": OTHER_PRODUCER, "environment": "personal", "path": str(self.other)})
+        self.day = self.window_start + dt.timedelta(days=10)
+
+    def ev(self, kind: str, outcome_id: str, at: dt.datetime, **extra) -> dict:
+        return receipt(self.next_seq(), kind, outcome_id, at=zulu(at), outcome_kind="implementation", **extra)
+
+    def emit_other(self, rows: list[dict]) -> None:
+        self.batches += 1
+        write(self.other / f"batch-{self.batches:03d}.jsonl", [{**row, "producer": OTHER_PRODUCER} for row in rows])
+        outcomes.ingest_receipt_roots(self.store, self.config, self.now)
+
+    def lineage(self, request: dict | None = None, **kwargs) -> dict:
+        view = self.read(request, **kwargs)
+        self.assertIn("request_lineage", view, "the feedback read has no request lineage")
+        return view["request_lineage"]
+
+    def fan_out(self, t0: dt.datetime) -> list[dict]:
+        """One manual request: two parent attempts (the first dispatch uncertain), one delegated child, a duplicate acknowledgment."""
+        return [
+            self.ev("outcome.started", "req-parent", t0, parent_intent_id="intent-r", request_origin="manual", attempt_id="att-1"),
+            self.ev("human.intervention", "req-parent", t0 + dt.timedelta(minutes=1), command_id="cmd-go", action="begin",
+                    actor_origin="human-authenticated", parent_intent_id="intent-r"),
+            self.ev("session.bound", "req-parent", t0 + dt.timedelta(minutes=2), attempt_id="att-1", vendor="openai", native_session_id="sess-1"),
+            self.ev("publication.result", "req-parent", t0 + dt.timedelta(minutes=10), attempt_id="att-1", status="unknown",
+                    effect_id="eff-first", effect_kind="push", destination_digest=digest("target-1")),
+            self.ev("session.bound", "req-parent", t0 + dt.timedelta(minutes=20), attempt_id="att-2", vendor="openai", native_session_id="sess-2"),
+            self.ev("outcome.started", "req-child", t0 + dt.timedelta(minutes=21), parent_intent_id="intent-r", parent_outcome_id="req-parent",
+                    child_kind="delegated", request_origin="automation", attempt_id="att-c1"),
+            self.ev("human.intervention", "req-child", t0 + dt.timedelta(minutes=21), command_id="cmd-admit", action="admit",
+                    actor_origin="coordinator", parent_intent_id="intent-r"),
+            self.ev("publication.result", "req-parent", t0 + dt.timedelta(minutes=30), attempt_id="att-2", status="succeeded",
+                    effect_id="eff-second", effect_kind="push", destination_digest=digest("target-1")),
+            # The same effect acknowledged a second time by a different receipt.
+            self.ev("publication.result", "req-parent", t0 + dt.timedelta(minutes=31), attempt_id="att-2", status="succeeded",
+                    effect_id="eff-second", effect_kind="push", destination_digest=digest("target-1")),
+            timing(self.next_seq(), "req-parent", t0, t0 + dt.timedelta(minutes=40), "verified"),
+        ]
+
+
+class RequestLineageCountTests(RequestLineageCase):
+    def test_fan_out_retry_and_a_duplicate_acknowledgment_count_one_request(self) -> None:
+        self.emit(self.fan_out(self.day))
+        view = self.read()
+        # The earlier reads count two first-seen outcomes for what is one original request.
+        self.assertEqual(view["first_seen_outcomes"]["eligible"], 2)
+        lineage = view["request_lineage"]
+        self.assertEqual(lineage["status"], "observed")
+        ids = lineage["identities"]
+        self.assertEqual(ids["requests"], 1)
+        self.assertEqual((ids["root_outcomes"], ids["child_outcomes"], ids["repair_outcomes"]), (1, 1, 0))
+        self.assertEqual((ids["attempts"], ids["retries"], ids["child_attempts"]), (2, 1, 1))
+        self.assertEqual((ids["intents"], ids["commands"]), (1, 2))
+        effects = lineage["effects"]
+        self.assertEqual((effects["effects"], effects["receipts"], effects["repeated_acknowledgments"]), (2, 3, 1))
+        self.assertEqual((effects["proven"], effects["uncertain"], effects["failed"], effects["contradictory"]), (1, 1, 0, 0))
+        self.assertEqual((effects["targets"], effects["targets_with_multiple_effects"]), (1, 1))
+        delivery = lineage["delivery"]
+        self.assertEqual((delivery["requests_with_verified_delivery"], delivery["verified_delivered_outcomes"]), (1, 1))
+        self.assertEqual(lineage["origin"]["by_origin"], {"manual": 1, "automation": 0, "scheduled-promotion": 0, "unknown": 0})
+        row = lineage["detail"][0]
+        self.assertEqual((row["request_id"], row["producer"], row["root_outcomes"], row["child_outcomes"], row["attempts"]),
+                         ("intent-r", "obsidian-agent", 1, 1, 2))
+        self.assertEqual(lineage["outcomes_without_request"]["total"], 0)
+        self.assertEqual(lineage["truncation"], {"total": 1, "shown": 1, "omitted": 0, "limit": 100,
+                                                 "order": "anchor_at descending, then producer and request_id ascending"})
+
+    def test_two_real_effects_on_one_target_stay_two(self) -> None:
+        t0 = self.day
+        self.emit([
+            self.ev("outcome.started", "two-effects", t0, parent_intent_id="intent-two"),
+            self.ev("update.result", "two-effects", t0 + dt.timedelta(minutes=5), status="applied", effect_id="eff-a", destination_digest=digest("shared")),
+            self.ev("update.result", "two-effects", t0 + dt.timedelta(minutes=6), status="applied", effect_id="eff-b", destination_digest=digest("shared")),
+        ])
+        effects = self.lineage()["effects"]
+        self.assertEqual((effects["effects"], effects["proven"], effects["repeated_acknowledgments"]), (2, 2, 0))
+        self.assertEqual((effects["targets"], effects["targets_with_multiple_effects"], effects["effects_on_shared_targets"]), (1, 1, 2))
+
+    def test_an_uncertain_dispatch_is_never_proven_and_a_conflict_stays_visible(self) -> None:
+        t0 = self.day
+        self.emit([
+            self.ev("outcome.started", "uncertain", t0, parent_intent_id="intent-u"),
+            self.ev("publication.result", "uncertain", t0 + dt.timedelta(minutes=1), status="unknown", effect_id="eff-u"),
+            self.ev("publication.result", "uncertain", t0 + dt.timedelta(minutes=2), status="succeeded", effect_id="eff-x"),
+            self.ev("publication.result", "uncertain", t0 + dt.timedelta(minutes=3), status="failed", effect_id="eff-x"),
+        ])
+        lineage = self.lineage()
+        effects = lineage["effects"]
+        self.assertEqual((effects["proven"], effects["uncertain"], effects["contradictory"], effects["effects_without_target"]), (0, 1, 1, 2))
+        self.assertEqual(lineage["gaps"]["by_reason"]["contradictory_effect"], 1)
+
+    def test_the_same_outcome_id_in_two_producers_is_two_outcomes(self) -> None:
+        t0 = self.day
+        self.emit([self.ev("outcome.started", "oc-same", t0, parent_intent_id="intent-same")])
+        self.emit_other([self.ev("outcome.started", "oc-same", t0 + dt.timedelta(minutes=1), parent_intent_id="intent-same")])
+        lineage = self.lineage()
+        self.assertEqual((lineage["identities"]["requests"], lineage["identities"]["root_outcomes"]), (2, 2))
+        self.assertEqual(sorted(row["producer"] for row in lineage["detail"]), ["obsidian-agent", OTHER_PRODUCER])
+
+    def test_fork_and_resume_add_no_request_or_attempt(self) -> None:
+        t0 = self.day
+        self.emit([
+            self.ev("outcome.started", "forked-from", t0, parent_intent_id="intent-f", attempt_id="att-f"),
+            self.ev("session.bound", "forked-from", t0 + dt.timedelta(minutes=1), attempt_id="att-f", vendor="anthropic", native_session_id="s-1"),
+            self.ev("session.bound", "forked-from", t0 + dt.timedelta(hours=3), attempt_id="att-f", vendor="anthropic", native_session_id="s-2"),
+            self.ev("outcome.started", "fork", t0 + dt.timedelta(hours=4), parent_outcome_id="forked-from", child_kind="fork"),
+        ])
+        ids = self.lineage()["identities"]
+        self.assertEqual((ids["requests"], ids["attempts"], ids["retries"], ids["resumed_attempts"]), (1, 1, 0, 1))
+        self.assertEqual((ids["child_outcomes"], ids["fork_outcomes"]), (1, 1))
+
+    def test_a_replay_in_a_different_order_gives_the_same_lineage(self) -> None:
+        rows = self.fan_out(self.day)
+        self.emit(rows)
+        first = self.lineage()
+        other = observatory.connect_store(self.root / "replay" / "observatory.sqlite3")
+        try:
+            replay = self.root / "replay-receipts"
+            for index, chunk in enumerate((rows[6:], list(reversed(rows[:6])), rows[3:5])):
+                write(replay / f"part-{index}.jsonl", chunk)
+            config = {"observatory": {"receipt_roots": [{"root_id": "oa_outcomes", "producer": "obsidian-agent", "environment": "personal", "path": str(replay)}]}}
+            outcomes.ingest_receipt_roots(other, config, self.now)
+            other.execute("INSERT INTO runs(started_at, finished_at, mode, status, semantic_digest) VALUES(?,?,?,?,?)",
+                          (zulu(self.now - dt.timedelta(minutes=6)), zulu(self.now - dt.timedelta(minutes=5)), "incremental", "success", "d" * 64))
+            other.commit()
+            with outcome_quality.read_scope(other):
+                second = outcome_quality.feedback_view(other, {"version": 1}, now=self.now)["request_lineage"]
+        finally:
+            other.close()
+        self.assertEqual(second, first)
+
+    def test_a_repair_that_crosses_local_midnight_stays_with_its_request(self) -> None:
+        day = self.today - dt.timedelta(days=5)
+        late = local_start(day + dt.timedelta(days=1)) - dt.timedelta(minutes=20)
+        early = local_start(day + dt.timedelta(days=1)) + dt.timedelta(minutes=10)
+        self.emit([
+            self.ev("outcome.started", "broken", late, parent_intent_id="intent-m"),
+            timing(self.next_seq(), "broken", late, late + dt.timedelta(minutes=5), "failed"),
+            self.ev("outcome.started", "repair", early, repair_of="broken"),
+            timing(self.next_seq(), "repair", early, early + dt.timedelta(minutes=30), "verified"),
+        ])
+        # The window holds only the original's local date; the repair's edge is still inside the cutoff.
+        lineage = self.lineage({"start": day.isoformat(), "end": (day + dt.timedelta(days=1)).isoformat()})
+        ids = lineage["identities"]
+        self.assertEqual((ids["requests"], ids["root_outcomes"], ids["repair_outcomes"]), (1, 1, 1))
+        self.assertEqual(lineage["delivery"]["verified_delivered_outcomes"], 1)
+        self.assertEqual(lineage["detail"][0]["local_date"], day.isoformat())
+
+
+class RequestLineageGapTests(RequestLineageCase):
+    def test_two_requests_in_one_session_are_not_merged(self) -> None:
+        t0 = self.day
+        self.emit([
+            self.ev("outcome.started", "first", t0, parent_intent_id="intent-1", vendor="anthropic", native_session_id="shared-session"),
+            self.ev("outcome.started", "second", t0 + dt.timedelta(minutes=3), parent_intent_id="intent-2", vendor="anthropic", native_session_id="shared-session"),
+        ])
+        self.assertEqual(self.lineage()["identities"]["requests"], 2)
+
+    def test_an_orphan_gets_no_invented_parent_and_a_cycle_does_not_recurse(self) -> None:
+        t0 = self.day
+        self.emit([
+            self.ev("outcome.started", "legacy", t0),
+            self.ev("outcome.started", "orphan", t0, parent_outcome_id="never-seen"),
+            self.ev("outcome.started", "loop-a", t0, parent_outcome_id="loop-b"),
+            self.ev("outcome.started", "loop-b", t0, parent_outcome_id="loop-a"),
+            self.ev("outcome.started", "self", t0, repair_of="self"),
+        ])
+        lineage = self.lineage()
+        self.assertEqual(lineage["identities"]["requests"], 0)
+        missing = lineage["outcomes_without_request"]
+        self.assertEqual(missing["by_reason"], {"cyclic_link": 3, "no_request_link": 1, "unresolved_link": 1})
+        self.assertEqual(missing["total"], 5)
+        self.assertEqual(lineage["gaps"]["by_reason"]["cyclic_link"], 3)
+
+    def test_contradictory_request_links_stay_unknown(self) -> None:
+        t0 = self.day
+        self.emit([
+            self.ev("outcome.started", "twice", t0, parent_intent_id="intent-a"),
+            self.ev("outcome.started", "twice", t0 + dt.timedelta(minutes=1), parent_intent_id="intent-b"),
+            self.ev("outcome.started", "anchor", t0, parent_intent_id="intent-c"),
+            self.ev("outcome.started", "child", t0 + dt.timedelta(minutes=2), parent_intent_id="intent-d", parent_outcome_id="anchor"),
+        ])
+        lineage = self.lineage()
+        self.assertEqual(lineage["outcomes_without_request"]["by_reason"], {"contradictory_request": 1})
+        self.assertEqual(lineage["gaps"]["by_reason"]["contradictory_parent_request"], 1)
+        # The child keeps its own direct request link; the contradictory parent edge is a gap, not a merge.
+        self.assertEqual(lineage["identities"]["requests"], 2)
+
+    def test_origin_separates_automation_scheduled_manual_and_unknown(self) -> None:
+        t0 = self.day
+        self.emit([
+            self.ev("outcome.started", "auto", t0, parent_intent_id="i-auto", request_origin="automation"),
+            self.ev("outcome.started", "promo", t0, parent_intent_id="i-promo", request_origin="scheduled-promotion"),
+            self.ev("outcome.started", "manual", t0, parent_intent_id="i-manual", request_origin="manual"),
+            self.ev("human.intervention", "manual", t0, command_id="cmd-1", action="begin", actor_origin="human-authenticated", parent_intent_id="i-manual"),
+            # A command parent alone does not authenticate a human.
+            self.ev("outcome.started", "claimed", t0, parent_intent_id="i-claimed", request_origin="manual"),
+            self.ev("human.intervention", "claimed", t0, command_id="cmd-2", action="begin", parent_intent_id="i-claimed"),
+            self.ev("outcome.started", "silent", t0, parent_intent_id="i-silent"),
+        ])
+        origin = self.lineage()["origin"]
+        self.assertEqual(origin["by_origin"], {"manual": 1, "automation": 1, "scheduled-promotion": 1, "unknown": 2})
+        self.assertEqual(origin["unknown_by_reason"], {"manual_not_authenticated": 1, "not_declared": 1})
+
+    def test_a_late_receipt_resolves_its_orphan_exactly_once_in_a_later_generation(self) -> None:
+        t0 = self.day
+        parent = self.ev("outcome.started", "late-parent", t0, parent_intent_id="intent-late")
+        child = self.ev("outcome.started", "early-child", t0 + dt.timedelta(minutes=5), parent_outcome_id="late-parent")
+        self.emit([child])
+        before = self.lineage()
+        self.assertEqual((before["identities"]["requests"], before["outcomes_without_request"]["by_reason"]), (0, {"unresolved_link": 1}))
+        self.emit([parent])
+        self.record_run("success", self.now)
+        after = self.lineage()
+        self.assertEqual((after["identities"]["requests"], after["identities"]["child_outcomes"], after["outcomes_without_request"]["total"]), (1, 1, 0))
+        self.assertNotEqual(after["requests_digest"], before["requests_digest"])
+        # Re-importing everything changes nothing.
+        self.emit([parent, child])
+        self.assertEqual(self.lineage(), after)
+        # An earlier cutoff still shows the earlier answer: the late parent is timed before it, so it is included by event time.
+        self.assertEqual(self.lineage({"as_of": zulu(t0 + dt.timedelta(minutes=1))})["identities"]["requests"], 1)
+
+    def test_optional_evidence_coverage_counts_only_valid_values(self) -> None:
+        t0 = self.day
+        self.emit([
+            self.ev("outcome.started", "rich", t0, parent_intent_id="intent-rich", channel="voice", result_version="v-2",
+                    observed_use="used", benefit="stated", upstream_outcome_id="research-1", upstream_result_version="v-1", use_id="use-1"),
+            self.ev("human.intervention", "rich", t0, command_id="cmd-r", intervention_category="correction", stopped_interval_id="interval-9"),
+            self.ev("outcome.started", "poor", t0, parent_intent_id="intent-poor", channel="telepathy", observed_use={"free": "map"}, benefit="it was great"),
+        ])
+        lineage = self.lineage()
+        coverage = lineage["optional_evidence"]
+        self.assertEqual(coverage["receipts_with"]["channel"], 1)
+        self.assertEqual(coverage["receipts_with"]["observed_use"], 1)
+        self.assertEqual(coverage["receipts_with"]["intervention_category"], 1)
+        self.assertEqual(coverage["receipts_with"]["stopped_interval_id"], 1)
+        self.assertEqual(coverage["receipts_with"]["upstream_outcome_id"], 1)
+        self.assertEqual(lineage["identities"]["requests"], 2)  # the invalid optional values never rejected the receipt
+        self.assertNotIn("telepathy", json.dumps(lineage))
+        self.assertNotIn("it was great", json.dumps(lineage))
+
+
+class RequestLineageIngestionTests(RequestLineageCase):
+    def test_an_event_id_collision_with_incompatible_evidence_is_a_conflict_and_keeps_the_original(self) -> None:
+        original = self.ev("outcome.started", "kept", self.day, parent_intent_id="intent-kept")
+        self.emit([original])
+        clash = {**original, "outcome_id": "intruder", "evidence_digest": digest("other evidence")}
+        self.emit([clash])
+        stored = json.loads(self.store.execute("SELECT record_json FROM outcome_events WHERE event_id=?", (original["event_id"],)).fetchone()[0])
+        self.assertEqual(stored["outcome_id"], "kept")
+        root = self.store.execute("SELECT events_rejected, detail_code FROM receipt_roots WHERE root_id='oa_outcomes'").fetchone()
+        self.assertEqual(root[0], 1)
+        self.assertIn("event_id_conflict:1", root[1])
+        lineage = self.lineage()
+        self.assertEqual(lineage["gaps"]["event_id_conflicts"], 1)
+        self.assertEqual(lineage["identities"]["requests"], 1)
+        # Re-import is idempotent: the conflict is reported once.
+        self.emit([clash, original])
+        self.assertEqual(self.store.execute("SELECT events_rejected FROM receipt_roots WHERE root_id='oa_outcomes'").fetchone()[0], 1)
+        self.assertEqual(self.lineage()["gaps"]["event_id_conflicts"], 1)
+
+    def test_compatible_enrichment_is_kept_and_never_replaces_a_value(self) -> None:
+        plain = self.ev("outcome.started", "enriched", self.day)
+        self.emit([plain])
+        self.assertEqual(self.lineage()["identities"]["requests"], 0)
+        self.emit([{**plain, "parent_intent_id": "intent-e", "channel": "text"}])
+        stored = json.loads(self.store.execute("SELECT record_json FROM outcome_events WHERE event_id=?", (plain["event_id"],)).fetchone()[0])
+        self.assertEqual((stored["parent_intent_id"], stored["channel"]), ("intent-e", "text"))
+        self.assertEqual(self.lineage()["identities"]["requests"], 1)
+        self.assertEqual(self.lineage()["gaps"]["event_id_conflicts"], 0)
+        # A redelivery naming another value for a stored field is a conflict; the stored value stays.
+        self.emit([{**plain, "parent_intent_id": "intent-other"}])
+        stored = json.loads(self.store.execute("SELECT record_json FROM outcome_events WHERE event_id=?", (plain["event_id"],)).fetchone()[0])
+        self.assertEqual(stored["parent_intent_id"], "intent-e")
+        self.assertEqual(self.lineage()["gaps"]["event_id_conflicts"], 1)
+
+    def test_historical_gaps_restart_and_idempotent_reimport_keep_the_counts(self) -> None:
+        rows = self.fan_out(self.day) + [self.ev("outcome.started", "historical", self.day)]
+        write(self.receipts / "torn.jsonl", rows[:4], extra_lines=json.dumps(rows[4])[:40])  # interrupted mid-line
+        outcomes.ingest_receipt_roots(self.store, self.config, self.now)
+        write(self.receipts / "torn.jsonl", rows)  # the producer finishes the file after the restart
+        outcomes.ingest_receipt_roots(self.store, self.config, self.now)
+        once = self.lineage()
+        self.assertEqual(once["outcomes_without_request"]["by_reason"], {"no_request_link": 1})
+        count = self.store.execute("SELECT count(*) FROM outcome_events").fetchone()[0]
+        for _ in range(2):
+            write(self.receipts / "copy.jsonl", rows)
+            outcomes.ingest_receipt_roots(self.store, self.config, self.now)
+        self.assertEqual(self.store.execute("SELECT count(*) FROM outcome_events").fetchone()[0], count)
+        self.assertEqual(self.lineage(), once)
+        self.assertEqual(self.store.execute("SELECT events_rejected FROM receipt_roots WHERE root_id='oa_outcomes'").fetchone()[0], 0)
+
+    def test_the_lineage_stays_private_and_out_of_public_rows(self) -> None:
+        self.emit(self.fan_out(self.day))
+        public, _local = outcomes.public_rows(self.store)
+        text = json.dumps(public)
+        for private in ("intent-r", "req-child", "eff-second", "att-c1", digest("target-1"), "delegated"):
+            self.assertNotIn(private, text)
+
+
 if __name__ == "__main__":
     unittest.main()

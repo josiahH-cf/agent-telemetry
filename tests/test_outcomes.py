@@ -418,6 +418,55 @@ class OutcomeReceiptTests(unittest.TestCase):
         schema = json.loads((Path(__file__).resolve().parents[1] / "data/schema/outcomes.schema.json").read_text())
         self.assertEqual([error for row in public for error in observatory.validate_record(row, schema)], [])
 
+    def test_optional_request_evidence_is_typed_and_bounded_and_never_rejects_a_legacy_receipt(self) -> None:
+        """AT02: optional evidence for later features keeps only documented enums, digests and bounded identifiers."""
+        good = {"parent_outcome_id": "oc-parent", "child_kind": "delegated", "request_origin": "scheduled-promotion", "channel": "dictation",
+                "intervention_category": "manual-transfer", "stopped_interval_id": "interval-1", "result_version": "v.2",
+                "observed_use": "not-used", "benefit": "not-stated", "upstream_outcome_id": "oc-research", "upstream_result_version": "r-7",
+                "use_id": "use:1", "effect_id": "eff-1", "effect_kind": "push", "destination_digest": "d" * 64}
+        bad = {"parent_outcome_id": "has spaces", "child_kind": "clone", "request_origin": "human", "channel": "Voice",
+               "intervention_category": "correction because it was wrong", "stopped_interval_id": "x" * 200, "result_version": ["v1"],
+               "observed_use": {"used": True}, "benefit": 5, "upstream_outcome_id": "", "upstream_result_version": None,
+               "use_id": "not an id!", "effect_id": "eff 1", "effect_kind": {"k": "v"}, "destination_digest": "D" * 64,
+               "workflow_kind": "implementation", "free_text": "PRIVATE_PROSE"}
+        write(self.receipts / "a.jsonl", [receipt(1, "outcome.started", "oc-good", **good), receipt(2, "publication.result", "oc-bad", status="succeeded", **bad),
+                                          receipt(3, "outcome.started", "oc-legacy")])
+        result = outcomes.ingest_receipt_roots(self.store, self.config, NOW)[0]
+        self.assertEqual((result["status"], result["ingested"], result["rejected"]), ("ok", 3, 0))
+        stored = {r[0]: json.loads(r[1]) for r in self.store.execute("SELECT outcome_id, record_json FROM outcome_events")}
+        self.assertEqual({key: stored["oc-good"][key] for key in good}, good)
+        # Every invalid optional value is dropped (unknown); AT03 owns workflow_kind, so it is not admitted here.
+        self.assertEqual(set(bad) & set(stored["oc-bad"]), set())
+        self.assertEqual(stored["oc-bad"]["status"], "succeeded")
+        self.assertNotIn("PRIVATE_PROSE", json.dumps(stored))
+        self.assertTrue(set(outcomes.EVIDENCE_FIELDS) <= set(outcomes.ENRICHMENT_FIELDS))
+        public, _local = outcomes.public_rows(self.store)
+        text = json.dumps(public)
+        for private in ("oc-parent", "interval-1", "oc-research", "use:1", "eff-1", "d" * 64, "scheduled-promotion", "dictation"):
+            self.assertNotIn(private, text)
+        schema = json.loads((Path(__file__).resolve().parents[1] / "data/schema/outcomes.schema.json").read_text())
+        self.assertEqual([error for row in public for error in observatory.validate_record(row, schema)], [])
+
+    def test_a_reader_treats_a_stored_value_from_before_validation_as_absent(self) -> None:
+        for key, value, kept in (("effect_id", "eff 1", None), ("destination_digest", "not-hex", None), ("child_kind", "fork", "fork"),
+                                 ("repair_of", {"x": 1}, None), ("parent_intent_id", "intent-1", "intent-1"), ("workflow_kind", "research", None)):
+            with self.subTest(key=key):
+                self.assertEqual(outcomes.evidence_value(key, value), kept)
+
+    def test_an_event_id_collision_across_producers_keeps_the_first_and_is_named(self) -> None:
+        other = self.root / "other"
+        self.config["observatory"]["receipt_roots"].append({"root_id": "other_root", "producer": "other-agent", "environment": "personal", "path": str(other)})
+        first = receipt(1, "outcome.started", "oc-first")
+        write(self.receipts / "a.jsonl", [first])
+        write(other / "a.jsonl", [{**first, "producer": "other-agent"}])
+        results = {row["root_id"]: row for row in outcomes.ingest_receipt_roots(self.store, self.config, NOW)}
+        self.assertEqual(results["other_root"]["rejections"], {"event_id_conflict": 1})
+        self.assertEqual([tuple(r) for r in self.store.execute("SELECT producer FROM outcome_events")], [("obsidian-agent",)])
+        conflict = [tuple(r) for r in self.store.execute("SELECT event_id, root_id, producer, reason FROM outcome_event_conflicts")]
+        self.assertEqual(conflict, [(first["event_id"], "other_root", "other-agent", "incompatible_evidence")])
+        again = {row["root_id"]: row for row in outcomes.ingest_receipt_roots(self.store, self.config, NOW + dt.timedelta(minutes=1))}
+        self.assertEqual(again["other_root"]["rejected"], 0)
+
 
 class ConsumerBoundaryTests(unittest.TestCase):
     def test_consumer_view_reports_publication_and_collection_health_additively(self) -> None:
