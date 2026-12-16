@@ -7,6 +7,7 @@ An exact session join is insufficient to divide a shared session's lifetime cost
 from __future__ import annotations
 
 import json
+import re
 import hashlib
 import secrets
 from collections import Counter, defaultdict
@@ -1768,6 +1769,7 @@ def feedback_view(connection, request, *, now=None):
         boundaries['collection'] = {'status': 'unavailable'}
         boundaries['oa_join'] = {'status': 'unavailable'}
         view['request_lineage'] = None
+        view['workflow_comparison'] = None
         return view
     found = _feedback_population(connection, parsed)
     filters = parsed['filters']
@@ -1837,6 +1839,7 @@ def feedback_view(connection, request, *, now=None):
                              'starts_with_delivery_evidence': sum(starts_by_status[key] for key in FEEDBACK_OBSERVED),
                              'detail': 'ingested starts whose owner timing or exact OA Run proof is absent or conflicting at as_of'}
     view['request_lineage'] = request_lineage_view(connection, parsed)
+    view['workflow_comparison'] = workflow_comparison_view(connection, parsed)
     ordered = sorted(first, key=lambda item: (-item['first_at'].timestamp(), item['outcome_id']))
     view['detail'] = [_feedback_detail_row(item, zone) for item in ordered[:parsed['detail_limit']]]
     view['truncation'] = {'total': len(first), 'shown': len(view['detail']), 'omitted': len(first) - len(view['detail']),
@@ -1865,6 +1868,15 @@ def _effect_class(status):
     return 'confirmed' if status in EFFECT_CONFIRMED else 'failed' if status in EFFECT_FAILED else 'uncertain'
 
 
+# Stands in for a declared value that is not text (a list, map or number): it matches no bounded pattern, so it reads as
+# declared_invalid and is never echoed.
+_NOT_TEXT = '\x00not-text'
+
+
+def _declared_text(value):
+    return value if isinstance(value, str) else _NOT_TEXT
+
+
 def _lineage_outcomes(connection, as_of):
     """Each (producer, outcome) visible at as_of with the structured links and identities its receipts carry."""
     value = outcomes.evidence_value
@@ -1880,7 +1892,10 @@ def _lineage_outcomes(connection, as_of):
                 'key': key, 'first_at': at, 'start_intents': set(), 'first_intent': None, 'intents': set(), 'links': {}, 'child_kinds': set(),
                 'attempts': set(), 'attempt_sessions': defaultdict(set), 'commands': set(), 'authenticated': set(), 'origins': set(),
                 'effects': defaultdict(list), 'results': set(), 'reviews': set(), 'environments': set(), 'projects': set(),
-                'workflows': set(), 'evidence': Counter(), 'receipts': 0}
+                'workflows': set(), 'evidence': Counter(), 'receipts': 0,
+                # AT03 classification facts: declared by the producer's receipts, never inferred.
+                'workflow_kinds': set(), 'workflow_kind_invalid': 0, 'definitions': set(), 'clients': set(), 'vendors': set(),
+                'hosts': set(), 'channels': set(), 'start_models': set(), 'start_efforts': set(), 'sessions': set()}
         item['receipts'] += 1
         item['first_at'] = min(item['first_at'], at)
         kind, get = r.get('kind'), r.get
@@ -1920,7 +1935,30 @@ def _lineage_outcomes(connection, as_of):
         if get('project_id'):
             item['projects'].add(get('project_id'))
         if get('workflow_identity') is not None:
-            item['workflows'].add(get('workflow_identity'))
+            # A non-text definition can match no identifier filter; it is kept only as an invalid, never-echoed marker.
+            if isinstance(get('workflow_identity'), str):
+                item['workflows'].add(get('workflow_identity'))
+            item['definitions'].add(_declared_text(get('workflow_identity')))
+        kind_value = value('workflow_kind', get('workflow_kind'))
+        if kind_value:
+            item['workflow_kinds'].add(kind_value)
+        elif get('workflow_kind_status') == outcomes.WORKFLOW_KIND_INVALID:
+            item['workflow_kind_invalid'] += 1
+        if get('client') is not None:
+            item['clients'].add(_declared_text(get('client')))
+        if get('vendor') is not None:
+            item['vendors'].add(get('vendor'))
+            if get('native_session_id') is not None:
+                item['sessions'].add((str(get('vendor')), str(get('native_session_id'))))
+        if get('host_os') is not None:
+            item['hosts'].add(get('host_os'))
+        if get('channel') is not None:
+            item['channels'].add(get('channel'))
+        if kind == 'outcome.started':
+            if get('model') is not None:
+                item['start_models'].add(_declared_text(get('model')))
+            if get('effort') is not None:
+                item['start_efforts'].add(_declared_text(get('effort')))
         for field in outcomes.EVIDENCE_FIELDS:
             if field not in ('parent_outcome_id', 'child_kind', 'request_origin', 'effect_id', 'destination_digest') and value(field, get(field)) is not None:
                 item['evidence'][field] += 1
@@ -1991,39 +2029,59 @@ def _request_role(key, item, found, decided):
     return 'root', contradicts
 
 
-def request_lineage_view(connection, parsed, *, performance=None):
-    """AT02: one row per original request, its outcomes, attempts, effects, delivery and origin, with explicit gaps."""
-    as_of, zone, start_at, end_at, filters = parsed['as_of'], parsed['zone'], parsed['start_at'], parsed['end_at'], parsed['filters']
-    performance = performance if performance is not None else performance_rows(connection, as_of)
-    found = _lineage_outcomes(connection, as_of)
-    decided = _resolve_requests(found)
-    excluded_reason = lambda item: _feedback_excluded({'project_ids': item['projects'], 'workflows': item['workflows']}, filters)
+def _lineage_excluded(item, filters):
+    return _feedback_excluded({'project_ids': item['projects'], 'workflows': item['workflows']}, filters)
+
+
+def _lineage_requests(found, decided, start_at, end_at, filters):
+    """(members, population, eligible [(request, keys, anchor)], excluded-by-reason): the one request population every
+    request-level view (AT02 lineage, AT03 comparison) uses, so their totals are the same set."""
     members = defaultdict(list)
     for key, (request, _gap) in decided.items():
         if request is not None:
             members[request].append(key)
+    population, eligible, excluded = 0, [], Counter()
+    for request, keys in members.items():
+        anchor = min(found[key]['first_at'] for key in keys)
+        if not start_at <= anchor < end_at:
+            continue
+        population += 1
+        reasons = [_lineage_excluded(found[key], filters) for key in keys]
+        if all(reasons):
+            excluded[reasons[0]] += 1
+            continue
+        eligible.append((request, keys, anchor))
+    return members, population, eligible, excluded
+
+
+def lineage(connection, as_of):
+    """The memoized structured-link pass and request resolution of one read at ``as_of``."""
+    def build():
+        found = _lineage_outcomes(connection, as_of)
+        return found, _resolve_requests(found)
+    return read_memo(connection, ('request_lineage', as_of), build)
+
+
+def request_lineage_view(connection, parsed, *, performance=None):
+    """AT02: one row per original request, its outcomes, attempts, effects, delivery and origin, with explicit gaps."""
+    as_of, zone, start_at, end_at, filters = parsed['as_of'], parsed['zone'], parsed['start_at'], parsed['end_at'], parsed['filters']
+    performance = performance if performance is not None else performance_rows(connection, as_of)
+    found, decided = lineage(connection, as_of)
+    excluded_reason = lambda item: _lineage_excluded(item, filters)
+    members, population, eligible, excluded = _lineage_requests(found, decided, start_at, end_at, filters)
     gaps = Counter()
     effect_owners = defaultdict(set)
     for request, keys in members.items():
         for key in keys:
             for effect in found[key]['effects']:
                 effect_owners[(key[0], effect)].add(request)
-    rows, excluded = [], Counter()
-    population = 0
+    rows = []
     totals = Counter()
     origin_counts, origin_unknown = {name: 0 for name in REQUEST_ORIGINS}, Counter()
     effect_totals, targets = Counter(), defaultdict(set)
     evidence = Counter()
     delivered_requests = 0
-    for request, keys in members.items():
-        anchor = min(found[key]['first_at'] for key in keys)
-        if not start_at <= anchor < end_at:
-            continue
-        population += 1
-        reasons = [excluded_reason(found[key]) for key in keys]
-        if all(reasons):
-            excluded[reasons[0]] += 1
-            continue
+    for request, keys, anchor in eligible:
         roles = {key: _request_role(key, found[key], found, decided) for key in keys}
         request_gaps = Counter()
         for key in keys:
@@ -2161,4 +2219,242 @@ def request_lineage_view(connection, parsed, *, performance=None):
         'detail': detail,
         'truncation': {'total': len(rows), 'shown': len(detail), 'omitted': len(rows) - len(detail), 'limit': limit,
                        'order': 'anchor_at descending, then producer and request_id ascending'},
+    }
+
+
+# --------------------------------------------------------------------------- AT03 workflow comparison
+WORKFLOW_COMPARISON_VERSION = 1
+WORKFLOW_COMPARISON_DEFINITION = 'docs/OUTCOME_ADAPTER.md#workflow-comparison-2026-12-16-at03'
+WORKFLOW_MULTIPLE = 'multiple'
+WORKFLOW_UNKNOWN = 'unknown'
+WORKFLOW_CHANNELS = ('text', 'voice', 'dictation', 'mobile', 'handoff')
+_CLIENT_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}')
+_MODEL_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}')
+_EFFORT_RE = re.compile(r'[a-z][a-z0-9_-]{0,31}')
+WORKFLOW_GROUP_KEY = ('workflow_family', 'originating_system', 'provider', 'client', 'execution_environment', 'channel')
+WORKFLOW_DIMENSIONS = {
+    'workflow_family': ('declared', 'the producer workflow_kind (workflow.id) on the request\'s root outcomes, mapped by the versioned '
+                                    'family mapping; a valid kind outside the mapping is unknown (unmapped_kind), never guessed'),
+    'originating_system': ('declared', 'the receipt producer that owns the request'),
+    'environment': ('declared', 'the receipt environment (personal or work)'),
+    'provider': ('declared', 'the receipt vendor; the provider, which is not the client'),
+    'client': ('declared', 'the receipt client the producer recorded; the client, which is not the provider'),
+    'requested_model': ('declared', 'model on the root outcomes\' outcome.started receipts: the producer\'s requested setting'),
+    'requested_effort': ('declared', 'effort on the root outcomes\' outcome.started receipts: the producer\'s requested setting'),
+    'observed_model': ('observed', 'models the provider transcripts of the request\'s bound native sessions recorded; more than one '
+                                   '(a model switch or mixed sessions) is multiple'),
+    'observed_effort': ('observed', 'effort the provider transcripts of the bound sessions recorded per turn'),
+    'observed_client': ('observed', 'client the provider transcripts of the bound sessions recorded'),
+    'host': ('declared', 'receipt host_os: where the provider process ran, never the working-directory filesystem'),
+    'execution_environment': ('derived', 'the bound sessions\' working directories (a drive-letter or UNC path ran on Windows, a POSIX '
+                                         'path on WSL); independent of the transcript folder and host'),
+    'channel': ('declared', 'explicit receipt channel evidence only (text, voice, dictation, mobile, handoff); never derived from '
+                            'host, client platform, model or prose'),
+    'folder_project': ('observed', 'the folder (working-directory registry) project of the bound sessions; ad-hoc is an unmapped folder'),
+    'oa_project': ('declared', 'the receipt project_id mapped through the explicit economics project links; an unlinked Project is '
+                               'unknown (unmapped_project) and disagreeing Projects are multiple'),
+    'project_attribution': ('derived', 'the existing outcome project attribution state (exact, correlated, shared, unattributed)'),
+}
+WORKFLOW_COMPARISON_BASIS = (
+    'One row per eligible original request from the same request population as request_lineage, so retries, delegated agents and '
+    'repairs never add a request. Every dimension partitions that population: a single value, multiple (distinct values are never '
+    'resolved by preference) or unknown with a named reason. Requested settings (receipts) and observed choices (provider '
+    'transcripts) are separate dimensions. Folder association, the OA Project overlay and the attribution state stay separate.')
+
+
+def _one(values, reason):
+    """(value, unknown reason): one distinct value, multiple, or unknown."""
+    values = set(values)
+    if not values:
+        return WORKFLOW_UNKNOWN, reason
+    if len(values) > 1:
+        return WORKFLOW_MULTIPLE, None
+    return next(iter(values)), None
+
+
+def _bounded(values, pattern):
+    """(valid values, any invalid): values outside ``pattern`` are not grouped and never echoed."""
+    valid = {value for value in values if isinstance(value, str) and pattern.fullmatch(value)}
+    return valid, len(valid) < len(values)
+
+
+def _declared(values, pattern):
+    valid, invalid = _bounded(values, pattern)
+    if not valid:
+        return WORKFLOW_UNKNOWN, 'declared_invalid' if invalid else 'not_declared'
+    return _one(valid, None)
+
+
+def _session_facts(connection, cache, session):
+    if session in cache:
+        return cache[session]
+    import consumer  # consumer imports this module; its session reader owns the folder and working-directory rules
+    vendor, session_id = session
+    # The existing restricted session reader, one session per call: folder project, execution environment and models.
+    row = consumer.sessions_view(connection, [(vendor, session_id)])[0]
+    facts = None
+    if row['status'] == 'observed':
+        models = [m for m in row.get('models') or [] if isinstance(m, str)]
+        facts = {'folder': str(row['project_id']), 'execution': row['execution_env'],
+                 'models': set(models), 'efforts': set(), 'clients': set(), 'switches': 0}
+        if observatory.has_table(connection, 'signal_sessions'):
+            for signal in connection.execute('SELECT client, models_json, model_switches FROM signal_sessions WHERE session_id=? AND vendor=?',
+                                             (session_id, vendor)):
+                if signal['client']:
+                    facts['clients'].add(str(signal['client']))
+                try:
+                    facts['models'] |= {m for m in json.loads(signal['models_json'] or '[]') if isinstance(m, str)}
+                except (TypeError, ValueError):
+                    pass
+                facts['switches'] += int(signal['model_switches'] or 0)
+        if observatory.has_table(connection, 'signal_turns'):
+            facts['efforts'] = {str(r[0]) for r in connection.execute(
+                'SELECT DISTINCT effort FROM signal_turns WHERE session_id=? AND vendor=? AND effort IS NOT NULL', (session_id, vendor))}
+    cache[session] = facts
+    return facts
+
+
+def _oa_project(projects, links, public):
+    named = {project for project in projects if project}
+    if not named:
+        return WORKFLOW_UNKNOWN, 'no_project'
+    codes = {links[project] for project in named if project in links}
+    unmapped = named - set(links)
+    if len(codes) > 1 or (codes and unmapped):
+        return WORKFLOW_MULTIPLE, None
+    if codes:
+        code = next(iter(codes))
+        return public.get(code, code), None
+    return WORKFLOW_UNKNOWN, 'unmapped_project'
+
+
+def workflow_comparison_view(connection, parsed):
+    """AT03: the request population grouped by workflow family, system and client, each classification with its evidence gap."""
+    import consumer  # the existing OA Project links and public labels; consumer imports this module at load time
+    as_of, start_at, end_at, filters = parsed['as_of'], parsed['start_at'], parsed['end_at'], parsed['filters']
+    performance = performance_rows(connection, as_of)
+    import economics  # economics imports this module at load time
+    fields = read_memo(connection, ('feedback_outcome_fields', as_of), lambda: economics.outcome_fields(connection, as_of=as_of))
+    found, decided = lineage(connection, as_of)
+    _members, population, eligible, excluded = _lineage_requests(found, decided, start_at, end_at, filters)
+    links, public = consumer._oa_project_codes(connection)
+    cache = {}
+    dimensions = {name: {'groups': Counter(), 'unknown_by_reason': Counter()} for name in WORKFLOW_DIMENSIONS}
+    groups = {}
+    definitions = Counter()
+    kinds = Counter()
+    switches = 0
+    for request, keys, _anchor in eligible:
+        roles = {key: _request_role(key, found[key], found, decided)[0] for key in keys}
+        roots = [key for key in keys if roles[key] == 'root'] or list(keys)
+        values = {}
+        # Workflow family: each root outcome's kinds must agree, then the roots must agree.
+        families, reasons = set(), set()
+        for key in roots:
+            item = found[key]
+            kinds['receipts_with_kind'] += bool(item['workflow_kinds'])
+            if len(item['workflow_kinds']) > 1:
+                families.add(WORKFLOW_MULTIPLE)
+            elif item['workflow_kinds']:
+                family, why = outcomes.workflow_family(next(iter(item['workflow_kinds'])))
+                families.add(family)
+                if why:
+                    reasons.add(why)
+            else:
+                families.add(WORKFLOW_UNKNOWN)
+                reasons.add('declared_invalid' if item['workflow_kind_invalid'] else 'not_declared')
+        if len(families) > 1:
+            values['workflow_family'] = (WORKFLOW_MULTIPLE, None)
+        else:
+            family = next(iter(families))
+            values['workflow_family'] = (family, (sorted(reasons)[0] if reasons else None) if family == WORKFLOW_UNKNOWN else None)
+        declared_definitions = {d for key in roots for d in found[key]['definitions']}
+        valid_definitions, invalid_definition = _bounded(declared_definitions, outcomes.IDENTIFIER_RE)
+        definitions['multiple' if len(valid_definitions) > 1 else 'declared' if valid_definitions else
+                    'declared_invalid' if invalid_definition else 'not_declared'] += 1
+        values['originating_system'] = (request[0], None)
+        values['environment'] = _one({e for key in keys for e in found[key]['environments'] if e in outcomes.ENVIRONMENTS}, 'not_declared')
+        values['provider'] = _one({v for key in keys for v in found[key]['vendors'] if v in outcomes.RECEIPT_VENDORS}, 'not_declared')
+        values['client'] = _declared({c for key in keys for c in found[key]['clients']}, _CLIENT_RE)
+        values['requested_model'] = _declared({m for key in roots for m in found[key]['start_models']}, _MODEL_RE)
+        values['requested_effort'] = _declared({e for key in roots for e in found[key]['start_efforts']}, _EFFORT_RE)
+        values['host'] = _one({h for key in keys for h in found[key]['hosts'] if h in ('wsl', 'windows')}, 'not_declared')
+        channels = {c for key in keys for c in found[key]['channels'] if c in outcomes.EVIDENCE_ENUMS['channel']}
+        if not channels:
+            values['channel'] = (WORKFLOW_UNKNOWN, 'no_source_evidence')
+        elif channels == {'unknown'}:
+            values['channel'] = (WORKFLOW_UNKNOWN, 'declared_unknown')
+        else:
+            values['channel'] = _one(channels - {'unknown'}, None)
+        sessions = {session for key in keys for session in found[key]['sessions']}
+        facts = [f for f in (_session_facts(connection, cache, session) for session in sorted(sessions)) if f is not None]
+        no_session = 'no_bound_session' if not sessions else 'session_not_observed'
+        if facts:
+            values['folder_project'] = _one({f['folder'] for f in facts}, None)
+            values['execution_environment'] = _one({f['execution'] for f in facts if f['execution'] != 'unknown'}, 'working_directory_unknown')
+            values['observed_model'] = _declared({m for f in facts for m in f['models']}, _MODEL_RE)
+            values['observed_effort'] = _declared({e for f in facts for e in f['efforts']}, _EFFORT_RE)
+            values['observed_client'] = _declared({c for f in facts for c in f['clients']}, _CLIENT_RE)
+            if values['observed_model'][1] == 'not_declared':
+                values['observed_model'] = (WORKFLOW_UNKNOWN, 'not_observed')
+            if values['observed_effort'][1] == 'not_declared':
+                values['observed_effort'] = (WORKFLOW_UNKNOWN, 'not_observed')
+            if values['observed_client'][1] == 'not_declared':
+                values['observed_client'] = (WORKFLOW_UNKNOWN, 'not_observed')
+            switches += any(f['switches'] or len(f['models']) > 1 for f in facts)
+        else:
+            for name in ('folder_project', 'execution_environment', 'observed_model', 'observed_effort', 'observed_client'):
+                values[name] = (WORKFLOW_UNKNOWN, no_session)
+        values['oa_project'] = _oa_project({p for key in keys for p in found[key]['projects']}, links, public)
+        attributions = set()
+        for key in keys:
+            fact = performance.get(key[1])
+            attributions.add((((fields.get(key[1]) or {}).get('performance') or {}).get('project_attribution') or 'not_classified')
+                             if fact else 'not_classified')
+        values['project_attribution'] = _one(attributions - {'not_classified'}, 'not_classified')
+        for name, (value, why) in values.items():
+            dimensions[name]['groups'][value] += 1
+            if value == WORKFLOW_UNKNOWN:
+                dimensions[name]['unknown_by_reason'][why or 'unknown'] += 1
+        group_key = tuple(values[name][0] for name in WORKFLOW_GROUP_KEY)
+        group = groups.setdefault(group_key, Counter())
+        statuses = [(performance.get(key[1]) or {}).get('status') for key in keys]
+        group.update({'requests': 1, 'outcomes': len(keys),
+                      'attempts': sum(len(found[key]['attempts']) for key in keys if roles[key] == 'root'),
+                      'retries': sum(max(0, len(found[key]['attempts']) - 1) for key in keys if roles[key] == 'root'),
+                      'requests_with_verified_delivery': int(any(status in ('delivered', 'repaired') for status in statuses))})
+    total = len(eligible)
+    dimension_view = {}
+    for name, (observation, basis) in WORKFLOW_DIMENSIONS.items():
+        counts = dimensions[name]['groups']
+        unknown = counts.get(WORKFLOW_UNKNOWN, 0)
+        dimension_view[name] = {'observation': observation, 'basis': basis,
+                                'groups': dict(sorted(counts.items(), key=lambda pair: (pair[0] in (WORKFLOW_UNKNOWN, WORKFLOW_MULTIPLE), pair[0]))),
+                                'classified': total - unknown, 'unknown': unknown,
+                                'unknown_by_reason': dict(sorted(dimensions[name]['unknown_by_reason'].items())), 'multiple': counts.get(WORKFLOW_MULTIPLE, 0)}
+    family = dimension_view['workflow_family']
+    family['groups'] = {name: family['groups'].get(name, 0) for name in outcomes.WORKFLOW_FAMILIES + (WORKFLOW_MULTIPLE,)}
+    rows = [{**dict(zip(WORKFLOW_GROUP_KEY, key)), **{k: counts.get(k, 0) for k in ('requests', 'outcomes', 'attempts', 'retries', 'requests_with_verified_delivery')}}
+            for key, counts in groups.items()]
+    rows.sort(key=lambda row: (-row['requests'], tuple(str(row[name]) for name in WORKFLOW_GROUP_KEY)))
+    limit = parsed['detail_limit']
+    kind_receipts = kinds['receipts_with_kind']
+    return {
+        'status': 'observed', 'metric_id': 'feedback_workflow_comparison', 'version': WORKFLOW_COMPARISON_VERSION, 'definition': WORKFLOW_COMPARISON_DEFINITION,
+        'basis': WORKFLOW_COMPARISON_BASIS,
+        'mapping': {'version': outcomes.WORKFLOW_FAMILY_MAPPING_VERSION, 'families': list(outcomes.WORKFLOW_FAMILIES),
+                    'unknown': 'a missing, invalid or unmapped workflow_kind; other_known is a recognised kind outside the five families'},
+        'population': population, 'requests': total, 'excluded': sum(excluded.values()), 'excluded_by_reason': dict(sorted(excluded.items())),
+        'requests_digest': _digest(f'{request[0]}\x1f{request[1]}' for request, _keys, _anchor in eligible),
+        'dimensions': dimension_view,
+        'definition_id': {'source': 'workflow_identity', 'by_state': {state: definitions.get(state, 0) for state in ('declared', 'multiple', 'declared_invalid', 'not_declared')},
+                          'basis': 'the producer workflow definition, kept separate from workflow_kind; never used as a family'},
+        'model_switch_requests': switches,
+        'producer_support': {'workflow_kind': {'root_outcomes_with_kind': kind_receipts,
+                                               'status': 'observed' if kind_receipts else 'not_emitted',
+                                               'detail': ('no root outcome in the population carries workflow_kind; the producer has not emitted it '
+                                                          'and the family stays unknown (not_declared)') if not kind_receipts else None}},
+        'groups': rows[:limit], 'group_key': list(WORKFLOW_GROUP_KEY),
+        'truncation': {'total': len(rows), 'shown': min(limit, len(rows)), 'omitted': max(0, len(rows) - limit), 'limit': limit,
+                       'order': 'requests descending, then the group key ascending'},
     }

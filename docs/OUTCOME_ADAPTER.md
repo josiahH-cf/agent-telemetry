@@ -645,7 +645,7 @@ enum, a 64-hex digest or a bounded opaque identifier
 (`[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}`). A missing or invalid value is dropped
 before storage and read as unknown; it never rejects a receipt, so every record
 an earlier adapter accepted is still accepted. No map, list or prose crosses.
-`workflow_kind` belongs to AT03 and is not admitted here.
+`workflow_kind` is defined by AT03 below.
 
 | Field | Values | Used by |
 | --- | --- | --- |
@@ -784,3 +784,141 @@ AT01's `first_seen_outcomes` counts two outcomes for the same request.
   reader's first collection; earlier collisions were ignored without record.
 - Effects without `effect_id`, such as earlier `publication.result` receipts,
   are not counted as effects; their delivery is still classified per outcome.
+
+## Workflow comparison (2026-12-16, AT03)
+
+The opt-in `feedback` scope (version 1, unchanged request fields) adds
+`workflow_comparison`: the eligible original requests of `request_lineage`,
+partitioned separately by workflow family, originating system, client,
+provider, model, effort, host, execution environment, channel and project
+evidence. It uses the same as_of, bounds, filters and request population as
+`request_lineage` (`requests` and `requests_digest` are equal), so retries,
+delegated agents and repairs never add a request. It is read in the same
+transaction from the same memoized receipt pass. Without the scope nothing is
+computed and the default view is unchanged; on the no-store and unmeasured
+paths `workflow_comparison` is `null`. Catalog id: `feedback_workflow_comparison`.
+
+### Producer contract: `workflow_kind` (outcome-receipts-v1, optional)
+
+| Field | Source | Validation | Missing | Invalid |
+| --- | --- | --- | --- | --- |
+| `workflow_kind` | the producer's `workflow.id` (a kind) | lower-case words joined by `.`, `-` or `_`: `[a-z][a-z0-9]*([._-][a-z0-9]+)*`, at most 64 characters, a string | unknown (`not_declared`) | dropped before storage; only the fixed marker `workflow_kind_status: "invalid"` is kept, read as unknown (`declared_invalid`) |
+| `workflow_identity` (existing) | the producer's `workflow.definition_id` | stored as before; grouped only when it is a bounded identifier | `definition_id` `not_declared` | `declared_invalid`, never echoed |
+
+`workflow_kind` and `workflow_identity` stay separate values: a definition is
+never used as a family and a kind never stands in for a definition. Any
+non-forecast kind may carry `workflow_kind`; the comparison reads it from the
+request's root outcomes (all of a request's outcomes when none is a root). A
+receipt is never rejected for this field, so every record an earlier adapter
+accepted, with or without it, is still accepted. A compatible redelivery may add
+a missing `workflow_kind` to a stored receipt; a different value is the named
+`event_id_conflict` and the stored original stays.
+
+**Versioned family mapping** (`outcomes.WORKFLOW_FAMILY_MAPPING`, version 1).
+Families: `research`, `implementation`, `writing`, `planning`,
+`administration`, `other_known`, `unknown`. The five family names are canonical
+kinds. Listed producer kinds: `workflow.research`,
+`workflow.research-synthesis-recovery` → research; `implementation-oa`,
+`implementation-telemetry`, `implementation-espansr` → implementation;
+`contextual-plan`, `workflow.weekly` → planning; `workflow.batch`,
+`batch.advance`, `milestone.advance`, `workflow.harness`,
+`workflow.source-promotion`, `workflow.consolidation`, `workflow.daily-refresh`,
+`contextual` → other_known. A valid kind outside the mapping is `unknown`
+(`unmapped_kind`), never a guessed family. A change of mapping is a new version.
+
+**Deployment order.** (1) Release and install this reader; it accepts both
+receipt generations, with and without `workflow_kind`. (2) Only then may the OA
+receipt writer add `workflow_kind = workflow.id` beside the existing
+`workflow_identity = workflow.definition_id`, prospectively, through the
+existing restricted receipt path; no backfill and no historical kind.
+(3) Verify actual ingestion and readback against the same generation and
+cutoff: `producer_support.workflow_kind.status` turns from `not_emitted` to
+`observed`. **Rollback:** revert the OA writer first, then this reader; the
+reader ignores the field's absence, and stored receipts keep their kind.
+
+### Classification rules
+
+Each dimension is a partition of `requests`: one value, `multiple` (distinct
+values are never resolved by preference), or `unknown` with a named reason.
+
+| Dimension | Observation | Source |
+| --- | --- | --- |
+| `workflow_family` | declared | root outcomes' `workflow_kind` through the mapping |
+| `originating_system` | declared | the receipt producer |
+| `environment` | declared | receipt environment |
+| `provider` | declared | receipt `vendor` (the provider, not the client) |
+| `client` | declared | receipt `client` (bounded; otherwise `declared_invalid`) |
+| `requested_model`, `requested_effort` | declared | `model`, `effort` on root `outcome.started` receipts |
+| `observed_model`, `observed_effort`, `observed_client` | observed | provider transcripts of the request's bound native sessions (`sessions`, `signal_sessions`, `signal_turns`); a model switch is `multiple` |
+| `host` | declared | receipt `host_os`: where the provider process ran |
+| `execution_environment` | derived | the bound sessions' working directories (the existing rule) |
+| `channel` | declared | explicit receipt `channel` only |
+| `folder_project` | observed | the bound sessions' folder project; `ad-hoc` is an unmapped folder |
+| `oa_project` | declared | receipt `project_id` through the explicit economics project links; unlinked is `unmapped_project`, disagreeing Projects are `multiple` |
+| `project_attribution` | derived | the existing `exact`, `correlated`, `shared`, `unattributed` state |
+
+Voice, dictation, text, mobile and handoff need the explicit `channel`; a host,
+client platform (for example `ios`), model or prose never implies one. A
+mirrored session counts once (sessions are keyed by vendor and session id). A
+WSL provider process (`host` `wsl`) whose session worked in a Windows folder
+keeps both facts (`execution_environment` `windows`). Folder association, the
+OA Project overlay and the attribution state are reported separately.
+
+### Response
+
+`workflow_comparison` gives `status`, `metric_id`, `version`, `definition`,
+`basis`, `mapping` (version and families), `population`, `requests`,
+`excluded`, `excluded_by_reason`, `requests_digest`, `dimensions` (per name:
+`observation`, `basis`, `groups`, `classified`, `unknown`, `unknown_by_reason`,
+`multiple`; `workflow_family.groups` always lists every family),
+`definition_id.by_state`, `model_switch_requests`, `producer_support`
+(`workflow_kind.status` `observed` or `not_emitted`), bounded `groups` crossing
+`workflow_family`, `originating_system`, `provider`, `client`,
+`execution_environment` and `channel` (requests, outcomes, root attempts and
+retries, requests with verified delivery), `group_key` and `truncation`.
+
+### Synthetic producer-to-reader round trip
+
+Producer receipts (abbreviated, synthetic):
+
+```json
+{"kind": "outcome.started", "outcome_id": "run-impl", "parent_intent_id": "intent-impl", "workflow_kind": "implementation-oa",
+ "workflow_identity": "def-impl", "vendor": "anthropic", "client": "Claude Code", "model": "claude-opus-5", "effort": "high", "attempt_id": "a1"}
+{"kind": "session.bound", "outcome_id": "run-impl", "attempt_id": "a2"}
+{"kind": "outcome.started", "outcome_id": "run-research", "parent_intent_id": "intent-research", "workflow_kind": "workflow.research",
+ "vendor": "openai", "client": "Codex", "channel": "voice"}
+{"kind": "outcome.started", "outcome_id": "run-free", "parent_intent_id": "intent-free", "workflow_kind": "Fix the login bug"}
+```
+
+Read with `python3 consumer.py --json --scope '{"feedback": {"version": 1}}'`
+(abbreviated):
+
+```json
+{"workflow_comparison": {"requests": 3,
+  "dimensions": {"workflow_family": {"groups": {"research": 1, "implementation": 1, "writing": 0, "planning": 0, "administration": 0,
+                                               "other_known": 0, "unknown": 1, "multiple": 0},
+                                    "unknown_by_reason": {"declared_invalid": 1}},
+                 "channel": {"groups": {"voice": 1, "unknown": 2}, "unknown_by_reason": {"no_source_evidence": 2}}},
+  "groups": [{"workflow_family": "implementation", "provider": "anthropic", "client": "Claude Code", "requests": 1, "attempts": 2, "retries": 1}],
+  "producer_support": {"workflow_kind": {"status": "observed"}}}}
+```
+
+The free text never reaches storage, logs or the response. The full fixture is
+`tests/test_attribution_overlay.py` (`WorkflowComparisonTests`).
+
+### Evidence gaps
+
+- **Live missing producer.** The OA receipt writer emits `workflow_identity`
+  (from `workflow.definition_id`) but not `workflow_kind`; OA's own lineage map
+  records the kind as ledger-only. Until a separate OA release emits it, every
+  live request's family is `unknown` (`not_declared`) and
+  `producer_support.workflow_kind.status` is `not_emitted`. The round trip above
+  is synthetic and is not a live handoff.
+- No producer emits `channel` yet, so live channels are `unknown`
+  (`no_source_evidence`).
+- Observed client, model and effort exist only where the signal pass has read
+  the bound session's transcript; otherwise `not_observed`. Requests without a
+  bound native session are `no_bound_session` for every session-derived
+  dimension.
+- The mapping lists only kinds seen in the producer's source; a new kind stays
+  `unmapped_kind` until a later mapping version names it.

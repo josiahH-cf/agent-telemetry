@@ -95,6 +95,20 @@ is the only retained copy, so `--rebuild` carries usage and signal rows forward
 for files that no longer exist under an available configured root and reports
 them as `missing_cached`.
 
+## Workflow comparison inputs (AT03)
+
+The restricted `feedback` scope's `workflow_comparison` uses these signals only
+as **observed** choices for the native sessions an outcome receipt binds:
+`observed_model` (transcript models; a switch is `multiple`), `observed_effort`
+(per-turn effort) and `observed_client` (transcript client). They stay separate
+from the producer's **requested** `model` and `effort` on `outcome.started`
+receipts. Execution environment comes from the session's working directory, not
+the transcript folder or host. No transcript field supplies a channel: Voice,
+dictation, text, mobile and handoff are **unavailable** here, and a client
+platform such as `ios` is not channel evidence. Workflow family is the
+producer's declared `workflow_kind`, never mined from transcripts. See
+[OUTCOME_ADAPTER.md](OUTCOME_ADAPTER.md#workflow-comparison-2026-12-16-at03).
+
 ## Execution timing
 
 The Execution timing section and `execution_timing` machine dataset share one

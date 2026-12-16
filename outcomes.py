@@ -55,7 +55,7 @@ LINEAGE_BACKFILL_KEY = "receipt_lineage_v1:"
 DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 # AT02 optional request-lineage and evidence metadata (outcome-receipts-v1, every non-forecast kind). Each value is a
 # documented enum, a 64-hex digest or a bounded opaque identifier; a missing or invalid value is dropped (unknown) and
-# never rejects a receipt. No map, list or prose crosses. AT03 owns workflow_kind, which is not defined here.
+# never rejects a receipt. No map, list or prose crosses. workflow_kind (AT03) is defined below.
 EVIDENCE_IDENTIFIERS = ("parent_outcome_id", "effect_id", "effect_kind", "result_version", "stopped_interval_id",
                         "upstream_outcome_id", "upstream_result_version", "use_id")
 EVIDENCE_DIGESTS = ("destination_digest",)
@@ -68,8 +68,48 @@ EVIDENCE_ENUMS = {
     "benefit": frozenset({"stated", "not-stated", "unknown"}),
 }
 EVIDENCE_FIELDS = EVIDENCE_IDENTIFIERS + EVIDENCE_DIGESTS + tuple(EVIDENCE_ENUMS)
+# AT03 optional workflow kind: the producer's workflow.id, a bounded lower-case machine identifier (dot, dash or underscore
+# separated words, at most 64 characters). It is distinct from workflow_identity, which stays the producer's workflow
+# definition (definition_id) and is stored as it always was. A missing workflow_kind is unknown. A present but malformed,
+# oversized or free-text value is dropped and only the content-free marker workflow_kind_status='invalid' is kept, so
+# coverage can name it; the receipt itself is never rejected for it.
+WORKFLOW_KIND_MAX = 64
+WORKFLOW_KIND_RE = re.compile(r"[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*")
+WORKFLOW_KIND_INVALID = "invalid"
+# Versioned mapping from workflow_kind to an observed workflow family. A valid kind that is not listed maps to unknown
+# (unmapped), never to a guessed family. Identifiers come from the Obsidian Agent producer's workflow.id values; the
+# five family names are also accepted as canonical kinds. Change the mapping only by adding a new version.
+WORKFLOW_FAMILY_MAPPING_VERSION = 1
+WORKFLOW_FAMILIES = ("research", "implementation", "writing", "planning", "administration", "other_known", "unknown")
+WORKFLOW_FAMILY_MAPPING = {
+    "research": "research", "workflow.research": "research", "workflow.research-synthesis-recovery": "research",
+    "implementation": "implementation", "implementation-oa": "implementation", "implementation-telemetry": "implementation",
+    "implementation-espansr": "implementation",
+    "writing": "writing",
+    "planning": "planning", "contextual-plan": "planning", "workflow.weekly": "planning",
+    "administration": "administration",
+    "workflow.batch": "other_known", "batch.advance": "other_known", "milestone.advance": "other_known",
+    "workflow.harness": "other_known", "workflow.source-promotion": "other_known", "workflow.consolidation": "other_known",
+    "workflow.daily-refresh": "other_known", "contextual": "other_known",
+}
+
+
+def workflow_kind_valid(value: Any) -> bool:
+    return isinstance(value, str) and len(value) <= WORKFLOW_KIND_MAX and WORKFLOW_KIND_RE.fullmatch(value) is not None
+
+
+def workflow_family(kind: Any) -> tuple[str, str | None]:
+    """(family, unknown reason) for one validated workflow_kind under mapping version WORKFLOW_FAMILY_MAPPING_VERSION."""
+    if kind is None:
+        return "unknown", "not_declared"
+    if not workflow_kind_valid(kind):
+        return "unknown", "declared_invalid"
+    family = WORKFLOW_FAMILY_MAPPING.get(kind)
+    return (family, None) if family else ("unknown", "unmapped_kind")
+
+
 # Keys a compatible redelivery may add to a stored receipt; a stored value is never replaced.
-ENRICHMENT_FIELDS = LINEAGE_FIELDS + tuple(key for key in EVIDENCE_FIELDS if key not in LINEAGE_FIELDS)
+ENRICHMENT_FIELDS = LINEAGE_FIELDS + tuple(key for key in EVIDENCE_FIELDS if key not in LINEAGE_FIELDS) + ("workflow_kind",)
 # A stored event and a redelivery are the same evidence only when these agree; anything else is an event id conflict.
 EVENT_IDENTITY = ("producer", "kind", "outcome_id", "evidence_digest")
 CONFLICT_SCHEMA = """
@@ -244,8 +284,12 @@ def _validate(record: Any, root: dict[str, Any]) -> tuple[dict[str, Any] | None,
         return {"kind": kind, "producer": root["producer"], "event_id": event_id, "timing": timing}, None
     # Only defined metadata crosses this boundary, including into private
     # record_json. Feedback words and arbitrary extra content stay with producer.
-    allowed = {'interface','producer','event_id','ledger_seq','kind','at','outcome_id','project_id','outcome_kind','evidence_digest','linkage','vendor','client','host_os','environment','native_session_id','native_turn_id','status','disposition','phase','source_version','route_id','question_id','question_kind','source','adopted','effect_id','effect_kind','detail_digest','destination_digest','reason_digest','commit','model','usage','workflow_identity','policy_revision','effort','measurement_version','verdict','acceptance_basis','feedback_id','repair_of','command_id','action','tool_call_digest','tool_status','usage_scope','attempt_id'} | set(LINEAGE_FIELDS) | set(EVIDENCE_FIELDS)
+    allowed = {'interface','producer','event_id','ledger_seq','kind','at','outcome_id','project_id','outcome_kind','evidence_digest','linkage','vendor','client','host_os','environment','native_session_id','native_turn_id','status','disposition','phase','source_version','route_id','question_id','question_kind','source','adopted','effect_id','effect_kind','detail_digest','destination_digest','reason_digest','commit','model','usage','workflow_identity','policy_revision','effort','measurement_version','verdict','acceptance_basis','feedback_id','repair_of','command_id','action','tool_call_digest','tool_status','usage_scope','attempt_id','workflow_kind'} | set(LINEAGE_FIELDS) | set(EVIDENCE_FIELDS)
     clean = {k:v for k,v in record.items() if k in allowed}
+    if 'workflow_kind' in clean and not workflow_kind_valid(clean['workflow_kind']):
+        # Dropped, never echoed: only the fact that an unusable value was declared stays, as a fixed marker.
+        del clean['workflow_kind']
+        clean['workflow_kind_status'] = WORKFLOW_KIND_INVALID
     for key in LINEAGE_IDENTIFIERS:
         if key in clean and (not isinstance(clean[key], str) or not IDENTIFIER_RE.fullmatch(clean[key])):
             del clean[key]
@@ -301,6 +345,8 @@ def evidence_value(key: str, value: Any) -> Any:
         return value if isinstance(value, str) and value in EVIDENCE_ENUMS[key] else None
     if key == "actor_origin":
         return value if isinstance(value, str) and value in ACTOR_ORIGINS else None
+    if key == "workflow_kind":
+        return value if workflow_kind_valid(value) else None
     return None
 
 
@@ -634,4 +680,4 @@ def _public_rows(connection: sqlite3.Connection, economics: Any, outcome_quality
     return public, local
 
 
-__all__ = ["ENRICHMENT_FIELDS", "ENVIRONMENTS", "EVIDENCE_ENUMS", "EVIDENCE_FIELDS", "KINDS", "MIGRATION_2", "RECEIPT_INTERFACE", "configured_receipt_roots", "ingest_receipt_root", "ingest_receipt_roots", "normalize_environment", "public_rows"]
+__all__ = ["ENRICHMENT_FIELDS", "ENVIRONMENTS", "EVIDENCE_ENUMS", "EVIDENCE_FIELDS", "KINDS", "MIGRATION_2", "RECEIPT_INTERFACE", "WORKFLOW_FAMILIES", "WORKFLOW_FAMILY_MAPPING", "WORKFLOW_FAMILY_MAPPING_VERSION", "configured_receipt_roots", "ingest_receipt_root", "ingest_receipt_roots", "normalize_environment", "public_rows", "workflow_family", "workflow_kind_valid"]

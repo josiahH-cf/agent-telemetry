@@ -428,16 +428,18 @@ class OutcomeReceiptTests(unittest.TestCase):
                "intervention_category": "correction because it was wrong", "stopped_interval_id": "x" * 200, "result_version": ["v1"],
                "observed_use": {"used": True}, "benefit": 5, "upstream_outcome_id": "", "upstream_result_version": None,
                "use_id": "not an id!", "effect_id": "eff 1", "effect_kind": {"k": "v"}, "destination_digest": "D" * 64,
-               "workflow_kind": "implementation", "free_text": "PRIVATE_PROSE"}
+               "workflow_kind": "Implementation work", "free_text": "PRIVATE_PROSE"}
         write(self.receipts / "a.jsonl", [receipt(1, "outcome.started", "oc-good", **good), receipt(2, "publication.result", "oc-bad", status="succeeded", **bad),
                                           receipt(3, "outcome.started", "oc-legacy")])
         result = outcomes.ingest_receipt_roots(self.store, self.config, NOW)[0]
         self.assertEqual((result["status"], result["ingested"], result["rejected"]), ("ok", 3, 0))
         stored = {r[0]: json.loads(r[1]) for r in self.store.execute("SELECT outcome_id, record_json FROM outcome_events")}
         self.assertEqual({key: stored["oc-good"][key] for key in good}, good)
-        # Every invalid optional value is dropped (unknown); AT03 owns workflow_kind, so it is not admitted here.
+        # Every invalid optional value is dropped (unknown); a free-text workflow_kind leaves only its content-free marker.
         self.assertEqual(set(bad) & set(stored["oc-bad"]), set())
         self.assertEqual(stored["oc-bad"]["status"], "succeeded")
+        self.assertEqual(stored["oc-bad"]["workflow_kind_status"], "invalid")
+        self.assertNotIn("Implementation work", json.dumps(stored))
         self.assertNotIn("PRIVATE_PROSE", json.dumps(stored))
         self.assertTrue(set(outcomes.EVIDENCE_FIELDS) <= set(outcomes.ENRICHMENT_FIELDS))
         public, _local = outcomes.public_rows(self.store)
@@ -449,7 +451,8 @@ class OutcomeReceiptTests(unittest.TestCase):
 
     def test_a_reader_treats_a_stored_value_from_before_validation_as_absent(self) -> None:
         for key, value, kept in (("effect_id", "eff 1", None), ("destination_digest", "not-hex", None), ("child_kind", "fork", "fork"),
-                                 ("repair_of", {"x": 1}, None), ("parent_intent_id", "intent-1", "intent-1"), ("workflow_kind", "research", None)):
+                                 ("repair_of", {"x": 1}, None), ("parent_intent_id", "intent-1", "intent-1"), ("workflow_kind", "research", "research"),
+                                 ("workflow_kind", "Research Notes", None), ("workflow_kind", "a" * 65, None)):
             with self.subTest(key=key):
                 self.assertEqual(outcomes.evidence_value(key, value), kept)
 
@@ -466,6 +469,79 @@ class OutcomeReceiptTests(unittest.TestCase):
         self.assertEqual(conflict, [(first["event_id"], "other_root", "other-agent", "incompatible_evidence")])
         again = {row["root_id"]: row for row in outcomes.ingest_receipt_roots(self.store, self.config, NOW + dt.timedelta(minutes=1))}
         self.assertEqual(again["other_root"]["rejected"], 0)
+
+
+class WorkflowKindReceiptTests(unittest.TestCase):
+    """AT03: optional workflow_kind is a bounded machine identifier from the producer's workflow.id."""
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.store = observatory.connect_store(self.root / "state" / "observatory.sqlite3")
+        self.receipts = self.root / "receipts"
+        self.config = {"observatory": {"receipt_roots": [{"root_id": "oa_outcomes", "producer": "obsidian-agent", "environment": "personal", "path": str(self.receipts)}]}}
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.temporary.cleanup()
+
+    def stored(self) -> dict[str, dict]:
+        return {r[0]: json.loads(r[1]) for r in self.store.execute("SELECT outcome_id, record_json FROM outcome_events")}
+
+    def test_a_valid_workflow_kind_survives_normalization(self) -> None:
+        write(self.receipts / "a.jsonl", [receipt(1, "outcome.started", "oc-new", workflow_kind="workflow.research", workflow_identity="def-research-v3")])
+        result = outcomes.ingest_receipt_roots(self.store, self.config, NOW)[0]
+        self.assertEqual((result["ingested"], result["rejected"]), (1, 0))
+        record = self.stored()["oc-new"]
+        self.assertEqual(record.get("workflow_kind"), "workflow.research")
+        self.assertEqual(record.get("workflow_identity"), "def-research-v3")  # the definition stays a separate value
+
+    def test_old_mixed_and_new_receipts_stay_usable_and_bad_kinds_are_dropped_unechoed(self) -> None:
+        bad = {"free-text": "Fix the login bug PRIVATE_PROSE", "oversized": "workflow." + "y" * 70, "upper": "Workflow.Research",
+               "list": ["research"], "map": {"id": "research"}, "number": 7, "empty": "", "trailing": "workflow.", "spaced": "workflow research"}
+        rows = [receipt(1, "outcome.started", "oc-legacy"), receipt(2, "outcome.started", "oc-new", workflow_kind="implementation")]
+        rows += [receipt(10 + index, "outcome.started", f"oc-{name}", workflow_kind=value) for index, (name, value) in enumerate(bad.items())]
+        write(self.receipts / "mixed.jsonl", rows)
+        result = outcomes.ingest_receipt_roots(self.store, self.config, NOW)[0]
+        self.assertEqual((result["status"], result["ingested"], result["rejected"]), ("ok", len(rows), 0))
+        stored = self.stored()
+        self.assertNotIn("workflow_kind", stored["oc-legacy"])
+        self.assertNotIn("workflow_kind_status", stored["oc-legacy"])  # absence is not_declared, never invalid
+        self.assertEqual(stored["oc-new"]["workflow_kind"], "implementation")
+        for name in bad:
+            with self.subTest(case=name):
+                self.assertNotIn("workflow_kind", stored[f"oc-{name}"])
+                self.assertEqual(stored[f"oc-{name}"]["workflow_kind_status"], "invalid")
+        text = json.dumps(stored) + str(self.store.execute("SELECT detail_code FROM receipt_roots").fetchone()[0])
+        for leaked in ("PRIVATE_PROSE", "y" * 70, "Workflow.Research", "workflow research"):
+            self.assertNotIn(leaked, text)
+        public, _local = outcomes.public_rows(self.store)
+        self.assertNotIn("implementation", json.dumps([{k: v for k, v in row.items() if k != "outcome_kind"} for row in public]))
+
+    def test_a_redelivery_adds_a_missing_kind_but_never_replaces_one(self) -> None:
+        legacy = receipt(1, "outcome.started", "oc-1")
+        write(self.receipts / "a.jsonl", [legacy])
+        outcomes.ingest_receipt_roots(self.store, self.config, NOW)
+        write(self.receipts / "b.jsonl", [{**legacy, "workflow_kind": "workflow.research"}])
+        result = outcomes.ingest_receipt_roots(self.store, self.config, NOW + dt.timedelta(minutes=1))[0]
+        self.assertEqual((result["ingested"], result["rejected"]), (0, 0))
+        self.assertEqual(self.stored()["oc-1"]["workflow_kind"], "workflow.research")
+        write(self.receipts / "c.jsonl", [{**legacy, "workflow_kind": "implementation"}])
+        result = outcomes.ingest_receipt_roots(self.store, self.config, NOW + dt.timedelta(minutes=2))[0]
+        self.assertEqual(result["rejections"], {"event_id_conflict": 1})
+        self.assertEqual(self.stored()["oc-1"]["workflow_kind"], "workflow.research")
+
+    def test_the_family_mapping_is_versioned_and_never_guesses(self) -> None:
+        self.assertEqual(outcomes.WORKFLOW_FAMILY_MAPPING_VERSION, 1)
+        self.assertEqual(outcomes.WORKFLOW_FAMILIES, ("research", "implementation", "writing", "planning", "administration", "other_known", "unknown"))
+        self.assertTrue(set(outcomes.WORKFLOW_FAMILY_MAPPING.values()) <= set(outcomes.WORKFLOW_FAMILIES) - {"unknown"})
+        self.assertTrue(all(outcomes.workflow_kind_valid(kind) for kind in outcomes.WORKFLOW_FAMILY_MAPPING))
+        for kind, expected in (("workflow.research", ("research", None)), ("implementation-oa", ("implementation", None)),
+                               ("workflow.batch", ("other_known", None)), ("workflow.brand-new", ("unknown", "unmapped_kind")),
+                               ("research notes", ("unknown", "declared_invalid")), (None, ("unknown", "not_declared")),
+                               ("a" * 65, ("unknown", "declared_invalid"))):
+            with self.subTest(kind=str(kind)[:20]):
+                self.assertEqual(outcomes.workflow_family(kind), expected)
 
 
 class ConsumerBoundaryTests(unittest.TestCase):

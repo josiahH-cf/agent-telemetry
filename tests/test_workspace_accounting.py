@@ -343,5 +343,38 @@ class WorkspaceAccountingTests(unittest.TestCase):
         self.assertEqual((record["usage_scope"], record["attempt_id"]), ("turn", "attempt-1"))
 
 
+
+class WorkflowComparisonTotalsTests(unittest.TestCase):
+    """AT03: grouping never changes the request total; a producer that does not emit workflow_kind is named."""
+
+    def test_legacy_only_receipts_name_the_missing_producer_and_keep_every_request(self) -> None:
+        from tests.test_attribution_overlay import FEEDBACK
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            config = config_for(base, "personal", producer="producer-personal-sentinel", environment="personal", account=None, host=None)
+            receipts = base / "receipts"
+            config["observatory"]["receipt_roots"] = [{"root_id": "oa_outcomes", "producer": "obsidian-agent", "environment": "personal", "path": str(receipts)}]  # type: ignore[index]
+            write_lines(receipts / "a.jsonl", [
+                receipt(1, "outcome.started", "run-a", "project_a", session=None, parent_intent_id="intent-a", workflow_identity="def-a"),
+                receipt(2, "outcome.started", "run-a-retry", "project_a", session=None, repair_of="run-a"),
+                receipt(3, "outcome.started", "run-b", "project_b", session=None, parent_intent_id="intent-b"),
+                receipt(4, "outcome.started", "run-orphan", "project_b", session=None),
+            ])
+            collect(config)
+            view = consumer.consumer_view(PROJECT_ROOT, state_of(config), {"feedback": FEEDBACK}, now=NOW)["feedback"]
+            filtered = consumer.consumer_view(PROJECT_ROOT, state_of(config), {"feedback": {**FEEDBACK, "project_id": "project_a"}}, now=NOW)["feedback"]
+        comparison, lineage = view["workflow_comparison"], view["request_lineage"]
+        self.assertEqual((comparison["requests"], lineage["eligible"], lineage["outcomes_without_request"]["total"]), (2, 2, 1))
+        self.assertEqual(comparison["dimensions"]["workflow_family"]["groups"]["unknown"], 2)
+        self.assertEqual(comparison["dimensions"]["workflow_family"]["unknown_by_reason"], {"not_declared": 2})
+        self.assertEqual(comparison["producer_support"]["workflow_kind"]["status"], "not_emitted")
+        self.assertEqual(comparison["definition_id"]["by_state"]["declared"], 1)
+        self.assertEqual(comparison["dimensions"]["oa_project"]["unknown_by_reason"], {"unmapped_project": 2})
+        self.assertEqual((filtered["workflow_comparison"]["requests"], filtered["request_lineage"]["eligible"]), (1, 1))
+        self.assertEqual((filtered["workflow_comparison"]["excluded"], filtered["workflow_comparison"]["excluded_by_reason"]),
+                         (filtered["request_lineage"]["excluded"], filtered["request_lineage"]["excluded_by_reason"]))
+        self.assertEqual(filtered["workflow_comparison"]["requests_digest"], filtered["request_lineage"]["requests_digest"])
+
+
 if __name__ == "__main__":
     unittest.main()

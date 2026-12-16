@@ -415,5 +415,43 @@ class SignalTests(unittest.TestCase):
         self.assertEqual(results["disabled"], ("ok", "disabled"))
 
 
+
+class WorkflowSignalTests(unittest.TestCase):
+    """AT03: observed client, model and effort come from transcripts; no signal implies a channel."""
+
+    def test_observed_choices_come_from_transcripts_and_never_imply_a_channel(self) -> None:
+        from tests.test_attribution_overlay import FEEDBACK
+        from tests.test_portfolio import NOW, collect, config_for, root_path, state_of
+        from tests.test_workspace_accounting import receipt
+
+        session = "88888888-8888-4888-8888-888888888888"
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            config = config_for(base, "personal", producer="producer-personal-sentinel", environment="personal", account=None, host=None)
+            receipts = base / "receipts"
+            config["observatory"]["receipt_roots"] = [{"root_id": "oa_outcomes", "producer": "obsidian-agent", "environment": "personal", "path": str(receipts)}]  # type: ignore[index]
+            rows = [claude_prompt("u1", "2026-09-15T09:00:00Z", session=session, platform="ios"),
+                    claude_answer("m1", "2026-09-15T09:00:05Z", session=session, model="claude-opus-5-5"),
+                    claude_prompt("u2", "2026-09-15T09:05:00Z", session=session, platform="ios"),
+                    claude_answer("m2", "2026-09-15T09:05:05Z", session=session, model="claude-fable-5-2")]
+            write_lines(root_path(config, "wsl_claude") / "p" / f"{session}.jsonl", rows)
+            write_lines(receipts / "a.jsonl", [receipt(1, "outcome.started", "run-mobile-looking", "project_any", session=session,
+                                                       parent_intent_id="intent-1", workflow_kind="research", model="claude-opus-5-5", effort="low")])
+            collect(config)
+            view = consumer.consumer_view(PROJECT_ROOT, state_of(config), {"feedback": FEEDBACK}, now=NOW)["feedback"]["workflow_comparison"]
+        dimensions = view["dimensions"]
+        self.assertEqual(view["requests"], 1)
+        self.assertEqual(dimensions["observed_effort"]["groups"], {"high": 1})        # the transcript, not the request
+        self.assertEqual(dimensions["requested_effort"]["groups"], {"low": 1})        # the producer's requested setting
+        self.assertEqual(dimensions["observed_model"]["groups"], {"multiple": 1})     # a model switch is never resolved
+        self.assertEqual(dimensions["requested_model"]["groups"], {"claude-opus-5-5": 1})
+        self.assertEqual(dimensions["observed_client"]["groups"], {"claude-desktop": 1})
+        self.assertEqual(view["model_switch_requests"], 1)
+        self.assertEqual(dimensions["channel"]["groups"], {"unknown": 1})             # an iOS client platform is not mobile evidence
+        self.assertEqual(dimensions["channel"]["unknown_by_reason"], {"no_source_evidence": 1})
+        self.assertEqual(dimensions["workflow_family"]["groups"]["research"], 1)
+        self.assertNotIn(SENTINEL, json.dumps(view))
+
+
 if __name__ == "__main__":
     unittest.main()
