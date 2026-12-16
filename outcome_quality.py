@@ -733,12 +733,48 @@ def _session_identities(connection, vendor, sid):
         "SELECT DISTINCT i.account_id,i.environment FROM usage_observations u JOIN source_files f ON f.file_id=u.file_id LEFT JOIN source_identities i ON i.source_key='local:'||f.root_id WHERE u.vendor=? AND u.session_id=?", (vendor, sid))})
 
 
-def phase_usage_union(connection, outcome_ids, *, started_at=None, finished_at=None, managed=None, receipts=None):
+def _receipts_at(connection, as_of):
+    """The read's (by_outcome, native_owners) keeping only receipts timed at or before ``as_of``; memoized per cutoff.
+
+    A receipt timed after the cutoff, however early it is ingested, never adds an owner, a session or usage at that cutoff.
+    """
+    def build():
+        by_outcome, native_owners = {}, defaultdict(set)
+        for oid, rows in _receipts(connection)[0].items():
+            kept = [r for r in rows if (at := usage.parse_timestamp(r.get('at'))) is not None and at <= as_of]
+            if not kept:
+                continue
+            by_outcome[oid] = kept
+            for r in kept:
+                if r.get('native_session_id') and r.get('vendor'):
+                    native_owners[(r['vendor'], r['native_session_id'])].add(oid)
+        return by_outcome, native_owners
+    return read_memo(connection, ('receipts_at', as_of), build)
+
+
+def _sessions_at(connection, sessions, receipts, as_of):
+    """``sessions`` whose owner sets keep only outcomes bound by receipts visible at ``as_of`` (``receipts`` is ``_receipts_at``)."""
+    def build():
+        owners = receipts[1]
+        out = ManagedMap()
+        out.classes = getattr(sessions, 'classes', {})
+        out.source = sessions  # keeps the keyed object alive for the read, so its id cannot be reused
+        for key, s in sessions.items():
+            bound = owners.get(key, set())
+            out[key] = {**s, 'outcomes': {oid: project for oid, project in s['outcomes'].items() if oid in bound}}
+        return out
+    memo = read_memo(connection, ('sessions_at', as_of, id(sessions)), build)
+    return memo if memo.source is sessions else build()
+
+
+def phase_usage_union(connection, outcome_ids, *, started_at=None, finished_at=None, managed=None, receipts=None, bounds=None):
     """Private union of attributed phase consumption; never sum run/session totals.
 
     Exact whole sessions retain their existing price and token semantics. Explicit
     portions retain tokens only. Unknown amounts, accounts and unallocated remainders
     stay separate. Bounds prevent lifetime session usage from absorbing earlier work.
+    ``bounds`` ({outcome_id: (start, end)} instants) further limits a whole session to the
+    span its selected owners cover, so one request's later usage never joins its pool.
     """
     selected = set(outcome_ids)
     by_outcome, _ = receipts if receipts is not None else _receipts(connection)
@@ -807,6 +843,10 @@ def phase_usage_union(connection, outcome_ids, *, started_at=None, finished_at=N
         lo, hi = usage.parse_timestamp(stored['first_ts']), usage.parse_timestamp(stored['last_ts'])
         start, end = usage.parse_timestamp(started_at), usage.parse_timestamp(finished_at)
         bounded = (started_at is None or (lo is not None and start is not None and lo >= start)) and (finished_at is None or (hi is not None and end is not None and hi <= end))
+        if bounds is not None:
+            spans = [bounds[oid] for oid in s['outcomes'] if oid in bounds]
+            bounded = bounded and bool(spans) and lo is not None and hi is not None and \
+                lo >= min(low for low, _high in spans) and hi <= max(high for _low, high in spans)
         if not any(r['kind'] == 'usage.observed' for r in records) and set(s['outcomes']) <= selected and exact_links and bounded:
             c['tokens'] = (c['tokens'] or 0) + s['tokens']
             if c['api_equivalent_cost_usd'] is not None:
@@ -1454,7 +1494,8 @@ FEEDBACK_MAX_SOURCE_VERSIONS = 20
 FEEDBACK_ANCHORS = {
     'first_seen_outcomes': 'the earliest receipt of the outcome, of any kind, timed at or before as_of',
     'supported_starts': 'the earliest outcome.started receipt of the outcome timed at or before as_of',
-    'linked_original_requests': 'the earliest receipt carrying the parent_intent_id, timed at or before as_of',
+    'linked_original_requests': ('the earliest receipt, timed at or before as_of, of any outcome that belongs to the request '
+                                 '(the request_lineage anchor)'),
 }
 FEEDBACK_BASIS = ('Counts come from validated outcome receipts timed at or before as_of, before any detail limit. Each population keeps its '
                   'own anchor, so the three counts are parallel and never subtracted from one another. A missing delivery link leaves the '
@@ -1511,13 +1552,35 @@ def _local_midnight(day, zone):
     return dt.datetime.combine(day, dt.time(), zone).astimezone(dt.timezone.utc)
 
 
-def _feedback_known(connection, field, value):
-    """Whether any stored receipt names ``value`` in ``field``; a filter on an unseen value is refused, not emptied."""
-    return any(r.get(field) == value for rows in _receipts(connection)[0].values() for r in rows)
+def _feedback_known(connection, field, value, as_of):
+    """Whether a stored receipt timed at or before as_of names ``value`` in ``field``; a filter on a value unseen at the
+    cutoff is refused, not emptied, so the same as_of gives the same answer after later ingestion."""
+    return any(r.get(field) == value and (at := usage.parse_timestamp(r.get('at'))) is not None and at <= as_of
+               for rows in _receipts(connection)[0].values() for r in rows)
+
+
+def feedback_refusal(now, error):
+    """The one shape of a refused feedback request, on the store and the no-store path alike."""
+    return {'contract': FEEDBACK_CONTRACT, 'version': FEEDBACK_VERSION, 'metric_ids': dict(FEEDBACK_METRICS),
+            'metric_versions': dict(FEEDBACK_METRIC_VERSIONS), 'observed_at': _feedback_iso(now.astimezone(dt.timezone.utc)),
+            'status': 'error', 'status_reasons': ['invalid_request'], 'error': str(error)}
 
 
 def feedback_request(connection, request, now):
-    """The validated request: bounds, cutoff, zone, filters and limit. Raises FeedbackRequestError."""
+    """The validated request: bounds, cutoff, zone, filters and limit. Raises FeedbackRequestError.
+
+    Everything that needs no store is checked first (feedback_request_static), so the no-store path refuses the same
+    requests with the same message; a filter value must then name a receipt timed at or before as_of.
+    """
+    parsed = feedback_request_static(request, now)
+    for field, value in parsed['filters'].items():
+        if not _feedback_known(connection, field, value, parsed['as_of']):
+            raise FeedbackRequestError(f'feedback.{field} names no recorded receipt')
+    return parsed
+
+
+def feedback_request_static(request, now):
+    """The request checks that need no store: fields, version, zone, cutoff, bounds, limit and filter syntax."""
     if not isinstance(request, dict):
         raise FeedbackRequestError('feedback must be an object')
     unknown = sorted(str(key) for key in request if key not in FEEDBACK_FIELDS)
@@ -1554,8 +1617,6 @@ def feedback_request(connection, request, now):
         value = request[field]
         if not isinstance(value, str) or not outcomes.IDENTIFIER_RE.fullmatch(value):
             raise FeedbackRequestError(f'feedback.{field} must be a bounded identifier')
-        if not _feedback_known(connection, field, value):
-            raise FeedbackRequestError(f'feedback.{field} names no recorded receipt')
         filters[field] = value
     start_at, end_at = _local_midnight(start, zone), _local_midnight(end, zone)
     # AT07: the optional matched comparison is validated by its own section, so a bad comparison fails only that section.
@@ -1648,10 +1709,10 @@ def _feedback_population(connection, parsed):
         starts = [at for at, r in visible if r['kind'] == 'outcome.started']
         projects = {r['project_id'] for _, r in visible if r.get('project_id')}
         workflows = [r['workflow_identity'] for _, r in visible if r.get('workflow_identity') is not None]
-        intents = {}
-        for at, r in visible:
-            if r.get('parent_intent_id'):
-                intents[r['parent_intent_id']] = min(at, intents.get(r['parent_intent_id'], at))
+        # Only an identifier-valid definition is ever echoed; free text keeps its classification, as AT03's definition_id does.
+        valid_workflows = [w for w in workflows if isinstance(w, str) and outcomes.IDENTIFIER_RE.fullmatch(w)]
+        workflow_state = ('multiple' if len(set(valid_workflows)) > 1 else 'declared' if valid_workflows else
+                          'declared_invalid' if workflows else 'not_declared')
         fact = performance.get(oid)
         attribution = ((fields.get(oid) or {}).get('performance') or {}) if fact else {}
         versions = {(str(r['producer']), str(r['source_version'])) for _, r in visible if isinstance(r.get('source_version'), str)}
@@ -1659,7 +1720,8 @@ def _feedback_population(connection, parsed):
             'outcome_id': oid, 'first_at': first, 'started_at': min(starts) if starts else None, 'start_receipts': len(starts),
             'outcome_kind': next((r.get('outcome_kind') for _, r in visible if r.get('outcome_kind')), None),
             'project_id': next(iter(projects)) if len(projects) == 1 else None, 'project_ids': projects,
-            'workflow_identity': workflows[-1] if workflows else None, 'workflows': set(workflows), 'intents': intents,
+            'workflow_identity': valid_workflows[-1] if valid_workflows else None, 'workflow_state': workflow_state,
+            'workflows': {w for w in workflows if isinstance(w, str)}, 'request_linked': False,
             'status': fact['status'] if fact else 'not_classified',
             'reason': (fact['reason'] if fact else 'no_performance_receipt'),
             'project_code': attribution.get('project_id'),
@@ -1712,19 +1774,30 @@ def _feedback_select(found, filters, anchor, start_at, end_at):
     return eligible, dict(sorted(excluded.items())), population
 
 
+FEEDBACK_DETAIL_ORDER = 'first_seen_at descending, then outcome_id ascending'
+
+
+def feedback_truncation(total, shown, limit):
+    """The one shape of the AT01 detail truncation; an unmeasured read has a null total and omitted count."""
+    return {'total': total, 'shown': shown, 'omitted': None if total is None else total - shown, 'limit': limit,
+            'order': FEEDBACK_DETAIL_ORDER}
+
+
 def _feedback_detail_row(item, zone):
     return {'outcome_id': item['outcome_id'], 'outcome_kind': item['outcome_kind'], 'first_seen_at': _feedback_iso(item['first_at']),
             'local_date': item['first_at'].astimezone(zone).date().isoformat(), 'project_id': item['project_id'],
             'project_code': item['project_code'], 'project_attribution': item['project_attribution'],
-            'workflow_identity': item['workflow_identity'], 'status': item['status'], 'reason': item['reason'],
-            'started': item['started_at'] is not None, 'request_linked': bool(item['intents'])}
+            'workflow_identity': item['workflow_identity'], 'workflow_identity_state': item['workflow_state'],
+            'status': item['status'], 'reason': item['reason'],
+            'started': item['started_at'] is not None, 'request_linked': item['request_linked']}
 
 
 def feedback_view(connection, request, *, now=None, attention=None, managed=None, portfolio=None):
     """The AT01 baseline: precise bounds, generation, coverage, parallel populations and bounded detail.
 
     A bad request fails only this slice. Without a successful generation or any collected receipt source the
-    populations are unmeasured (null), never zero.
+    populations are unmeasured (null), never zero. ``attention`` may be a zero-argument callable; it is then read only
+    after the request has been validated and only when the populations are measured.
     """
     now = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
     base = {'contract': FEEDBACK_CONTRACT, 'version': FEEDBACK_VERSION, 'metric_ids': dict(FEEDBACK_METRICS),
@@ -1732,7 +1805,7 @@ def feedback_view(connection, request, *, now=None, attention=None, managed=None
     try:
         parsed = feedback_request(connection, request, now)
     except FeedbackRequestError as error:
-        return {**base, 'status': 'error', 'error': str(error)}
+        return feedback_refusal(now, error)
     zone, start_at, end_at, as_of = parsed['zone'], parsed['start_at'], parsed['end_at'], parsed['as_of']
     generation = _feedback_generation(connection, now)
     sources = _feedback_sources(connection, parsed)
@@ -1784,7 +1857,7 @@ def feedback_view(connection, request, *, now=None, attention=None, managed=None
         for key in FEEDBACK_ANCHORS:
             view[key] = None
         view['detail'] = []
-        view['truncation'] = {'total': None, 'shown': 0, 'omitted': None, 'limit': parsed['detail_limit']}
+        view['truncation'] = feedback_truncation(None, 0, parsed['detail_limit'])
         boundaries['collection'] = {'status': 'unavailable'}
         boundaries['oa_join'] = {'status': 'unavailable'}
         view['request_lineage'] = None
@@ -1800,20 +1873,14 @@ def feedback_view(connection, request, *, now=None, attention=None, managed=None
     filters = parsed['filters']
     first, first_excluded, first_population = _feedback_select(found, filters, 'first_at', start_at, end_at)
     starts, start_excluded, start_population = _feedback_select(found, filters, 'started_at', start_at, end_at)
-    # Original requests: each parent intent once, anchored where any outcome first carries it. A request whose
-    # every carrying outcome is filtered out is excluded with that outcome's reason.
-    request_at, request_outcomes, request_reason = {}, defaultdict(set), {}
+    # Original requests: exactly AT02's request population (request_lineage), so the two counts are one set: each
+    # (producer, parent_intent_id) once, a correction's intent on a command is an intervention rather than a request,
+    # and the same intent text from two producers is two requests.
+    lineage_found, decided = lineage(connection, as_of)
+    _members, request_population, request_eligible, request_excluded = _lineage_requests(lineage_found, decided, start_at, end_at, filters)
+    resolved = {key[1] for key, (request, _gap) in decided.items() if request is not None}
     for item in found:
-        reason = _feedback_excluded(item, filters)
-        for intent, at in item['intents'].items():
-            request_at[intent] = min(at, request_at.get(intent, at))
-            if reason:
-                request_reason.setdefault(intent, reason)
-            else:
-                request_outcomes[intent].add(item['outcome_id'])
-    requested = [intent for intent, at in request_at.items() if start_at <= at < end_at]
-    in_window = sorted(intent for intent in requested if request_outcomes[intent])
-    excluded_requests = Counter(request_reason[intent] for intent in requested if not request_outcomes[intent])
+        item['request_linked'] = item['outcome_id'] in resolved
     days = {}
     for offset in range((parsed['end'] - parsed['start']).days):
         days[(parsed['start'] + dt.timedelta(days=offset)).isoformat()] = 0
@@ -1822,18 +1889,25 @@ def feedback_view(connection, request, *, now=None, attention=None, managed=None
     groups = {}
     for item in first:
         groups.setdefault(item['outcome_kind'], []).append(item)
-    versions = defaultdict(set)
+    versions, invalid_versions = defaultdict(set), set()
     for item in first:
         for producer, version in item['versions']:
-            versions[producer].add(version)
+            # Only an identifier-valid source_version is echoed (the bound AT07 applies); any other value is replaced by its
+            # classification, declared_invalid, and counted.
+            if outcomes.IDENTIFIER_RE.fullmatch(version):
+                versions[producer].add(version)
+            else:
+                versions[producer].add('declared_invalid')
+                invalid_versions.add((producer, version))
     view['source_versions'] = {'receipt_interface': outcomes.RECEIPT_INTERFACE,
                                'producers': {producer: sorted(values)[:FEEDBACK_MAX_SOURCE_VERSIONS] for producer, values in sorted(versions.items())},
-                               'truncated': any(len(values) > FEEDBACK_MAX_SOURCE_VERSIONS for values in versions.values())}
+                               'truncated': any(len(values) > FEEDBACK_MAX_SOURCE_VERSIONS for values in versions.values()),
+                               'invalid_values': len(invalid_versions)}
     view['first_seen_outcomes'] = {
         'metric_id': FEEDBACK_METRICS['first_seen_outcomes'], 'anchor': FEEDBACK_ANCHORS['first_seen_outcomes'],
         'population': first_population, 'excluded': sum(first_excluded.values()), 'excluded_by_reason': first_excluded,
         **_feedback_partition(first), 'started': sum(item['started_at'] is not None for item in first),
-        'request_linked': sum(bool(item['intents']) for item in first),
+        'request_linked': sum(item['request_linked'] for item in first),
         'population_digest': _digest(item['outcome_id'] for item in first),
         'groups': [{'outcome_kind': kind, **_feedback_partition(items)} for kind, items in sorted(groups.items(), key=lambda pair: (pair[0] is None, pair[0] or ''))],
         'by_local_date': [{'date': day, 'eligible': count} for day, count in days.items()],
@@ -1849,11 +1923,15 @@ def feedback_view(connection, request, *, now=None, attention=None, managed=None
     }
     view['linked_original_requests'] = {
         'metric_id': FEEDBACK_METRICS['linked_original_requests'], 'anchor': FEEDBACK_ANCHORS['linked_original_requests'],
-        'population': len(requested), 'requests': len(in_window), 'linked_outcomes': len({oid for intent in in_window for oid in request_outcomes[intent]}),
-        'excluded': sum(excluded_requests.values()), 'excluded_by_reason': dict(sorted(excluded_requests.items())),
-        'first_seen_without_request_link': sum(not item['intents'] for item in first),
-        'population_digest': _digest(in_window),
-        'basis': 'distinct producer parent_intent_id values; an outcome without one is not linked to an original request, never assumed to be one',
+        'population': request_population, 'requests': len(request_eligible),
+        'linked_outcomes': sum(len(keys) for _request, keys, _anchor in request_eligible),
+        'excluded': sum(request_excluded.values()), 'excluded_by_reason': dict(sorted(request_excluded.items())),
+        'first_seen_without_request_link': sum(not item['request_linked'] for item in first),
+        'population_digest': _digest(f'{request[0]}\x1f{request[1]}' for request, _keys, _anchor in request_eligible),
+        'basis': ('the request_lineage population: distinct (producer, parent_intent_id) requests resolved from outcome.started intents '
+                  'and structured parent links, with its anchor, filters and requests_digest (population_digest equals '
+                  'request_lineage.requests_digest). A correction\'s intent on a command is an intervention, not a request; an '
+                  'outcome that reaches no request is not linked to an original request, never assumed to be one.'),
     }
     starts_by_status = view['supported_starts']['by_status']
     boundaries['collection'] = {'status': 'complete' if view['coverage']['status'] == 'complete' else 'partial',
@@ -1863,6 +1941,8 @@ def feedback_view(connection, request, *, now=None, attention=None, managed=None
                              'starts_with_conflicting_link': view['supported_starts']['missing_by_reason'].get('conflicting_delivery_link', 0),
                              'starts_with_delivery_evidence': sum(starts_by_status[key] for key in FEEDBACK_OBSERVED),
                              'detail': 'ingested starts whose owner timing or exact OA Run proof is absent or conflicting at as_of'}
+    if callable(attention):
+        attention = attention()
     view['request_lineage'] = request_lineage_view(connection, parsed)
     view['workflow_comparison'] = workflow_comparison_view(connection, parsed)
     view['involvement'] = involvement_view(connection, parsed, attention=attention)
@@ -1871,8 +1951,7 @@ def feedback_view(connection, request, *, now=None, attention=None, managed=None
     view['matched_comparison'] = matched_comparison_view(connection, parsed, generation=generation, attention=attention, managed=managed)
     ordered = sorted(first, key=lambda item: (-item['first_at'].timestamp(), item['outcome_id']))
     view['detail'] = [_feedback_detail_row(item, zone) for item in ordered[:parsed['detail_limit']]]
-    view['truncation'] = {'total': len(first), 'shown': len(view['detail']), 'omitted': len(first) - len(view['detail']),
-                          'limit': parsed['detail_limit'], 'order': 'first_seen_at descending, then outcome_id ascending'}
+    view['truncation'] = feedback_truncation(len(first), len(view['detail']), parsed['detail_limit'])
     if parsed['findings_requested']:
         try:
             view['findings'] = findings_view(connection, parsed['findings'], view=view, parsed=parsed, starts=starts, sources=sources)
@@ -1890,12 +1969,14 @@ EFFECT_CONFIRMED = frozenset({'succeeded', 'applied', 'ok', 'done', 'published',
 EFFECT_FAILED = frozenset({'failed', 'red', 'rejected'})
 REQUEST_OUTCOME_IDS = 20
 REQUEST_LINEAGE_BASIS = (
-    'A request is one producer parent_intent_id: the intent on the outcome.started receipts of an outcome (else its earliest receipt '
-    'naming one), or the request of the outcome its parent_outcome_id or repair_of names inside the same producer. Identifiers are '
-    'compared only inside one producer; text, timing, session, folder and project never join. Every edge comes from a receipt timed '
-    'at or before as_of. Attempts are distinct attempt_id values per outcome; effects are distinct producer effect_id values, and a '
-    'second receipt for one effect is an acknowledgment, not a second effect. A missing, unresolved, cyclic or contradictory link is a '
-    'named gap; no parent or request is invented.')
+    'A request is one producer parent_intent_id: the intent on the outcome.started receipts of an outcome; else the request of the '
+    'outcome its parent_outcome_id or repair_of names inside the same producer (an intent seen only on a non-start receipt, such as '
+    'an admission command carrying a correction\'s intent, never overrides that link); else, with no link, its earliest receipt '
+    'naming one. Identifiers are compared only inside one producer; text, timing, session, folder and project never join. Every edge '
+    'comes from a receipt timed at or before as_of. Attempts are distinct attempt_id values per outcome; effects are distinct producer '
+    'effect_id values, and a second receipt for one effect is an acknowledgment, not a second effect. A missing, unresolved, cyclic or '
+    'contradictory link is a named gap; a parent loop through an outcome that declares its own request keeps that outcome as the '
+    'root and is reported as cyclic_link. No parent or request is invented.')
 
 
 def _effect_class(status):
@@ -1941,9 +2022,12 @@ def _lineage_outcomes(connection, as_of):
                 # AT07: declared workload class and producer source versions, the event time of each command record
                 # (aligned with command_records) and of the first actor_origin, so a fixed follow-up horizon can apply.
                 'outcome_kinds': set(), 'source_versions': set(), 'command_record_at': [], 'origin_at': None}
+            # AT07: every visible receipt with its event time, so a request is classified only by facts timed by its horizon.
+            item['timed_rows'] = []
         item['receipts'] += 1
         item['first_at'] = min(item['first_at'], at)
         item['last_at'] = max(item['last_at'], at)
+        item['timed_rows'].append((at, r))
         kind, get = r.get('kind'), r.get
         intent = value('parent_intent_id', get('parent_intent_id'))
         actor = value('actor_origin', get('actor_origin'))
@@ -2042,11 +2126,14 @@ def _resolve_requests(found):
         producer = key[0]
         if len(item['start_intents']) > 1:
             decided[key] = (None, 'contradictory_request')
-        elif item['start_intents'] or item['first_intent']:
-            decided[key] = ((producer, next(iter(item['start_intents'])) if item['start_intents'] else item['first_intent']), None)
+        elif item['start_intents']:
+            decided[key] = ((producer, next(iter(item['start_intents']))), None)
         elif not item['links']:
-            decided[key] = (None, 'no_request_link')
+            # Legacy fallback: an outcome with no start intent and no structured link takes the earliest intent it carries.
+            decided[key] = ((producer, item['first_intent']), None) if item['first_intent'] else (None, 'no_request_link')
         else:
+            # An explicit parent_outcome_id or repair_of link outranks an intent seen only on a non-start receipt (for
+            # example an admission command carrying a correction's intent): the outcome stays with the linked request.
             pending.append(key)
             for target in item['links']:
                 if (producer, target) in found:
@@ -2083,8 +2170,62 @@ def _resolve_requests(found):
     return decided
 
 
+def _parent_cycles(found):
+    """The outcomes on a parent_outcome_id/repair_of loop: a strongly connected set of two or more, or a self link.
+
+    Iterative (Tarjan), so a long chain or a loop never recurses.
+    """
+    edges = {key: [(key[0], target) for target in item['links'] if (key[0], target) in found] for key, item in found.items()}
+    index, low, on_stack, stack, cyclic = {}, {}, set(), [], set()
+    counter = 0
+    for root in found:
+        if root in index:
+            continue
+        index[root] = low[root] = counter
+        counter += 1
+        stack.append(root)
+        on_stack.add(root)
+        work = [(root, iter(edges[root]))]
+        while work:
+            node, children = work[-1]
+            descended = False
+            for child in children:
+                if child not in index:
+                    index[child] = low[child] = counter
+                    counter += 1
+                    stack.append(child)
+                    on_stack.add(child)
+                    work.append((child, iter(edges[child])))
+                    descended = True
+                    break
+                if child in on_stack:
+                    low[node] = min(low[node], index[child])
+            if descended:
+                continue
+            work.pop()
+            if work:
+                low[work[-1][0]] = min(low[work[-1][0]], low[node])
+            if low[node] == index[node]:
+                component = []
+                while True:
+                    member = stack.pop()
+                    on_stack.discard(member)
+                    component.append(member)
+                    if member == node:
+                        break
+                if len(component) > 1 or node in edges[node]:
+                    cyclic.update(component)
+    return cyclic
+
+
 def _request_role(key, item, found, decided):
-    """root, child, fork or repair, and whether a parent edge contradicts the outcome's own request."""
+    """root, child, fork or repair, and whether a parent edge contradicts the outcome's own request.
+
+    An outcome that declares its own request on outcome.started and whose parent links loop back to it is that request's
+    root: its declared origin and attempts are kept, and the loop is reported as cyclic_link by the reader.
+    """
+    if item.get('on_cycle') and item['start_intents']:
+        return 'root', False
     request = decided[key][0]
     producer = key[0]
     parents = [(producer, t) for t, fields in item['links'].items() if 'parent_outcome_id' in fields and (producer, t) in found]
@@ -2101,9 +2242,20 @@ def _lineage_excluded(item, filters):
     return _feedback_excluded({'project_ids': item['projects'], 'workflows': item['workflows']}, filters)
 
 
+FILTER_SEMANTICS = (
+    'With a project_id or workflow_identity filter a request is eligible when at least one of its outcomes passes the filter. '
+    'Per-outcome facts (outcomes, attempts, effects, results, reviews, delivery and result stages) then come only from the outcomes '
+    'that pass; the request\'s other outcomes are counted in outcomes_outside_filter and never mixed in. Request-level facts '
+    '(the anchor, the request origin, interventions and confirmed attention) belong to the whole request.')
+
+
 def _lineage_requests(found, decided, start_at, end_at, filters):
     """(members, population, eligible [(request, keys, anchor)], excluded-by-reason): the one request population every
-    request-level view (AT02 lineage, AT03 comparison) uses, so their totals are the same set."""
+    request-level view (AT01 to AT07) uses, so their totals are the same set.
+
+    ``members`` keeps every outcome of a request. Each eligible entry carries only the outcomes that pass the filters (all of
+    them without a filter); the anchor is the whole request's, so a filter never moves a request in or out of the window.
+    """
     members = defaultdict(list)
     for key, (request, _gap) in decided.items():
         if request is not None:
@@ -2118,16 +2270,61 @@ def _lineage_requests(found, decided, start_at, end_at, filters):
         if all(reasons):
             excluded[reasons[0]] += 1
             continue
-        eligible.append((request, keys, anchor))
+        eligible.append((request, [key for key, reason in zip(keys, reasons) if not reason], anchor))
     return members, population, eligible, excluded
+
+
+def _filter_block(members, eligible, filters):
+    """How a filtered read treated the eligible requests' outcomes; every outcome of an eligible request is in or outside."""
+    outside = sum(len(members[request]) - len(keys) for request, keys, _anchor in eligible)
+    return {'applied': dict(filters), 'outcomes_outside_filter': outside,
+            'requests_with_outcomes_outside_filter': sum(len(members[request]) > len(keys) for request, keys, _anchor in eligible),
+            'semantics': FILTER_SEMANTICS}
 
 
 def lineage(connection, as_of):
     """The memoized structured-link pass and request resolution of one read at ``as_of``."""
     def build():
         found = _lineage_outcomes(connection, as_of)
+        for key in _parent_cycles(found):
+            found[key]['on_cycle'] = True
         return found, _resolve_requests(found)
     return read_memo(connection, ('request_lineage', as_of), build)
+
+
+def _intervention_owners(connection, as_of):
+    """AT04's distinct command units of every request at as_of and the requests each intervention unit belongs to.
+
+    One rule for every section: a command seen with conflicting origins is unknown, and an intervention intent named by two
+    requests belongs to neither.
+    """
+    def build():
+        found, decided = lineage(connection, as_of)
+        members = defaultdict(list)
+        for key, (request, _gap) in decided.items():
+            if request is not None:
+                members[request].append(key)
+        command_cache, unit_owners = {}, defaultdict(set)
+        for request, keys in members.items():
+            commands = command_cache[request] = _command_units(found, keys)
+            for unit in _intervention_units(request, commands)[0]:
+                unit_owners[unit].add(request)
+        return command_cache, unit_owners
+    return read_memo(connection, ('intervention_owners', as_of), build)
+
+
+def _human_authenticated(request, commands):
+    """Whether a distinct command whose single origin is human-authenticated carries the request's own intent."""
+    return any(entry['origin'] == 'human-authenticated' and request[1] in entry['intents']
+               for (producer, _command), entry in commands.items() if producer == request[0])
+
+
+def _event_conflicts(connection, as_of):
+    """Distinct conflicting deliveries recorded at or before as_of (the table exists once a collection has seen one)."""
+    if not observatory.has_table(connection, 'outcome_event_conflicts'):
+        return 0
+    return sum(1 for row in connection.execute('SELECT observed_at FROM outcome_event_conflicts')
+               if (at := usage.parse_timestamp(row[0])) is not None and at <= as_of)
 
 
 def request_lineage_view(connection, parsed, *, performance=None):
@@ -2137,6 +2334,7 @@ def request_lineage_view(connection, parsed, *, performance=None):
     found, decided = lineage(connection, as_of)
     excluded_reason = lambda item: _lineage_excluded(item, filters)
     members, population, eligible, excluded = _lineage_requests(found, decided, start_at, end_at, filters)
+    command_cache, _unit_owners = _intervention_owners(connection, as_of)
     gaps = Counter()
     effect_owners = defaultdict(set)
     for request, keys in members.items():
@@ -2155,6 +2353,8 @@ def request_lineage_view(connection, parsed, *, performance=None):
         for key in keys:
             if roles[key][1]:
                 request_gaps['contradictory_parent_request'] += 1
+            if found[key].get('on_cycle'):
+                request_gaps['cyclic_link'] += 1
             if len(found[key]['environments']) > 1:
                 request_gaps['environment_conflict'] += 1
         roots = [key for key in keys if roles[key][0] == 'root']
@@ -2191,8 +2391,11 @@ def request_lineage_view(connection, parsed, *, performance=None):
         statuses = [(performance.get(key[1]) or {}).get('status') for key in keys]
         verified = sum(status in ('delivered', 'repaired') for status in statuses)
         delivered_requests += verified > 0
-        declared = set().union(*(found[key]['origins'] for key in roots)) if roots else set()
-        authenticated = any(request[1] in found[key]['authenticated'] for key in keys)
+        # The origin is request-level: the declared origins of all the request's root outcomes, and the same distinct
+        # command units AT04 uses (a command seen with conflicting origins is unknown and never authenticates a human).
+        all_roles = {key: _request_role(key, found[key], found, decided)[0] for key in members[request]}
+        declared = set().union(*(found[key]['origins'] for key, role in all_roles.items() if role == 'root'))
+        authenticated = _human_authenticated(request, command_cache[request])
         if not declared:
             origin, why = ('manual', None) if authenticated else ('unknown', 'not_declared')
         elif len(declared) > 1:
@@ -2242,10 +2445,7 @@ def request_lineage_view(connection, parsed, *, performance=None):
                           'effects_on_shared_targets': sum(len(effects) for effects in shared_targets.values()),
                           'basis': 'distinct producer effect_id; confirmed by a succeeded, applied, ok, done, published, delivered or passed '
                                    'status, failed by failed, red or rejected, otherwise uncertain. Uncertain dispatches are never proven.'})
-    # The conflict table exists only once a collection has seen a conflicting delivery; until then no statement is added.
-    conflicts = 0
-    if observatory.has_table(connection, 'outcome_event_conflicts'):
-        conflicts = connection.execute('SELECT count(*) FROM outcome_event_conflicts').fetchone()[0]
+    conflicts = _event_conflicts(connection, as_of)
     rows.sort(key=lambda row: (-row['anchor_at'].timestamp(), row['producer'], row['request_id']))
     limit = parsed['detail_limit']
     detail = []
@@ -2261,14 +2461,16 @@ def request_lineage_view(connection, parsed, *, performance=None):
         'anchor': 'the earliest receipt, timed at or before as_of, of any outcome that belongs to the request', 'basis': REQUEST_LINEAGE_BASIS,
         'population': population, 'eligible': len(rows), 'excluded': sum(excluded.values()), 'excluded_by_reason': dict(sorted(excluded.items())),
         'requests_digest': _digest(f'{row["producer"]}\x1f{row["request_id"]}' for row in rows),
+        'filter': _filter_block(members, eligible, filters),
         'identities': identities, 'effects': effects_block,
         'delivery': {'requests_with_verified_delivery': delivered_requests,
                      'verified_delivered_outcomes': sum(row['verified_delivered_outcomes'] for row in rows),
                      'requests_without_verified_delivery': len(rows) - delivered_requests,
                      'basis': 'task-owner timing or the exact OA Run proof per outcome (performance); a missing link is unknown, not a failure'},
         'origin': {'by_origin': origin_counts, 'unknown_by_reason': dict(sorted(origin_unknown.items())),
-                   'basis': 'the producer request_origin on the request\'s root outcomes; manual also needs a human-authenticated command carrying '
-                            'the request\'s intent. A command parent alone never authenticates a human.'},
+                   'basis': 'the producer request_origin on the request\'s root outcomes; manual also needs a distinct command (AT04\'s '
+                            'command units) whose only origin is human-authenticated and which carries the request\'s intent. A command '
+                            'seen with conflicting origins is unknown, and a command parent alone never authenticates a human.'},
         'outcomes_without_request': {
             'total': len(orphans), 'by_reason': dict(sorted(orphan_reasons.items())),
             'detail': [{'producer': key[0], 'outcome_id': key[1], 'reason': gap, 'first_seen_at': _feedback_iso(item['first_at'])}
@@ -2277,7 +2479,8 @@ def request_lineage_view(connection, parsed, *, performance=None):
         'gaps': {'by_reason': dict(sorted(gaps.items())), 'event_id_conflicts': conflicts,
                  'orphan_receipts': sum(item['receipts'] for _key, _gap, item in orphans),
                  'receipts_without_outcome': None, 'receipts_without_outcome_reason': 'outside_the_shared_receipt_pass',
-                 'detail': ('event_id_conflicts counts distinct conflicting deliveries ever seen (not windowed); the stored original is kept. '
+                 'detail': ('event_id_conflicts counts distinct conflicting deliveries recorded at or before as_of (not limited to the read '
+                            'dates); the stored original is kept. '
                             'orphan_receipts counts the receipts of outcomes first seen in the window that reach no request. Receipts that '
                             'name no outcome cannot reach a request and are not read here.')},
         'optional_evidence': {'receipts_with': {field: evidence.get(field, 0) for field in outcomes.EVIDENCE_FIELDS
@@ -2309,10 +2512,14 @@ WORKFLOW_DIMENSIONS = {
     'client': ('declared', 'the receipt client the producer recorded; the client, which is not the provider'),
     'requested_model': ('declared', 'model on the root outcomes\' outcome.started receipts: the producer\'s requested setting'),
     'requested_effort': ('declared', 'effort on the root outcomes\' outcome.started receipts: the producer\'s requested setting'),
-    'observed_model': ('observed', 'models the provider transcripts of the request\'s bound native sessions recorded; more than one '
-                                   '(a model switch or mixed sessions) is multiple'),
-    'observed_effort': ('observed', 'effort the provider transcripts of the bound sessions recorded per turn'),
-    'observed_client': ('observed', 'client the provider transcripts of the bound sessions recorded'),
+    'observed_model': ('observed', 'models the provider transcripts of the request\'s bound native sessions recorded at or before as_of; '
+                                   'more than one (a model switch or mixed sessions) is multiple. Session-level models count only for a '
+                                   'session last observed by as_of; otherwise only turns started by then count, and without them the '
+                                   'value is unknown (not_reconstructable_at_cutoff)'),
+    'observed_effort': ('observed', 'effort the provider transcripts of the bound sessions recorded per turn, for turns started at or '
+                                    'before as_of'),
+    'observed_client': ('observed', 'client the provider transcripts of the bound sessions recorded at or before as_of, by the same '
+                                    'session and turn rule as observed_model'),
     'host': ('declared', 'receipt host_os: where the provider process ran, never the working-directory filesystem'),
     'execution_environment': ('derived', 'the bound sessions\' working directories (a drive-letter or UNC path ran on Windows, a POSIX '
                                          'path on WSL); independent of the transcript folder and host'),
@@ -2353,7 +2560,13 @@ def _declared(values, pattern):
     return _one(valid, None)
 
 
-def _session_facts(connection, cache, session):
+def _session_facts(connection, cache, session, as_of=None):
+    """Folder, execution environment and the observed model, effort and client of one bound session at ``as_of``.
+
+    Turn evidence (signal_turns) counts only for turns that started at or before as_of. Session-level values carry no
+    time, so they count only when the session's last observation is at or before as_of; otherwise, without turn
+    evidence for that value, it is not reconstructable at the cutoff (never filled from later data).
+    """
     if session in cache:
         return cache[session]
     import consumer  # consumer imports this module; its session reader owns the folder and working-directory rules
@@ -2362,22 +2575,39 @@ def _session_facts(connection, cache, session):
     row = consumer.sessions_view(connection, [(vendor, session_id)])[0]
     facts = None
     if row['status'] == 'observed':
-        models = [m for m in row.get('models') or [] if isinstance(m, str)]
-        facts = {'folder': str(row['project_id']), 'execution': row['execution_env'],
-                 'models': set(models), 'efforts': set(), 'clients': set(), 'switches': 0}
+        last = usage.parse_timestamp(row.get('last_observed_at'))
+        complete = as_of is None or (last is not None and last <= as_of)
+        session_models = {m for m in row.get('models') or [] if isinstance(m, str)}
+        session_clients, switches = set(), 0
         if observatory.has_table(connection, 'signal_sessions'):
             for signal in connection.execute('SELECT client, models_json, model_switches FROM signal_sessions WHERE session_id=? AND vendor=?',
                                              (session_id, vendor)):
                 if signal['client']:
-                    facts['clients'].add(str(signal['client']))
+                    session_clients.add(str(signal['client']))
                 try:
-                    facts['models'] |= {m for m in json.loads(signal['models_json'] or '[]') if isinstance(m, str)}
+                    session_models |= {m for m in json.loads(signal['models_json'] or '[]') if isinstance(m, str)}
                 except (TypeError, ValueError):
                     pass
-                facts['switches'] += int(signal['model_switches'] or 0)
+                switches += int(signal['model_switches'] or 0)
+        turn_models, turn_clients, efforts = set(), set(), set()
         if observatory.has_table(connection, 'signal_turns'):
-            facts['efforts'] = {str(r[0]) for r in connection.execute(
-                'SELECT DISTINCT effort FROM signal_turns WHERE session_id=? AND vendor=? AND effort IS NOT NULL', (session_id, vendor))}
+            for turn in connection.execute('SELECT started_at, model, client, effort FROM signal_turns WHERE session_id=? AND vendor=?',
+                                           (session_id, vendor)):
+                started = usage.parse_timestamp(turn['started_at'])
+                if as_of is not None and (started is None or started > as_of):
+                    continue
+                if turn['model']:
+                    turn_models.add(str(turn['model']))
+                if turn['client']:
+                    turn_clients.add(str(turn['client']))
+                if turn['effort'] is not None:
+                    efforts.add(str(turn['effort']))
+        facts = {'folder': str(row['project_id']), 'execution': row['execution_env'], 'efforts': efforts,
+                 'models': (session_models | turn_models) if complete else turn_models,
+                 'clients': (session_clients | turn_clients) if complete else turn_clients,
+                 'switches': switches if complete else int(len(turn_models) > 1),
+                 'models_reconstructable': complete or bool(turn_models),
+                 'clients_reconstructable': complete or bool(turn_clients)}
     cache[session] = facts
     return facts
 
@@ -2396,11 +2626,13 @@ def _oa_project(projects, links, public):
     return WORKFLOW_UNKNOWN, 'unmapped_project'
 
 
-def _request_values(connection, keys, found, decided, performance, fields, links, public, cache, request, *, read_sessions=True):
+def _request_values(connection, keys, found, decided, performance, fields, links, public, cache, request, *, read_sessions=True,
+                    as_of=None):
     """AT03's classification of one request: {dimension: (value, unknown reason)} and the facts its counters need.
 
     Shared with the AT07 matched comparison so both use one unit of analysis. Without ``read_sessions`` the
     session-derived dimensions (folder, execution environment, observed model, effort and client) are not read.
+    With ``as_of`` the observed settings use only evidence at or before it (see _session_facts).
     """
     roles = {key: _request_role(key, found[key], found, decided)[0] for key in keys}
     roots = [key for key in keys if roles[key] == 'root'] or list(keys)
@@ -2445,7 +2677,7 @@ def _request_values(connection, keys, found, decided, performance, fields, links
     else:
         values['channel'] = _one(channels - {'unknown'}, None)
     sessions = {session for key in keys for session in found[key]['sessions']}
-    facts = [f for f in (_session_facts(connection, cache, session) for session in sorted(sessions)) if f is not None] if read_sessions else []
+    facts = [f for f in (_session_facts(connection, cache, session, as_of) for session in sorted(sessions)) if f is not None] if read_sessions else []
     no_session = 'no_bound_session' if not sessions else 'session_not_observed'
     if facts:
         values['folder_project'] = _one({f['folder'] for f in facts}, None)
@@ -2459,6 +2691,11 @@ def _request_values(connection, keys, found, decided, performance, fields, links
             values['observed_effort'] = (WORKFLOW_UNKNOWN, 'not_observed')
         if values['observed_client'][1] == 'not_declared':
             values['observed_client'] = (WORKFLOW_UNKNOWN, 'not_observed')
+        # A session still active after as_of whose value has no turn evidence by then cannot be read at that cutoff.
+        if not all(f['models_reconstructable'] for f in facts):
+            values['observed_model'] = (WORKFLOW_UNKNOWN, 'not_reconstructable_at_cutoff')
+        if not all(f['clients_reconstructable'] for f in facts):
+            values['observed_client'] = (WORKFLOW_UNKNOWN, 'not_reconstructable_at_cutoff')
         switch = any(f['switches'] or len(f['models']) > 1 for f in facts)
     elif read_sessions:
         for name in ('folder_project', 'execution_environment', 'observed_model', 'observed_effort', 'observed_client'):
@@ -2490,7 +2727,7 @@ def workflow_comparison_view(connection, parsed):
     kinds = Counter()
     switches = 0
     for request, keys, _anchor in eligible:
-        values, info = _request_values(connection, keys, found, decided, performance, fields, links, public, cache, request)
+        values, info = _request_values(connection, keys, found, decided, performance, fields, links, public, cache, request, as_of=as_of)
         roles = info['roles']
         kinds['receipts_with_kind'] += info['kind_receipts']
         definitions[info['definition_state']] += 1
@@ -2649,17 +2886,19 @@ def involvement_view(connection, parsed, *, attention=None):
     """AT04: attributable human interventions per request, confirmed request attention and observed timing, kept apart."""
     as_of, zone, start_at, end_at = parsed['as_of'], parsed['zone'], parsed['start_at'], parsed['end_at']
     found, decided = lineage(connection, as_of)
-    members, population, eligible, excluded = _lineage_requests(found, decided, start_at, end_at, parsed['filters'])
+    filters = parsed['filters']
+    members, population, eligible, excluded = _lineage_requests(found, decided, start_at, end_at, filters)
     ledger_read = isinstance(attention, dict) and attention.get('status') == 'read'
     ledger_status = 'read' if ledger_read else attention.get('status', 'unavailable') if isinstance(attention, dict) else 'not_provided'
+    ledger_reason = attention.get('reason') if isinstance(attention, dict) else 'not_provided'
+    # A timer that was never used (no ledger records) or holds no valid stopped interval by as_of measures nothing: its
+    # attention is unknown (null), never an observed zero. A used timer makes a zero a measured zero.
+    timer_used = ledger_read and any(i['ended_at'] <= as_of for i in attention['intervals'].values())
+    if ledger_read and not timer_used:
+        ledger_reason = 'no_timer_ledger' if attention.get('ledger_records') == 0 else 'no_valid_stopped_interval'
 
     # Intent -> requests, over every request (not only the window), so an intent or interval shared by two requests is ambiguous.
-    unit_owners, command_cache = defaultdict(set), {}
-    for request, keys in members.items():
-        commands = command_cache[request] = _command_units(found, keys)
-        units, _owned, _ownerless = _intervention_units(request, commands)
-        for unit in units:
-            unit_owners[unit].add(request)
+    command_cache, unit_owners = _intervention_owners(connection, as_of)
 
     def references(request, keys):
         """(interval id, reason or None, receipt time) for each stopped-interval reference on the request's receipts."""
@@ -2774,11 +3013,18 @@ def involvement_view(connection, parsed, *, attention=None):
         if request is None and start_at <= item['first_at'] < end_at and item['bindings']:
             rejected['no_request'] += len(item['bindings'])
             totals['interval_references'] += len(item['bindings'])
-    # Project scope: stopped, valid intervals that ended in the window at or before as_of and confirmed for no request.
-    project_scope = None
-    if ledger_read:
+    # Project scope: stopped, valid intervals that ended in the window at or before as_of and confirmed for no request. Timer
+    # intervals carry the project code, so a project filter keeps only the code its receipt project_id is explicitly linked to.
+    project_scope, project_scope_reason, scope_code = None, None if timer_used else ledger_reason, None
+    if timer_used and 'project_id' in filters:
+        import consumer  # the existing explicit OA Project links; consumer imports this module at load time
+        scope_code = consumer._oa_project_codes(connection)[0].get(filters['project_id'])
+        if scope_code is None:
+            project_scope_reason = 'project_filter_not_linked'
+    if timer_used and project_scope_reason is None:
         unbound = [i for event_id, i in attention['intervals'].items()
-                   if event_id not in confirmed_ids and start_at <= i['ended_at'] < end_at and i['ended_at'] <= as_of]
+                   if event_id not in confirmed_ids and start_at <= i['ended_at'] < end_at and i['ended_at'] <= as_of
+                   and (scope_code is None or i['project_id'] == scope_code)]
         by_project = Counter()
         for i in unbound:
             by_project[i['project_id']] += i['seconds']
@@ -2813,16 +3059,18 @@ def involvement_view(connection, parsed, *, attention=None):
                              'requests counts for neither',
             'basis': INTERVENTION_BASIS},
         'attention': {
-            'status': 'observed' if ledger_read else ledger_status,
-            'ledger': {'status': ledger_status, 'reason': attention.get('reason') if isinstance(attention, dict) else 'not_provided'},
-            'confirmed': {'seconds': totals['confirmed_seconds'] if ledger_read else None, 'intervals': totals['confirmed_intervals'],
+            'status': 'observed' if timer_used else 'not_observed' if ledger_read else ledger_status,
+            'ledger': {'status': ledger_status, 'reason': ledger_reason},
+            'confirmed': {'seconds': totals['confirmed_seconds'] if timer_used else None, 'intervals': totals['confirmed_intervals'],
                           'requests': confirmed},
             'coverage': {'requests_with_confirmed_attention': confirmed, 'eligible_requests': len(eligible),
                          'requests_unknown': len(eligible) - confirmed},
             'references': {'total': totals['interval_references'], 'accepted': totals['confirmed_intervals'] + totals['repeated_attestations'],
                            'repeated_attestations': totals['repeated_attestations'],
                            'rejected_by_reason': {name: rejected.get(name, 0) for name in BINDING_REJECTIONS}},
-            'project_scope': project_scope,
+            'project_scope': project_scope, 'project_scope_reason': project_scope_reason,
+            'project_scope_filter': {'project_id': filters.get('project_id'), 'project_code_linked': scope_code is not None}
+                                    if 'project_id' in filters else None,
             'not_attention': ['receipt spans', 'waits', 'turns', 'model time', 'session elapsed time'],
             'basis': ATTENTION_BASIS},
         'observed': {
@@ -2935,14 +3183,11 @@ def _request_evidence(keys, found, performance, owners, end_at):
     counters = Counter()
     not_counted = Counter()
     produced, checks, uses, benefits = [], {}, [], []
-    verdict_receipts, feedback_ids, corrections = [], set(), set()
+    verdict_receipts, feedback_ids = [], set()
     version_born = {}
     for key in keys:
         item = found[key]
         producer, oid = key
-        for _command, actor, intent, category in item['command_records']:
-            if actor == 'human-authenticated' and category == 'correction':
-                corrections.add((producer, intent or _command))
         for at, r in item['result_rows']:
             kind = r.get('kind')
             identity = (producer, str(r.get('feedback_id') or r.get('event_id')))
@@ -2972,7 +3217,9 @@ def _request_evidence(keys, found, performance, owners, end_at):
                 else:
                     verdict_receipts.append((identity, at, oid, outcomes.evidence_value('result_version', r.get('result_version')), r['verdict']))
             use = outcomes.evidence_value('observed_use', r.get('observed_use'))
-            if use in ('used', 'not-used'):
+            # On a reference (a valid upstream_outcome_id) observed_use qualifies that AT06 link's use of the upstream result,
+            # never a use of this request's own result.
+            if use in ('used', 'not-used') and not outcomes.evidence_value('upstream_outcome_id', r.get('upstream_outcome_id')):
                 uses.append(((producer, str(outcomes.evidence_value('use_id', r.get('use_id')) or r.get('event_id'))), at, use))
             benefit = outcomes.evidence_value('benefit', r.get('benefit'))
             if benefit in ('stated', 'not-stated'):
@@ -3069,7 +3316,8 @@ def _request_evidence(keys, found, performance, owners, end_at):
     facts = {'produced': produced_fact, 'delivered': delivered_fact, 'verified': verified_fact, 'used': used_fact,
              'accepted': accepted_fact, 'needs_changes': needs_fact, 'benefit': benefit_fact}
     conflicts = [entry for entry in history if entry['verdict'] == 'conflicting']
-    return facts, history, outcome_states, not_counted, counters, len(corrections), len(feedback_ids), conflicts
+    # Corrections are not counted here: result_evidence_view uses involvement's intervention units (one rule).
+    return facts, history, outcome_states, not_counted, counters, len(feedback_ids), conflicts
 
 
 RESULT_PROJECT_SCOPE = {
@@ -3084,7 +3332,8 @@ def result_evidence_view(connection, parsed, *, performance=None):
     performance = performance if performance is not None else performance_rows(connection, as_of)
     owners = _owner_delivery(connection, as_of)
     found, decided = lineage(connection, as_of)
-    _members, population, eligible, excluded = _lineage_requests(found, decided, start_at, end_at, filters)
+    members, population, eligible, excluded = _lineage_requests(found, decided, start_at, end_at, filters)
+    command_cache, unit_owners = _intervention_owners(connection, as_of)
     by_state = {fact: {state: 0 for state in RESULT_FACT_STATES[fact]} for fact in RESULT_FACTS}
     outcomes_by_state = {state: 0 for state in DELIVERY_OUTCOME_STATES}
     not_counted = {reason: 0 for reason in VERDICT_NOT_COUNTED}
@@ -3093,7 +3342,18 @@ def result_evidence_view(connection, parsed, *, performance=None):
     rows = []
     for request, keys, anchor in eligible:
         keys = sorted(keys)
-        facts, history, states, skipped, extra, corrections, feedback, conflicts = _request_evidence(keys, found, performance, owners, end_at)
+        facts, history, states, skipped, extra, feedback, conflicts = _request_evidence(keys, found, performance, owners, end_at)
+        # Corrections are AT04's intervention units: a distinct command with the single origin human-authenticated, its
+        # intent other than the request's own, and the one category correction. A unit named by two requests counts for
+        # neither (reported as shared), exactly as in involvement.
+        corrections = shared_corrections = 0
+        for unit, data in _intervention_units(request, command_cache[request])[0].items():
+            if _unit_category(data['categories'])[0] != 'correction':
+                continue
+            if len(unit_owners[unit]) > 1:
+                shared_corrections += 1
+            else:
+                corrections += 1
         for fact, value in facts.items():
             by_state[fact][value['state']] += 1
         for state in states.values():
@@ -3106,12 +3366,14 @@ def result_evidence_view(connection, parsed, *, performance=None):
         conflicting_versions.extend({'producer': request[0], 'request_id': request[1], 'outcome_id': entry['outcome_id'],
                                      'version': entry['version']} for entry in conflicts)
         reviewed = bool(history)
-        totals.update({'reviewed': reviewed, 'accepted': facts['accepted']['state'] == 'accepted',
-                       'needs_changes': facts['needs_changes']['state'] == 'observed', 'known_used': facts['used']['state'] == 'used',
-                       'explicit_benefit': facts['benefit']['state'] == 'stated',
-                       'delivered_unanswered': facts['delivered']['state'] == 'verified' and not reviewed,
-                       'acknowledged_without_verified_delivery': facts['delivered']['acknowledged_without_verified_delivery'],
-                       'corrections': corrections, 'feedback': feedback})
+        # int(): a Counter that starts empty stores the first mapping's values as given, so a bool would leak into the counts.
+        totals.update({name: int(value) for name, value in {
+            'reviewed': reviewed, 'accepted': facts['accepted']['state'] == 'accepted',
+            'needs_changes': facts['needs_changes']['state'] == 'observed', 'known_used': facts['used']['state'] == 'used',
+            'explicit_benefit': facts['benefit']['state'] == 'stated',
+            'delivered_unanswered': facts['delivered']['state'] == 'verified' and not reviewed,
+            'acknowledged_without_verified_delivery': facts['delivered']['acknowledged_without_verified_delivery'],
+            'corrections': corrections, 'corrections_in_multiple_requests': shared_corrections, 'feedback': feedback}.items()})
         ordered_ids = [key[1] for key in keys]
         rows.append({'request_id': request[1], 'producer': request[0], 'anchor_at': anchor, **facts,
                      'verdict_history': history[-RESULT_HISTORY_LIMIT:], 'verdict_history_omitted': max(0, len(history) - RESULT_HISTORY_LIMIT),
@@ -3141,10 +3403,13 @@ def result_evidence_view(connection, parsed, *, performance=None):
         'totals': {'eligible': count, 'reviewed': totals['reviewed'], 'unanswered': count - totals['reviewed'],
                    'accepted': totals['accepted'], 'needs_changes': totals['needs_changes'], 'known_used': totals['known_used'],
                    'explicit_benefit': totals['explicit_benefit'], 'delivered_unanswered': totals['delivered_unanswered'],
-                   'corrections': totals['corrections'], 'feedback': totals['feedback'],
+                   'corrections': totals['corrections'], 'corrections_in_multiple_requests': totals['corrections_in_multiple_requests'],
+                   'feedback': totals['feedback'],
                    'basis': 'independent counts over the same eligible requests; none is a subset of another and no rate between them '
                             'is implied. reviewed counts requests with at least one authenticated verdict; unanswered is the rest, '
-                            'never a rejection.'},
+                            'never a rejection. corrections uses involvement\'s intervention units (category correction); one '
+                            'named by two requests counts for neither and adds one to corrections_in_multiple_requests for each '
+                            'request that names it.'},
         'facts': facts_block,
         'delivery': {'outcomes': sum(outcomes_by_state.values()), 'outcomes_by_state': outcomes_by_state,
                      'original_failures_preserved': counters['original_failures_preserved'],
@@ -3192,6 +3457,9 @@ LINK_GAPS = {
     'reference_without_use_id': ('use_id', 'a reference names an upstream result but no use identity'),
     'reference_without_request': ('parent_intent_id', 'a reference is on an outcome that resolves to no request'),
 }
+# Kept apart from LINK_GAPS: a producer that never emitted the reference fields leaves links unobserved, not a defective reference.
+LINK_NOT_EMITTED = ('upstream_outcome_id', 'the producer has emitted no upstream_outcome_id on any receipt at as_of, so its links, '
+                                           'enablement and benefit are not observed (null), never zero')
 DOWNSTREAM_USE_BASIS = (
     'A directed link exists only where a receiving request\'s own receipt names a valid upstream_outcome_id, its '
     'upstream_result_version and a use_id, read at or before as_of through the restricted receipt pass. Receiving requests are the '
@@ -3331,7 +3599,9 @@ def _acquisition(connection, verified, found, as_of, public, managed, portfolio)
     sessions = managed.get() if isinstance(managed, ManagedSessions) else managed
     if sessions is None:
         sessions = read_memo(connection, 'downstream_managed_sessions', lambda: _managed_sessions(connection))
-    receipts = _receipts(connection)
+    # Receipts and session owners as they stood at the cutoff: a later receipt never changes this read's acquisition.
+    receipts = _receipts_at(connection, as_of)
+    sessions = _sessions_at(connection, sessions, receipts, as_of)
     cutoff = _feedback_iso(as_of)
     union = lambda ids: _summary(phase_usage_union(connection, sorted(ids), finished_at=cutoff, managed=sessions, receipts=receipts))
     upstream_ids, receiving_ids, owner, upstream_spans, receiving_spans = set(), set(), {}, {}, {}
@@ -3392,11 +3662,23 @@ def downstream_use_view(connection, parsed, *, managed=None, portfolio=None):
     performance = performance_rows(connection, as_of)
     owners = _owner_delivery(connection, as_of)
     found, decided = lineage(connection, as_of)
-    _members, population, eligible, excluded = _lineage_requests(found, decided, start_at, end_at, filters)
-    producers = sorted({request[0] for request, _keys, _anchor in eligible})
+    members, population, eligible, excluded = _lineage_requests(found, decided, start_at, end_at, filters)
+    eligible_requests = {request for request, _keys, _anchor in eligible}
+    producers = sorted({request[0] for request in eligible_requests})
     receipts_with = {producer: Counter() for producer in producers}
+    # A producer has emitted the reference fields when any receipt visible at as_of, in any window or project, carries a valid
+    # upstream_outcome_id; until then its links are not observed (null), never an observed zero.
+    emitted = defaultdict(set)
+    for key, item in found.items():
+        for _at, r in item['link_rows']:
+            if value('upstream_outcome_id', r.get('upstream_outcome_id')):
+                emitted[key[0]].update(field for field in LINK_FIELDS if value(field, r.get(field)))
     gaps, claims, requests, unlinked_benefits = Counter(), {}, {}, set()
-    for request, keys, anchor in eligible:
+    # Claims come from every request visible at as_of, so a cycle is judged on the whole claimed graph; the window and
+    # filters only choose which claims are reported and counted.
+    for request, keys in members.items():
+        in_scope = request in eligible_requests
+        anchor = min(found[key]['first_at'] for key in keys)
         producer = request[0]
         rows = {}
         for key in sorted(keys):
@@ -3410,9 +3692,10 @@ def downstream_use_view(connection, parsed, *, managed=None, portfolio=None):
             version = value('upstream_result_version', r.get('upstream_result_version'))
             use = value('use_id', r.get('use_id'))
             if upstream:
-                receipts_with[producer].update({'upstream_outcome_id': 1, 'upstream_result_version': bool(version), 'use_id': bool(use)})
-                gaps[producer, 'reference_without_version'] += not version
-                gaps[producer, 'reference_without_use_id'] += not use
+                if in_scope:
+                    receipts_with[producer].update({'upstream_outcome_id': 1, 'upstream_result_version': bool(version), 'use_id': bool(use)})
+                    gaps[producer, 'reference_without_version'] += not version
+                    gaps[producer, 'reference_without_use_id'] += not use
                 claim = claims.setdefault((producer, upstream, version, request[1]), {
                     'producer': producer, 'upstream': upstream, 'version': version, 'request': request, 'receipts': 0,
                     'used_at': at, 'use_ids': set(), 'outcomes': set()})
@@ -3422,7 +3705,7 @@ def downstream_use_view(connection, parsed, *, managed=None, portfolio=None):
                 if use:
                     claim['use_ids'].add(use)
                     referenced.add(use)
-            elif version:
+            elif version and in_scope:
                 gaps[producer, 'reference_without_upstream_outcome'] += 1
             # Only the reference itself qualifies its use: elsewhere observed_use is AT05 use of this request's own result.
             observed = value('observed_use', r.get('observed_use'))
@@ -3433,7 +3716,8 @@ def downstream_use_view(connection, parsed, *, managed=None, portfolio=None):
                 benefits.append((use, (producer, str(r.get('feedback_id') or r.get('event_id'))), at, benefit,
                                  r.get('actor_origin') == 'human-authenticated'))
         latest_use = {use: _latest([(use, at, state) for at, state in entries])[use][1] for use, entries in uses.items()}
-        unlinked_benefits.update(identity for use, identity, *_rest in benefits if use is not None and use not in referenced)
+        if in_scope:
+            unlinked_benefits.update(identity for use, identity, *_rest in benefits if use is not None and use not in referenced)
         requests[request] = {'keys': sorted(keys), 'anchor': anchor, 'uses': latest_use, 'benefits': benefits}
     orphans = 0
     for key, (request, _gap) in decided.items():
@@ -3517,6 +3801,7 @@ def downstream_use_view(connection, parsed, *, managed=None, portfolio=None):
         root = component.get(link['node'])
         if root is not None and root == component.get(link['request']) and sizes[root] > 1:
             link['state'], link['reason'] = 'rejected', 'cyclic_link'
+    links = [link for link in links if link['request'] in eligible_requests]
     benefit_states = Counter()
     for link in links:
         statements = [entry for entry in requests[link['request']]['benefits'] if entry[0] in link['use_ids']]
@@ -3560,13 +3845,19 @@ def downstream_use_view(connection, parsed, *, managed=None, portfolio=None):
               for row in rows[:limit]]
     gap_rows = [{'field': LINK_GAPS[reason][0], 'reason': reason, 'count': count, 'owner': producer, 'detail': LINK_GAPS[reason][1]}
                 for (producer, reason), count in sorted(gaps.items()) if count]
+    by_producer = Counter(request[0] for request in eligible_requests)
+    gap_rows += [{'field': LINK_NOT_EMITTED[0], 'reason': 'reference_fields_not_emitted', 'count': by_producer[producer], 'owner': producer,
+                  'detail': LINK_NOT_EMITTED[1]} for producer in producers if producer not in emitted]
     support = {}
     for producer in producers:
         counts = receipts_with[producer]
-        support[producer] = {'status': 'observed' if counts['upstream_outcome_id'] else 'not_emitted',
+        support[producer] = {'status': 'observed' if producer in emitted else 'not_emitted',
                              'reference_receipts': counts['upstream_outcome_id'],
                              'receipts_with': {field: counts[field] for field in LINK_FIELDS},
-                             'fields_needed': [field for field in LINK_FIELDS if not counts[field]]}
+                             'fields_needed': [field for field in LINK_FIELDS if field not in emitted.get(producer, ())]}
+    # Links, enablement and benefit are observed once some eligible producer emits the reference fields; before that they are null.
+    observed = not producers or any(producer in emitted for producer in producers)
+    known = lambda count: count if observed else None
     acquisition = (_acquisition(connection, verified, found, as_of, public, managed, portfolio) if verified else
                    {'status': 'no_verified_links', 'basis': ACQUISITION_BASIS, 'upstream': None, 'receiving': None, 'endpoints': None,
                     'by_project': [], 'reconciliation': None, 'spans': None})
@@ -3578,24 +3869,28 @@ def downstream_use_view(connection, parsed, *, managed=None, portfolio=None):
         'excluded_by_reason': dict(sorted(excluded.items())),
         'requests_digest': _digest(f'{request[0]}\x1f{request[1]}' for request, _keys, _anchor in eligible),
         'totals': {
-            'links': len(verified), 'possible_links': by_state['possible'], 'rejected_links': by_state['rejected'],
-            'link_identities': len(links), 'reference_receipts': sum(link['receipts'] for link in links),
-            'upstream_results': len({(link['producer'], link['upstream'], link['version']) for link in verified}),
-            'upstream_outcomes': len({(link['producer'], link['upstream']) for link in verified}),
-            'receiving_results': len({link['request'] for link in verified}),
-            'upstream_projects': len({link['upstream_code'] for link in verified}),
-            'receiving_projects': len({link['receiving_code'] for link in verified}),
-            'attested_benefit': benefit_states['attested'],
+            'links': known(len(verified)), 'possible_links': known(by_state['possible']), 'rejected_links': known(by_state['rejected']),
+            'link_identities': known(len(links)), 'reference_receipts': sum(link['receipts'] for link in links),
+            'upstream_results': known(len({(link['producer'], link['upstream'], link['version']) for link in verified})),
+            'upstream_outcomes': known(len({(link['producer'], link['upstream']) for link in verified})),
+            'receiving_results': known(len({link['request'] for link in verified})),
+            'upstream_projects': known(len({link['upstream_code'] for link in verified})),
+            'receiving_projects': known(len({link['receiving_code'] for link in verified})),
+            'attested_benefit': known(benefit_states['attested']),
             'basis': 'independent counts: links are verified (upstream result, receiving request) identities, however many receipts '
-                     'or imports repeat them; upstream results, receiving results and projects are each distinct over verified links.'},
-        'links_by_state': {state: by_state[state] for state in LINK_STATES},
-        'possible_by_reason': possible_by_reason, 'rejected_by_reason': rejected_by_reason,
-        'enablement': {'direct': len(verified), 'attested_benefit': benefit_states['attested'], 'possible': by_state['possible'],
+                     'or imports repeat them; upstream results, receiving results and projects are each distinct over verified links. '
+                     'Link, enablement and benefit counts are null (not observed) until an eligible producer has emitted '
+                     'upstream_outcome_id on some receipt at as_of; reference_receipts counts the receipts seen either way.'},
+        'links_by_state': {state: known(by_state[state]) for state in LINK_STATES},
+        'possible_by_reason': {reason: known(count) for reason, count in possible_by_reason.items()},
+        'rejected_by_reason': {reason: known(count) for reason, count in rejected_by_reason.items()},
+        'enablement': {'direct': known(len(verified)), 'attested_benefit': known(benefit_states['attested']), 'possible': known(by_state['possible']),
                        'basis': 'direct: a verified link (structured use of a produced version by a verified result in a distinct '
                                 'project). attested_benefit: the subset whose use an authenticated human stated a benefit for. possible: '
-                                'a reference that is not yet verifiable; never counted as enablement.'},
-        'benefit': {**{state: benefit_states[state] for state in LINK_BENEFITS},
-                    'on_unverified_links': sum(link['benefit'] == 'attested' for link in links if link['state'] != 'verified'),
+                                'a reference that is not yet verifiable; never counted as enablement. Null until a producer emits '
+                                'the reference fields.'},
+        'benefit': {**{state: known(benefit_states[state]) for state in LINK_BENEFITS},
+                    'on_unverified_links': known(sum(link['benefit'] == 'attested' for link in links if link['state'] != 'verified')),
                     'without_use_link': len(unlinked_benefits), 'basis': LINK_BENEFIT_BASIS},
         'coverage': {'reference_receipts': sum(link['receipts'] for link in links), 'references_after_cutoff': after,
                      'references_without_request': orphans, 'gaps': gap_rows, 'producer_support': support,
@@ -3636,8 +3931,10 @@ COMPARISON_RULES = {
     'version': 1, 'min_matched_per_side': 10, 'max_coverage_change_pp': 10.0, 'interval_z': 1.96,
     'standardization': 'direct: each stratum matched on both sides is weighted by its share of both sides\' matched requests; '
                        'a metric uses the strata whose denominator is positive on both sides and renormalizes their weights',
-    'interval': 'normal approximation of the standardized difference (binary p(1-p)/n, counts s^2/n per stratum); approximate for '
-                'small strata and never a significance test',
+    'interval': 'normal approximation of the standardized difference (binary p(1-p)/n, or the Agresti-Coull p~(1-p~)/(n+z^2) with '
+                'p~ = (x+z^2/2)/(n+z^2) where p(1-p) is 0; counts s^2/n per stratum from sum_squares); approximate and never a '
+                'significance test. A difference is established only when the claim is comparable, the interval excludes 0, every '
+                'stratum used has at least two requests on each side and no count stratum has zero variance',
 }
 COMPARISON_EXCLUSIONS = ('project_filter', 'project_filter_ambiguous', 'workflow_filter', 'partial_current_day', 'follow_up_unobserved',
                          'changed_dimension_unknown', 'mixed_versions', 'other_version')
@@ -3679,11 +3976,14 @@ MATCHED_COMPARISON_BASIS = (
     'Requests are matched on every supported held-constant dimension; the unsliced (raw) view keeps every eligible request so a '
     'composition change stays visible. Differences are descriptive: no cause, saving or value is claimed.')
 TOKEN_EFFICIENCY_BASIS = (
-    'The established private phase-usage union over every outcome of the side\'s requests (roots with each retried attempt, failed '
-    'attempts, delegated children and repairs), bounded from the side start to the side\'s last horizon (never after as_of), so a '
-    'session or turn shared by attempts counts once. tokens_per_verified_result divides that union by the verified results of the '
-    'same requests; it is reported only when the union is exact and there is at least one verified result. Classes come from whole '
-    'collected sessions; explicit turn portions are tokens only. Dollars are API-equivalent, never an invoice.')
+    'The established private phase-usage union over every outcome of the side\'s requests first seen by each request\'s horizon '
+    '(roots with each retried attempt, failed attempts, delegated children and repairs), from receipts and session owners as they '
+    'stood at as_of. Each request covers only its anchor to anchor + horizon: receipts after it never bind a session, and a whole '
+    'session counts only inside its owners\' spans, so a session or turn shared by attempts counts once and later follow-up never '
+    'joins. tokens_per_verified_result divides that union by the verified results of the same requests; it is reported only when '
+    'the union is exact and there is at least one verified result. The matched view also standardizes it by stratum with the '
+    'rates\' weights, and when the matched composition changed the crude pooled deltas are withheld (composition_changed). '
+    'Classes come from whole collected sessions; explicit turn portions are tokens only. Dollars are API-equivalent, never an invoice.')
 
 
 class ComparisonRequestError(ValueError):
@@ -3788,6 +4088,56 @@ def _horizon_items(keys, found, cutoff):
     return output
 
 
+def _classification(rows):
+    """The classification facts _lineage_outcomes declares for an outcome, from ``rows`` (time, receipt) only."""
+    value = outcomes.evidence_value
+    facts = {'workflow_kinds': set(), 'workflow_kind_invalid': 0, 'definitions': set(), 'workflows': set(), 'clients': set(),
+             'vendors': set(), 'sessions': set(), 'hosts': set(), 'channels': set(), 'start_models': set(), 'start_efforts': set(),
+             'environments': set(), 'projects': set(), 'outcome_kinds': set(), 'source_versions': set()}
+    for _at, r in rows:
+        get = r.get
+        if get('outcome_kind') is not None:
+            facts['outcome_kinds'].add(_declared_text(get('outcome_kind')))
+        if get('source_version') is not None:
+            facts['source_versions'].add(_declared_text(get('source_version')))
+        if isinstance(get('environment'), str):
+            facts['environments'].add(get('environment'))
+        if get('project_id'):
+            facts['projects'].add(get('project_id'))
+        if get('workflow_identity') is not None:
+            if isinstance(get('workflow_identity'), str):
+                facts['workflows'].add(get('workflow_identity'))
+            facts['definitions'].add(_declared_text(get('workflow_identity')))
+        kind_value = value('workflow_kind', get('workflow_kind'))
+        if kind_value:
+            facts['workflow_kinds'].add(kind_value)
+        elif get('workflow_kind_status') == outcomes.WORKFLOW_KIND_INVALID:
+            facts['workflow_kind_invalid'] += 1
+        if get('client') is not None:
+            facts['clients'].add(_declared_text(get('client')))
+        if get('vendor') is not None:
+            facts['vendors'].add(get('vendor'))
+            if get('native_session_id') is not None:
+                facts['sessions'].add((str(get('vendor')), str(get('native_session_id'))))
+        if get('host_os') is not None:
+            facts['hosts'].add(get('host_os'))
+        if get('channel') is not None:
+            facts['channels'].add(get('channel'))
+        if get('kind') == 'outcome.started':
+            if get('model') is not None:
+                facts['start_models'].add(_declared_text(get('model')))
+            if get('effort') is not None:
+                facts['start_efforts'].add(_declared_text(get('effort')))
+    return facts
+
+
+def _classified_by(item, cutoff):
+    """The outcome as classified only by its receipts timed at or before ``cutoff`` (the item itself when none is later)."""
+    if item['last_at'] <= cutoff:
+        return item
+    return {**item, **_classification([(at, r) for at, r in item['timed_rows'] if at <= cutoff])}
+
+
 def _last_receipt(keys, found, by_outcome, cutoff):
     last = None
     for producer, oid in keys:
@@ -3809,38 +4159,56 @@ def _comparison_value(records, numerator, denominator):
     return {'numerator': total, 'denominator': len(members), 'value': round(total / len(members), 4) if members else None}
 
 
-def _stratum_stats(records, numerator, denominator, kind):
-    members = [r for r in records if r[denominator]]
-    if not members:
-        return None
-    values = [int(r[numerator]) for r in members]
-    n = len(values)
-    mean = sum(values) / n
+def _stratum_cell(records, numerator, denominator, kind):
+    """One stratum side's published numerator and denominator (and, for a per-request mean, the sum of squares)."""
+    values = [int(r[numerator]) for r in records if r[denominator]]
+    cell = {'numerator': sum(values), 'denominator': len(values)}
     if kind == 'mean':
-        variance = sum((v - mean) ** 2 for v in values) / (n - 1) / n if n > 1 else 0.0
-    else:
-        variance = mean * (1 - mean) / n
-    return mean, variance
+        cell['sum_squares'] = sum(v * v for v in values)
+    return cell
 
 
-def _standardized(strata, weights, numerator, denominator, kind):
-    """Directly standardized side values over the strata defined on both sides, with an approximate interval."""
+def _stratum_stats(cell, kind):
+    """(mean, variance, n, degenerate) of one stratum side from its published cell alone.
+
+    A rate whose p(1-p) is zero takes the Agresti-Coull variance, so a 0/n or n/n stratum never claims certainty; a mean
+    keeps its sample variance and is degenerate when that is zero (or when n < 2)."""
+    n, x = cell['denominator'], cell['numerator']
+    if not n:
+        return None
+    mean = x / n
+    if kind == 'mean':
+        variance = (cell['sum_squares'] - n * mean * mean) / (n - 1) / n if n > 1 else 0.0
+        return mean, variance, n, variance <= 0
+    variance = mean * (1 - mean) / n
+    if variance == 0:
+        z2 = COMPARISON_RULES['interval_z'] ** 2
+        adjusted = (x + z2 / 2) / (n + z2)
+        variance = adjusted * (1 - adjusted) / (n + z2)
+    return mean, variance, n, False
+
+
+def _standardized(cells, weights, kind):
+    """Directly standardized side values over the strata defined on both sides, with an approximate interval.
+
+    ``cells`` is {stratum: {side: published cell}} in the order the strata rows are returned, so the response alone recomputes it."""
     used = {}
-    for key, sides in strata.items():
-        stats = {side: _stratum_stats(sides[side], numerator, denominator, kind) for side in COMPARISON_SIDES}
+    for key, sides in cells.items():
+        stats = {side: _stratum_stats(sides[side], kind) for side in COMPARISON_SIDES}
         if all(stats.values()):
             used[key] = stats
     if not used:
-        return {'before': None, 'after': None, 'delta': None, 'interval': None, 'strata_used': 0, 'weight_covered': 0.0}
+        return {'before': None, 'after': None, 'delta': None, 'interval': None, 'strata_used': 0, 'weight_covered': 0.0,
+                'strata_below_two': 0, 'strata_degenerate': 0}
     total = sum(weights[key] for key in used)
-    values, variances = {}, {}
-    for side in COMPARISON_SIDES:
-        values[side] = sum(weights[key] / total * used[key][side][0] for key in used)
-        variances[side] = sum((weights[key] / total) ** 2 * used[key][side][1] for key in used)
+    values = {side: sum(weights[key] / total * used[key][side][0] for key in used) for side in COMPARISON_SIDES}
+    variance = sum((weights[key] / total) ** 2 * (used[key]['before'][1] + used[key]['after'][1]) for key in used)
     delta = values['after'] - values['before']
-    spread = COMPARISON_RULES['interval_z'] * (variances['before'] + variances['after']) ** 0.5
+    spread = COMPARISON_RULES['interval_z'] * variance ** 0.5
     return {'before': round(values['before'], 4), 'after': round(values['after'], 4), 'delta': delta,
-            'interval': (delta - spread, delta + spread), 'strata_used': len(used), 'weight_covered': round(total, 4)}
+            'interval': (delta - spread, delta + spread), 'strata_used': len(used), 'weight_covered': round(total, 4),
+            'strata_below_two': sum(any(stats[side][2] < 2 for side in COMPARISON_SIDES) for stats in used.values()),
+            'strata_degenerate': sum(any(stats[side][3] for side in COMPARISON_SIDES) for stats in used.values())}
 
 
 def _unit(kind, value):
@@ -3851,8 +4219,21 @@ def _unit(kind, value):
 
 
 def _token_pool(connection, records, window, as_of, horizon, sessions, receipts):
-    """The nonduplicated usage of every outcome of ``records`` and its classes, coverage and unknown cost."""
-    ids = sorted({oid for r in records for _producer, oid in r['keys']})
+    """The nonduplicated usage of every outcome of ``records`` and its classes, coverage and unknown cost.
+
+    ``receipts`` and ``sessions`` are already cut at as_of (_receipts_at, _sessions_at). Each request covers only its own
+    anchor to anchor + horizon: its outcomes keep only receipts timed by that horizon, an outcome first seen after it is left
+    out, and a whole session must lie inside the span of the requests that own it."""
+    spans = {oid: (r['anchor'], r['cutoff']) for r in records for _producer, oid in r['pool_keys']}
+    ids = sorted(spans)
+    by_outcome = dict(receipts[0])
+    for oid, (_start, end) in spans.items():
+        kept = [row for row in receipts[0].get(oid, ()) if (at := usage.parse_timestamp(row.get('at'))) is not None and at <= end]
+        if kept:
+            by_outcome[oid] = kept
+        else:
+            by_outcome.pop(oid, None)
+    receipts = (by_outcome, receipts[1])
     verified = sum(r['verified'] for r in records)
     if not ids:
         return {'outcomes': 0, 'requests': 0, 'verified_results': verified, 'tokens': None, 'status': 'no_requests', 'reasons': [],
@@ -3862,9 +4243,8 @@ def _token_pool(connection, records, window, as_of, horizon, sessions, receipts)
     latest = max(r['anchor'] for r in records) + horizon
     finished = min(latest, as_of)
     union = phase_usage_union(connection, ids, started_at=_feedback_iso(window['start_at']), finished_at=_feedback_iso(finished),
-                              managed=sessions, receipts=receipts)
+                              managed=sessions, receipts=receipts, bounds=spans)
     summary = _summary(union)
-    by_outcome = receipts[0]
     pairs = {(r['vendor'], r['native_session_id']) for oid in ids for r in by_outcome.get(oid, ())
              if r.get('vendor') in ('anthropic', 'openai') and r.get('native_session_id')}
     bound = sum(1 for oid in ids if any(r.get('vendor') in ('anthropic', 'openai') and r.get('native_session_id') for r in by_outcome.get(oid, ())))
@@ -3921,6 +4301,7 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
         return {**_not_requested('error', None), 'error': str(error)}
     import consumer  # the existing OA Project links and public labels; consumer imports this module at load time
     import economics  # economics imports this module at load time
+    from collections import ChainMap
     as_of, zone, filters, horizon = parsed['as_of'], parsed['zone'], parsed['filters'], spec['horizon']
     dimension, declared = spec['dimension'], spec['values']
     performance = performance_rows(connection, as_of)
@@ -3928,7 +4309,8 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
     fields = read_memo(connection, ('feedback_outcome_fields', as_of), lambda: economics.outcome_fields(connection, as_of=as_of))
     found, decided = lineage(connection, as_of)
     links, public = consumer._oa_project_codes(connection)
-    receipts = _receipts(connection)
+    # Receipts as they stood at as_of: a later receipt never adds an owner, a session or usage to this read.
+    receipts = _receipts_at(connection, as_of)
     windows = {side: _comparison_window(spec, side, parsed) for side in COMPARISON_SIDES}
     transition = (_local_midnight(spec['change_day'], zone), _local_midnight(spec['change_day'] + dt.timedelta(days=1), zone))
     members = defaultdict(list)
@@ -3979,13 +4361,18 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
                 reasons['follow_up_unobserved'] += 1
                 next_unobserved[side] = min(cutoff, next_unobserved.get(side, cutoff))
                 continue
-            values, info = _request_values(connection, keys, found, decided, performance, fields, links, public, cache, request,
+            # Classification reads only receipts timed by the horizon: a later receipt never moves the request between versions,
+            # definitions, classes or strata. Outcomes first seen after the horizon are not part of it.
+            pool_keys = [key for key in keys if found[key]['first_at'] <= cutoff]
+            classified = ChainMap({key: _classified_by(found[key], cutoff) for key in pool_keys}, found)
+            values, info = _request_values(connection, pool_keys, classified, decided, performance, fields, links, public, cache, request,
                                            read_sessions=False)
             roots = info['roots']
             values['project'] = values['oa_project']
-            values['workload_class'] = _declared({k for key in roots for k in found[key]['outcome_kinds']}, outcomes.IDENTIFIER_RE)
-            values['workflow_definition'] = _declared({d for key in roots for d in found[key]['definitions']}, outcomes.IDENTIFIER_RE)
-            values['source_version'] = _declared({v for key in keys for v in found[key]['source_versions']}, outcomes.IDENTIFIER_RE)
+            values['workload_class'] = _declared({k for key in roots for k in classified[key]['outcome_kinds']}, outcomes.IDENTIFIER_RE)
+            values['workflow_definition'] = _declared({d for key in roots for d in classified[key]['definitions']}, outcomes.IDENTIFIER_RE)
+            versions = {v for key in pool_keys for v in classified[key]['source_versions']}
+            values['source_version'] = _declared(versions, outcomes.IDENTIFIER_RE)
             changed = values[dimension][0]
             seen[changed] += 1
             if changed == WORKFLOW_UNKNOWN:
@@ -4000,17 +4387,20 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
             delivery, delivered_at, missing = _horizon_delivery(keys, found, performance, owners, cutoff)
             bounded = _horizon_items(keys, found, cutoff)
             facts, history, *_rest = _request_evidence(keys, bounded, performance, owners, cutoff)
-            corrections = _rest[3]
             units = _intervention_units(request, _command_units(found, keys, cutoff))[0]
             touches = sum(1 for unit in units if len(unit_owners[unit]) == 1)
+            # One rule with involvement and result_evidence: corrections are unshared intervention units of category correction.
+            corrections = sum(1 for unit, data in units.items()
+                              if len(unit_owners[unit]) == 1 and _unit_category(data['categories'])[0] == 'correction')
             measured = any(found[key]['origin_at'] is not None and found[key]['origin_at'] <= cutoff for key in keys)
-            repaired = any(info['roles'][key] == 'repair' and found[key]['first_at'] <= cutoff for key in keys)
+            repaired = any(info['roles'][key] == 'repair' for key in pool_keys)
             needs_changes = facts['needs_changes']['state'] == 'observed'
             timed = [at for key in keys if (at := (owners.get(key) or {}).get('end') or (owners.get(key) or {}).get('start')) is not None
                      and at <= cutoff]
             last = max([at for at in (_last_receipt(keys, found, receipts[0], cutoff), *timed) if at is not None], default=None)
             records.append({
-                'request': request, 'keys': keys, 'anchor': anchor, 'cutoff': cutoff, 'values': values, 'eligible': True,
+                'request': request, 'keys': keys, 'pool_keys': pool_keys, 'anchor': anchor, 'cutoff': cutoff, 'values': values,
+                'source_versions': sorted(v for v in versions if isinstance(v, str) and outcomes.IDENTIFIER_RE.fullmatch(v)), 'eligible': True,
                 'delivery': delivery, 'missing': missing, 'verified': delivery == 'verified', 'evidenced': delivery != 'unknown',
                 'repaired': repaired, 'corrected': corrections > 0, 'needs_changes': needs_changes, 'reviewed': bool(history),
                 'accepted': facts['accepted']['state'] == 'accepted', 'used': facts['used']['state'] == 'used',
@@ -4102,6 +4492,11 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
         maturity.append('partial_source_coverage')
         following.append({'reason': 'partial_source_coverage', 'side': 'after', 'at': None,
                           'what': 'a successful collection of every receipt root after the after window\'s last follow-up horizon'})
+    # Each matched stratum's published cells (every metric's numerator and denominator per side, and the sum of squares of a
+    # per-request mean), in the order the strata rows are returned: the standardized values recompute from the response alone.
+    ordered = sorted(strata.items(), key=lambda pair: -weights[pair[0]])
+    cells = {name: {key: {side: _stratum_cell(groups[side], rule[1], rule[2], rule[0]) for side in COMPARISON_SIDES} for key, groups in ordered}
+             for name, rule in COMPARISON_METRIC_RULES.items()}
     # Metrics: raw (unsliced), matched (crude) and standardized, each with numerator and denominator.
     metrics = {}
     crude = {name: {side: _comparison_value(matched[side], rule[1], rule[2]) for side in COMPARISON_SIDES}
@@ -4113,7 +4508,7 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
         coverage_changes[gate] = None if before is None or after is None else round((after - before) * 100, 2)
     for name, (kind, numerator, denominator, gates, basis) in COMPARISON_METRIC_RULES.items():
         rawview = {side: _comparison_value(sides[side], numerator, denominator) for side in COMPARISON_SIDES}
-        std = _standardized(strata, weights, numerator, denominator, kind)
+        std = _standardized(cells[name], weights, kind)
         withheld = []
         if kind != 'coverage':
             if status == 'insufficient':
@@ -4135,7 +4530,9 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
         delta = std['delta']
         direction = None if delta is None else 'higher' if round(delta, 9) > 0 else 'lower' if round(delta, 9) < 0 else 'equal'
         interval = [_unit(kind, bound) for bound in std['interval']] if std['interval'] else None
-        established = claim == 'comparable' and interval is not None and (interval[0] > 0 or interval[1] < 0)
+        # A stratum with fewer than two requests on a side, or a count stratum without spread, keeps the difference descriptive.
+        small = ['stratum_below_two'] * bool(std['strata_below_two']) + ['degenerate_variance'] * bool(std['strata_degenerate'])
+        established = claim == 'comparable' and interval is not None and (interval[0] > 0 or interval[1] < 0) and not small
         metrics[name] = {
             'kind': kind, 'unit': 'percentage_points' if kind != 'mean' else 'per_request', 'basis': basis,
             'numerator': numerator, 'denominator': denominator,
@@ -4145,9 +4542,10 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
                                                                                           else crude[name]['after']['value'] - crude[name]['before']['value'])},
             'standardized': {'before': std['before'], 'after': std['after'], 'delta' + ('_pp' if kind != 'mean' else ''): _unit(kind, delta),
                              'interval' + ('_pp' if kind != 'mean' else ''): interval, 'strata_used': std['strata_used'],
-                             'weight_covered': std['weight_covered']},
+                             'weight_covered': std['weight_covered'], 'strata_below_two': std['strata_below_two'],
+                             'strata_degenerate': std['strata_degenerate']},
             'direction': direction if claim != 'not_applicable' else None, 'established': established, 'claim': claim,
-            'withheld_reasons': withheld}
+            'established_withheld': small, 'withheld_reasons': withheld}
     # Elapsed distributions (never attention) and token efficiency over the nonduplicated attempt pool.
     elapsed = {}
     for view_name, groups in (('raw', sides), ('matched', matched)):
@@ -4160,16 +4558,10 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
     sessions = managed.get() if isinstance(managed, ManagedSessions) else managed
     if sessions is None:
         sessions = read_memo(connection, 'downstream_managed_sessions', lambda: _managed_sessions(connection))
-    tokens = {}
-    for view_name, groups in (('raw', sides), ('matched', matched)):
-        pools = {side: _token_pool(connection, groups[side], windows[side], as_of, horizon, sessions, receipts) for side in COMPARISON_SIDES}
-        ratios = [pools[side]['tokens_per_verified_result'] for side in COMPARISON_SIDES]
-        per_request = [pools[side]['tokens_per_request'] for side in COMPARISON_SIDES]
-        pools['delta_tokens_per_verified_result'] = None if None in ratios else round(ratios[1] - ratios[0], 2)
-        pools['delta_tokens_per_request'] = None if None in per_request else round(per_request[1] - per_request[0], 2)
-        tokens[view_name] = pools
-    token_claim = ('withheld' if status == 'insufficient' or tokens['matched']['delta_tokens_per_verified_result'] is None
-                   else 'descriptive')
+    # Session owners as they stood at as_of (receipts is already the as_of cut): a later binding never changes the pools.
+    sessions = _sessions_at(connection, sessions, receipts, as_of)
+    stratum_tokens = {key: {side: _token_pool(connection, groups[side], windows[side], as_of, horizon, sessions, receipts)
+                            for side in COMPARISON_SIDES} for key, groups in ordered}
     # Composition: the unsliced shares of every held-constant dimension, and the strata with their weights.
     composition = {}
     for name in held:
@@ -4178,13 +4570,45 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
                              for value in sorted(set(counts['before']) | set(counts['after']))}
     shares = []
     distance = 0.0
-    for key, groups in sorted(strata.items(), key=lambda pair: -weights[pair[0]]):
+    for key, groups in ordered:
         row = {'key': dict(zip(supported, key)), 'before': len(groups['before']), 'after': len(groups['after']),
                'weight': round(weights[key], 4)}
         for side in COMPARISON_SIDES:
             row[f'{side}_share'] = round(len(groups[side]) / len(matched[side]), 4)
         distance += abs(row['after_share'] - row['before_share']) / 2
+        row['metrics'] = {name: cells[name][key] for name in COMPARISON_METRIC_RULES}
+        row['tokens'] = {side: {field: stratum_tokens[key][side][field] for field in ('tokens', 'verified_results', 'tokens_per_verified_result', 'status')}
+                         for side in COMPARISON_SIDES}
         shares.append(row)
+    changed = distance > 0
+    tokens = {}
+    for view_name, groups in (('raw', sides), ('matched', matched)):
+        pools = {side: _token_pool(connection, groups[side], windows[side], as_of, horizon, sessions, receipts) for side in COMPARISON_SIDES}
+        ratios = [pools[side]['tokens_per_verified_result'] for side in COMPARISON_SIDES]
+        per_request = [pools[side]['tokens_per_request'] for side in COMPARISON_SIDES]
+        pools['delta_tokens_per_verified_result'] = None if None in ratios else round(ratios[1] - ratios[0], 2)
+        pools['delta_tokens_per_request'] = None if None in per_request else round(per_request[1] - per_request[0], 2)
+        tokens[view_name] = pools
+    # Token efficiency standardized like the rates: each stratum's own tokens per verified result, weighted by its share of both
+    # sides' matched requests over the strata whose pools are exact with a verified result on both sides.
+    used = [key for key, _groups in ordered
+            if all(stratum_tokens[key][side]['tokens_per_verified_result'] is not None for side in COMPARISON_SIDES)]
+    covered = sum(weights[key] for key in used)
+    standard = {side: sum(weights[key] / covered * stratum_tokens[key][side]['tokens'] / stratum_tokens[key][side]['verified_results']
+                          for key in used) if used else None for side in COMPARISON_SIDES}
+    pools = tokens['matched']
+    pools['standardized'] = {
+        'before': round(standard['before'], 2) if used else None, 'after': round(standard['after'], 2) if used else None,
+        'delta_tokens_per_verified_result': round(standard['after'] - standard['before'], 2) if used else None,
+        'strata_used': len(used), 'weight_covered': round(covered, 4),
+        'basis': 'direct standardization of each matched stratum\'s tokens / verified_results (strata[].tokens) with the rates\' '
+                 'weights, over the strata exact with a verified result on both sides; weights renormalized over those strata'}
+    # A changed workload mix makes the crude pooled difference a composition effect: it is withheld, never shown as a win.
+    pools['delta_withheld_reason'] = 'composition_changed' if changed else None
+    if changed:
+        pools['delta_tokens_per_verified_result'] = pools['delta_tokens_per_request'] = None
+    reported = pools['standardized']['delta_tokens_per_verified_result'] if changed else pools['delta_tokens_per_verified_result']
+    token_claim = 'withheld' if status == 'insufficient' or reported is None else 'descriptive'
     limit = parsed['detail_limit']
     # What blocks the comparison is named before what only matures it.
     following.sort(key=lambda entry: entry['reason'] not in reasons)
@@ -4208,8 +4632,7 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
                 'dates': spec['dates'], 'horizon_hours': spec['horizon_hours'],
                 'windows': {side: [bounds[side]['start_at'], bounds[side]['end_at']] for side in COMPARISON_SIDES}}
     key = 'mc1-' + hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
-    source_versions = {side: sorted({v for r in sides[side] for key_ in r['keys'] for v in found[key_]['source_versions']
-                                     if isinstance(v, str) and outcomes.IDENTIFIER_RE.fullmatch(v)})[:FEEDBACK_MAX_SOURCE_VERSIONS]
+    source_versions = {side: sorted({v for r in sides[side] for v in r['source_versions']})[:FEEDBACK_MAX_SOURCE_VERSIONS]
                        for side in COMPARISON_SIDES}
     detail = []
     for side in COMPARISON_SIDES:
@@ -4217,7 +4640,8 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
             detail.append({'side': side, 'producer': r['request'][0], 'request_id': r['request'][1], 'anchor_at': _feedback_iso(r['anchor']),
                            'local_date': r['anchor'].astimezone(zone).date().isoformat(), 'horizon_end_at': _feedback_iso(r['cutoff']),
                            'matched': r['stratum'] is not None and r['stratum'] in strata, 'delivery': r['delivery'], 'rework': r['rework'],
-                           'touches': r['touches'] if r['measured'] else None, 'time_to_result_seconds': r['time_to_result']})
+                           'touches': r['touches'] if r['measured'] else None, 'time_to_result_seconds': r['time_to_result'],
+                           'stratum': dict(zip(supported, r['stratum'])) if r['stratum'] is not None else None})
     detail.sort(key=lambda row: (COMPARISON_SIDES.index(row['side']), row['anchor_at'], row['producer'], row['request_id']))
     shown = detail[:limit]
     return {
@@ -4255,7 +4679,7 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
                      'basis': 'a held-constant dimension is supported when some eligible request on either side declares one value for it; '
                               'a request unknown or multiple in a supported dimension is unmatched, and a stratum without both sides is '
                               'no_counterpart'},
-        'strata': shares, 'composition': {'changed': distance > 0, 'distance': round(distance, 4), 'by_dimension': composition,
+        'strata': shares, 'composition': {'changed': changed, 'distance': round(distance, 4), 'by_dimension': composition,
                                           'basis': 'distance is half the summed absolute share differences of the matched strata; '
                                                    'by_dimension counts every eligible (unsliced) request'},
         'coverage': {'changes_pp': coverage_changes, 'tolerance_pp': tolerance, 'sources': sources, 'link_producers': link_support,
@@ -4288,7 +4712,19 @@ FINDINGS_RULES = {
     'severity_share': {'high': 0.5, 'medium': 0.2}, 'group_rows': 10, 'sample_ids': 5,
     'basis': 'a cause is actionable when at least min_affected items show it (one unavailable receipt root suffices); severity is the affected share of the cause\'s own '
              'denominator (high >= 0.5, medium >= 0.2, else low), capped at medium for absence evidence and low for unanswered reviews',
+    'recovery_scope': 'recovery is judged inside the cause\'s affected scope: the baseline keeps each affected project, producer, workflow '
+                      'and receipt root with its own baseline denominator, and each must reach the required share of it in the later read, '
+                      'as must the total',
+    'count_basis': 'a finding\'s count and denominator describe one population: a comparison regression is the after-side shortfall (or '
+                   'excess) against the before-side rate on the after-side denominator, and a coverage change is the after-side difference '
+                   'from the before-side coverage; neither is floored to a minimum or exceeds its denominator',
+    'rejection_basis': 'rejected receipts are counted cumulatively per receipt root since it was configured, against every receipt line it '
+                       'read; recovery counts only rejections and reads after the baseline, so a scan that reads nothing clears and shows nothing',
 }
+FINDINGS_SCOPE_DIMENSIONS = ('projects', 'producers', 'workflows', 'roots', 'roots_read', 'roots_rejected')
+FINDINGS_SCOPE_KEYS = 64
+# A declared label that is not a bounded identifier is never echoed; it is grouped under this classification instead.
+FINDINGS_INVALID_LABEL = 'declared_invalid'
 FINDINGS_BOUNDARIES = ('emission', 'ingestion', 'oa_join', 'delivery', 'verified_use', 'human_feedback')
 FINDINGS_STATUSES = ('findings', 'no_finding', 'insufficient', 'stale', 'incompatible', 'partial', 'unavailable', 'error')
 RECOVERY_STATES = ('recovered', 'persists', 'not_demonstrated', 'incompatible', 'rejected')
@@ -4318,7 +4754,8 @@ FINDINGS_CAUSES = {
     'ingestion/receipts_rejected': (
         'ingestion', 'collector_counter', 'medium', 'oa-producer', 'stability',
         'return the rejection reasons to the producer owner; the writer must emit receipts the outcome-receipts-v1 reader accepts',
-        'a later healthy generation\'s last scan of every root rejects no receipt'),
+        'after the baseline, later scans of every affected receipt root read new receipts (at least the required number in total) and '
+        'reject none of them; the count is cumulative, so a scan that reads nothing neither clears nor recovers it'),
     'oa_join/missing_delivery_link': (
         'oa_join', 'observed', 'high', 'oa-producer', 'review',
         'the producer emits the owner task timing (timing.interval with task_id and terminal_state) or the exact single-attempt OA Run '
@@ -4374,7 +4811,9 @@ FINDINGS_BASIS = (
     'exact remainder). A finding is classified at the first boundary its evidence establishes: emission is never established because '
     'outcome-receipts-v1 carries no creation count, and later stages of affected items are not inferred. Recovery needs a caller-supplied '
     'recovery_check from an earlier finding, a later healthy generation, a later non-overlapping window, the same definitions and scope, '
-    'and an equivalent denominator; a newer empty generation never clears a finding, and the baseline\'s unknown items stay unknown.')
+    'and an equivalent denominator in total and inside every affected project, producer, workflow and receipt root; a newer empty '
+    'generation, or one in which the affected scope is silent, never clears a finding, and the baseline\'s unknown items stay unknown. '
+    'Labels that are not bounded identifiers are classified (declared_invalid), never echoed.')
 
 
 class FindingsRequestError(ValueError):
@@ -4454,6 +4893,19 @@ def _recovery_check(check):
             and all(isinstance(x, str) and outcomes.IDENTIFIER_RE.fullmatch(x) for x in v) for p, v in versions.items()):
         return None, 'invalid_baseline_source_versions'
     parsed['source_versions'] = {p: sorted(v) for p, v in versions.items()}
+    # The affected scope: every affected project, producer, workflow or receipt root with its baseline denominator.
+    scope = baseline.get('scope')
+    if not isinstance(scope, dict) or set(scope) - set(FINDINGS_SCOPE_DIMENSIONS) - {'omitted_keys'}:
+        return None, 'invalid_baseline_scope'
+    if 'omitted_keys' in scope and not _bounded_int(scope['omitted_keys']):
+        return None, 'invalid_baseline_scope'
+    for dimension in FINDINGS_SCOPE_DIMENSIONS:
+        values = scope.get(dimension, {})
+        if not isinstance(values, dict) or len(values) > FINDINGS_SCOPE_KEYS or not all(
+                isinstance(k, str) and outcomes.IDENTIFIER_RE.fullmatch(k) and _bounded_int(v) for k, v in values.items()):
+            return None, 'invalid_baseline_scope'
+    parsed['scope'] = {dimension: dict(scope[dimension]) for dimension in FINDINGS_SCOPE_DIMENSIONS if dimension in scope}
+    parsed['scope']['omitted_keys'] = scope.get('omitted_keys', 0)
     return {'cause_key': key, 'definitions': dict(definitions), 'timezone': check['timezone'], 'filters': dict(filters),
             'baseline': parsed}, None
 
@@ -4504,18 +4956,51 @@ def _finding_unit(reason, has_items):
     return 'requests'
 
 
-def _findings_producers(connection, starts):
-    """Each start's producers, from the read's memoized receipt pass (no new scan)."""
+def _visible(rows, as_of):
+    """The receipts of one outcome timed at or before as_of, in ledger order."""
+    return [r for r in rows if (at := usage.parse_timestamp(r.get('at'))) is not None and at <= as_of]
+
+
+def _findings_producers(connection, starts, as_of):
+    """Each start's producers from its receipts visible at as_of, from the read's memoized receipt pass (no new scan)."""
     by_outcome = _receipts(connection)[0]
-    return {item['outcome_id']: {str(r['producer']) for r in by_outcome.get(item['outcome_id'], ())} for item in starts}
+    return {item['outcome_id']: {str(r['producer']) for r in _visible(by_outcome.get(item['outcome_id'], ()), as_of)} for item in starts}
+
+
+def _findings_linked(connection, as_of):
+    """(producer, outcome_kind) pairs with delivery evidence on any outcome visible at as_of, also before the read window.
+
+    Reads the performance projection and receipt pass this read already memoized at as_of; it adds no scan.
+    """
+    performance = performance_rows(connection, as_of)
+    by_outcome = _receipts(connection)[0]
+    linked = set()
+    for oid, fact in performance.items():
+        if (fact or {}).get('status') not in FEEDBACK_OBSERVED:
+            continue
+        visible = _visible(by_outcome.get(oid, ()), as_of)
+        kind = next((r.get('outcome_kind') for r in visible if r.get('outcome_kind')), None)
+        linked.update((str(r['producer']), kind) for r in visible)
+    return linked
+
+
+def _label(value, missing='unattributed'):
+    """A declared value safe to return: a bounded identifier, else its classification. Free text is never echoed."""
+    if value is None or value == '':
+        return missing
+    return value if isinstance(value, str) and outcomes.IDENTIFIER_RE.fullmatch(value) else FINDINGS_INVALID_LABEL
 
 
 def findings_unavailable(raw, reason, now=None):
-    """The findings section when the feedback read itself cannot run: nothing found, nothing cleared."""
+    """The findings section when the feedback read itself cannot run: nothing found, nothing cleared, nothing counted.
+
+    actionable and evidence_gaps are null (not observed), never zero.
+    """
     try:
         version, limit, raw_checks = findings_request(raw)
     except FindingsRequestError as error:
-        return {'contract': FEEDBACK_CONTRACT, 'version': FINDINGS_VERSION, 'status': 'error', 'error': str(error), 'findings': [], 'recovery': []}
+        return {'contract': FEEDBACK_CONTRACT, 'version': FINDINGS_VERSION, 'status': 'error', 'error': str(error), 'findings': [], 'recovery': [],
+                'actionable': None, 'evidence_gaps': None}
     recovery = []
     for entry in raw_checks:
         check, why = _recovery_check(entry)
@@ -4525,14 +5010,92 @@ def findings_unavailable(raw, reason, now=None):
     return {'contract': FEEDBACK_CONTRACT, 'version': FINDINGS_VERSION, 'supported_versions': list(FINDINGS_SUPPORTED_VERSIONS),
             'definition': FINDINGS_DEFINITION, 'read_only': True,
             'status': 'unavailable' if version in FINDINGS_SUPPORTED_VERSIONS else 'incompatible', 'status_reasons': [reason],
-            'findings': [], 'actionable': 0, 'recovery': recovery,
+            'findings': [], 'actionable': None, 'evidence_gaps': None, 'recovery': recovery,
             'truncation': {'total': None, 'shown': 0, 'omitted': None, 'limit': limit}}
 
 
 def _item_label(value, values):
     if len(values) > 1:
         return 'multiple'
-    return value if value else 'unattributed'
+    return _label(value)
+
+
+def _workflow_label(item):
+    """An outcome's workflow label. The feedback population keeps only an identifier-valid workflow_identity, so a free-text
+    one is recovered from its declared state as declared_invalid instead of reading as unattributed."""
+    if len(item['workflows']) > 1:
+        return 'multiple'
+    if item.get('workflow_state') == 'declared_invalid':
+        return FINDINGS_INVALID_LABEL
+    return _label(item['workflow_identity'])
+
+
+def _scope_counts(items, producers_of):
+    """Each scope dimension's count of ``items`` per key: the denominator a recovery needs inside every affected key."""
+    counts = {'projects': Counter(), 'producers': Counter(), 'workflows': Counter()}
+    for item in items:
+        counts['projects'][_item_label(item['project_id'], item['project_ids'])] += 1
+        counts['workflows'][_workflow_label(item)] += 1
+        for producer in producers_of.get(item['outcome_id']) or {'unknown'}:
+            counts['producers'][_label(producer, 'unknown')] += 1
+    return counts
+
+
+def _baseline_scope(affected_keys, population):
+    """The recovery baseline's scope: each affected key with its baseline denominator, bounded per dimension."""
+    scope, omitted = {}, 0
+    for dimension in FINDINGS_SCOPE_DIMENSIONS:
+        keys = affected_keys.get(dimension)
+        if keys is None:
+            continue
+        counts = population.get(dimension) or {}
+        ordered = sorted(keys, key=lambda key: (-counts.get(key, 0), key))
+        kept = [key for key in ordered if outcomes.IDENTIFIER_RE.fullmatch(key)][:FINDINGS_SCOPE_KEYS]
+        omitted += len(ordered) - len(kept)
+        scope[dimension] = {key: int(counts.get(key, 0)) for key in kept}
+    scope['omitted_keys'] = omitted
+    return scope
+
+
+COMPARISON_COUNT_BASIS = {
+    'lower': 'after-side shortfall: the before-side rate times the after-side denominator, less the after-side numerator, over the '
+             'after-side denominator',
+    'higher': 'after-side excess: the after-side numerator less the before-side rate (or mean) times the after-side denominator, over '
+              'the after-side denominator and never above it',
+    'either': 'after-side coverage difference: the after-side numerator against the before-side coverage times the after-side '
+              'denominator, in either direction, over the after-side denominator',
+}
+
+
+def _after_side_difference(matched, direction):
+    """(count, denominator) on the after side: its shortfall or excess against the before-side rate, one population, never above it."""
+    before, after = matched.get('before') or {}, matched.get('after') or {}
+    denominator = int(round(after.get('denominator') or 0))
+    if not before.get('denominator') or not denominator or after.get('numerator') is None or before.get('numerator') is None:
+        return 0, denominator
+    expected = before['numerator'] / before['denominator'] * denominator
+    if direction == 'lower':
+        gap = expected - after['numerator']
+    elif direction == 'higher':
+        gap = after['numerator'] - expected
+    else:
+        gap = abs(after['numerator'] - expected)
+    count = int(math.floor(round(max(0.0, gap), 9) + 0.5))
+    return min(count, denominator), denominator
+
+
+def _valid_versions(view):
+    """Producer source versions safe to return and compare: bounded identifiers only; others are counted, never echoed."""
+    producers = ((view.get('source_versions') or {}).get('producers') or {})
+    kept, withheld = {}, 0
+    for producer, values in producers.items():
+        if not (isinstance(producer, str) and outcomes.IDENTIFIER_RE.fullmatch(producer)):
+            withheld += len(values) if isinstance(values, list) else 1
+            continue
+        valid = sorted(v for v in values if isinstance(v, str) and outcomes.IDENTIFIER_RE.fullmatch(v))
+        withheld += len(values) - len(valid)
+        kept[producer] = valid
+    return kept, withheld
 
 
 def findings_view(connection, raw, *, view, parsed, starts, sources, read_error=None):
@@ -4543,9 +5106,10 @@ def findings_view(connection, raw, *, view, parsed, starts, sources, read_error=
     try:
         version, limit, raw_checks = findings_request(raw)
     except FindingsRequestError as error:
-        return {**base, 'status': 'error', 'error': str(error), 'findings': [], 'recovery': []}
+        return {**base, 'status': 'error', 'error': str(error), 'findings': [], 'recovery': [], 'actionable': None, 'evidence_gaps': None}
     if version not in FINDINGS_SUPPORTED_VERSIONS:
         return {**base, 'status': 'incompatible', 'status_reasons': [f'unsupported_findings_version:{version}'], 'findings': [], 'recovery': [],
+                'actionable': None, 'evidence_gaps': None,
                 'detail': f'this reader returns findings version {", ".join(map(str, FINDINGS_SUPPORTED_VERSIONS))}; '
                           'request a supported version or omit findings for the earlier response'}
     checks = []
@@ -4555,80 +5119,112 @@ def findings_view(connection, raw, *, view, parsed, starts, sources, read_error=
     generation = view.get('generation') or {}
     as_of = parsed['as_of']
     feedback_status = view.get('status')
+    versions, versions_withheld = _valid_versions(view)
     inputs = {'generation': {key: generation.get(key) for key in ('run_id', 'digest', 'finished_at', 'freshness')},
               'as_of': _feedback_iso(as_of), 'observed_at': view.get('observed_at'), 'comparison_key': view.get('comparison_key'),
               'bounds': {key: (view.get('bounds') or {}).get(key) for key in ('timezone', 'start_at', 'end_at', 'local_dates')},
               'filters': dict(parsed['filters']), 'definitions': _findings_definitions(),
-              'source_versions': view.get('source_versions')}
+              # Only bounded identifiers are returned; a free-text or oversized version is counted as withheld, never echoed.
+              'source_versions': {'receipt_interface': (view.get('source_versions') or {}).get('receipt_interface'), 'producers': versions,
+                                  'truncated': bool((view.get('source_versions') or {}).get('truncated')), 'withheld': versions_withheld}}
     unavailable = read_error is not None or feedback_status == 'unavailable'
     if unavailable:
         reasons = ['read_failed'] if read_error is not None else list(view.get('status_reasons') or ['unavailable'])
         recovery = [_recovery_result(check, why, None, None, inputs, parsed, healthy=False, health_reason='read_unavailable')
                     for check, why in checks]
-        return {**base, 'status': 'unavailable', 'status_reasons': reasons, 'inputs': inputs, 'findings': [], 'actionable': 0,
+        # Nothing was observed, so the counts are null (not observed), never an observed zero.
+        return {**base, 'status': 'unavailable', 'status_reasons': reasons, 'inputs': inputs, 'findings': [], 'actionable': None,
+                'evidence_gaps': None,
                 'below_threshold': [], 'insufficient_inputs': [], 'unobserved': [], 'recovery': recovery,
                 'last_good': {'generation': inputs['generation'],
                               'detail': 'no finding is cleared by an unavailable read; earlier findings keep their own timestamps'},
                 'truncation': {'total': None, 'shown': 0, 'omitted': None, 'limit': limit}}
     rules = FINDINGS_RULES
     rows_limit, sample_limit = rules['group_rows'], min(rules['sample_ids'], parsed['detail_limit'])
-    producers_of = _findings_producers(connection, starts)
+    producers_of = _findings_producers(connection, starts, as_of)
     bad_roots = {source['producer']: source for source in sources
                  if source['coverage'] == 'missing' or source['reason'] == 'receipt_root_unavailable'}
     ingestion_ok = not any(source['coverage'] != 'complete' for source in sources)
     causes = {}
     denominators = {}
+    # Each cause's denominator population per scope key (project, producer, workflow, receipt root), so a recovery can require an
+    # equivalent denominator inside the cause's own affected scope, not only in total.
+    scopes = {}
 
-    def add(reason, count, denominator, *, items=None, extra=None, scope=None):
+    def add(reason, count, denominator, *, items=None, extra=None, scope=None, population=None, affected_scope=None):
         causes[reason] = {'count': count, 'denominator': denominator, 'items': items or [], 'extra': extra or {}, 'scope': scope or {}}
+        denominators[reason] = denominator
+        if population is not None:
+            scopes[reason] = _scope_counts(population, producers_of)
+            causes[reason]['affected_scope'] = {dimension: set(counter) for dimension, counter in
+                                                _scope_counts(items or [], producers_of).items()}
+        else:
+            scopes[reason] = (affected_scope or {}).get('population') or {}
+            causes[reason]['affected_scope'] = (affected_scope or {}).get('affected') or {}
 
-    # Ingestion: unavailable or never-collected roots, and receipts the last scan rejected.
-    denominators['ingestion/receipt_root_unavailable'] = denominators['ingestion/receipt_root_never_collected'] = len(sources)
+    # Ingestion: unavailable or never-collected roots, and receipts the reader rejected.
+    complete_roots = Counter(_label(s['root_id'], 'unknown') for s in sources if s['coverage'] == 'complete')
     for reason, picked in (('receipt_root_unavailable', [s for s in sources if s['reason'] == 'receipt_root_unavailable']),
                            ('receipt_root_never_collected', [s for s in sources if s['reason'] == 'never_collected'])):
         held = [item for item in starts if producers_of[item['outcome_id']] & {s['producer'] for s in picked}]
         add(f'ingestion/{reason}', len(picked), len(sources), items=held,
-            scope={'roots': sorted(s['root_id'] for s in picked), 'producers': sorted({s['producer'] for s in picked})},
-            extra={'possibly_affected_starts': len(held)})
-    rejections = Counter()
+            scope={'roots': sorted({_label(s['root_id'], 'unknown') for s in picked}),
+                   'producers': sorted({_label(s['producer'], 'unknown') for s in picked})},
+            extra={'possibly_affected_starts': len(held)},
+            # Recovery needs every affected root read again with complete coverage.
+            affected_scope={'population': {'roots': complete_roots}, 'affected': {'roots': {_label(s['root_id'], 'unknown') for s in picked}}})
+    # Rejections are cumulative per root (each receipt line is counted once by the reader), against every line it read, so a later
+    # scan that reads nothing neither hides nor clears them. The by-reason detail is the most recent scan's, the only one stored.
+    last_scan = Counter()
     for source in sources:
-        rejections.update(source['last_scan_rejections'])
-    denominators['ingestion/receipts_rejected'] = sum(source['events_ingested'] for source in sources) + sum(rejections.values())
-    add('ingestion/receipts_rejected', sum(rejections.values()), denominators['ingestion/receipts_rejected'],
-        scope={'roots': sorted(s['root_id'] for s in sources if s['last_scan_rejections'])},
-        extra={'rejected_by_reason': dict(sorted(rejections.items()))})
+        last_scan.update(source['last_scan_rejections'])
+    rejected_roots = [s for s in sources if s['events_rejected']]
+    read_by_root = Counter({_label(s['root_id'], 'unknown'): s['events_ingested'] + s['events_rejected'] for s in sources})
+    rejected_by_root = Counter({_label(s['root_id'], 'unknown'): s['events_rejected'] for s in sources})
+    affected_roots = {_label(s['root_id'], 'unknown') for s in rejected_roots}
+    add('ingestion/receipts_rejected', sum(s['events_rejected'] for s in sources), sum(read_by_root.values()),
+        scope={'roots': sorted(affected_roots)},
+        extra={'rejected_by_reason': dict(sorted(last_scan.items())),
+               'rejected_basis': 'count and denominator are cumulative per receipt root since it was configured (each line counted '
+                                 'once); rejected_by_reason is the most recent scan of each root, the only breakdown the store keeps'},
+        affected_scope={'population': {'roots_read': read_by_root, 'roots_rejected': rejected_by_root},
+                        'affected': {'roots_read': affected_roots, 'roots_rejected': affected_roots}})
     # OA join and delivery over the supported starts; an item whose producer root is unavailable stays at ingestion.
     joinable = [item for item in starts if not (producers_of[item['outcome_id']] & set(bad_roots))]
     evidenced = [item for item in joinable if item['status'] in FEEDBACK_OBSERVED]
-    # A missing link is a join defect only for outcome kinds the producer does link somewhere in this population; a kind with no
-    # delivery evidence at all is an evidence gap (the producer does not emit links for it), never a broken join.
-    linked_kinds = {item['outcome_kind'] for item in evidenced}
+    # A missing link is a join defect for an outcome kind its producer has linked in any receipt visible at as_of, also before this
+    # window, so starts that all stop joining are a join regression. A kind its producer has never linked is an evidence gap (the
+    # producer does not emit links for it), never a broken join.
+    linked = _findings_linked(connection, as_of)
+    linked_kinds = {kind for _producer, kind in linked}
+    in_window_kinds = {item['outcome_kind'] for item in evidenced}
     upstream = {'emission': 'not_established', 'reason': 'no_producer_creation_evidence',
                 'detail': 'outcome-receipts-v1 carries no creation count, so a loss before ingestion cannot be stated'}
-    linkable = [item for item in joinable if item['outcome_kind'] in linked_kinds]
+    linked_item = lambda item: any((producer, item['outcome_kind']) in linked for producer in producers_of[item['outcome_id']])
+    linkable = [item for item in joinable if linked_item(item)]
     for reason in ('missing_delivery_link', 'conflicting_delivery_link'):
         hit = [item for item in linkable if item['status'] in ('unknown', 'not_classified') and item['reason'] == reason]
-        denominators[f'oa_join/{reason}'] = len(linkable)
-        add(f'oa_join/{reason}', len(hit), len(linkable), items=hit,
-            extra={'starts_with_delivery_evidence': len(evidenced), 'outcome_kinds_with_links': sorted(k or 'unknown' for k in linked_kinds),
+        regressed = sorted({_label(item['outcome_kind'], 'unknown') for item in hit if item['outcome_kind'] not in in_window_kinds})
+        add(f'oa_join/{reason}', len(hit), len(linkable), items=hit, population=linkable,
+            extra={'starts_with_delivery_evidence': len(evidenced),
+                   'outcome_kinds_with_links': sorted({_label(k, 'unknown') for k in linked_kinds}),
+                   'outcome_kinds_linked_only_before': regressed,
+                   'linkage_basis': 'outcome kinds each producer has linked with delivery evidence on any outcome visible at as_of, '
+                                    'including before the window; a listed kind with no linked start in the window stopped joining',
                    'upstream': upstream})
-    unlinked = [item for item in joinable if item['outcome_kind'] not in linked_kinds]
-    denominators['oa_join/delivery_link_not_emitted_for_kind'] = len(joinable)
-    add('oa_join/delivery_link_not_emitted_for_kind', len(unlinked), len(joinable), items=unlinked,
+    unlinked = [item for item in joinable if not linked_item(item)]
+    add('oa_join/delivery_link_not_emitted_for_kind', len(unlinked), len(joinable), items=unlinked, population=joinable,
         extra={'producer_field': 'timing.interval', 'upstream': upstream})
     failed = [item for item in evidenced if item['status'] == 'failed']
-    denominators['delivery/failed'] = len(evidenced)
-    add('delivery/failed', len(failed), len(evidenced), items=failed)
+    add('delivery/failed', len(failed), len(evidenced), items=failed, population=evidenced)
     # Verified use and human feedback over the AT05 request matrix; link gaps from AT06 name the missing producer field.
     result = view.get('result_evidence') or {}
     if result.get('status') == 'observed':
         delivered = result['facts']['delivered']['by_state'].get('verified', 0)
         support = (result.get('producer_support') or {}).get('status') or {}
         not_emitted = support.get('observed_use') == 'not_emitted'
-        denominators['verified_use/observed_use_not_emitted'] = delivered
         add('verified_use/observed_use_not_emitted', delivered if not_emitted else 0, delivered,
             extra={'producer_field': 'observed_use', 'requests_eligible': result['eligible']})
-        denominators['human_feedback/delivered_unanswered'] = delivered
         add('human_feedback/delivered_unanswered', result['totals']['delivered_unanswered'], delivered,
             extra={'reviewed': result['totals']['reviewed'], 'requests_eligible': result['eligible']})
     downstream = view.get('downstream_use') or {}
@@ -4637,7 +5233,6 @@ def findings_view(connection, raw, *, view, parsed, starts, sources, read_error=
         gaps = {row['reason']: row for row in (downstream.get('coverage') or {}).get('gaps', [])}
         for reason in LINK_GAPS:
             row = gaps.get(reason)
-            denominators[f'verified_use/{reason}'] = references
             add(f'verified_use/{reason}', row['count'] if row else 0, references,
                 extra={'producer_field': LINK_GAPS[reason][0], 'producer': row['owner'] if row else None})
     # AT07: an established adverse matched difference, or a coverage change that withheld a claim (measurement only).
@@ -4657,24 +5252,27 @@ def findings_view(connection, raw, *, view, parsed, starts, sources, read_error=
             adverse = COMPARISON_ADVERSE.get(name)
             if adverse and metric['claim'] == 'comparable' and metric['established'] and metric['direction'] == adverse:
                 matched = metric['matched']
-                count = matched['after']['numerator'] if adverse == 'higher' else matched['before']['numerator'] - matched['after']['numerator']
-                add(f'comparison/{name}_regression', max(int(round(count)), rules['min_affected']), matched['after']['denominator'],
-                    extra={'compared': {side: matched[side] for side in COMPARISON_SIDES}, 'metric': name, 'direction': metric['direction'],
-                           'standardized': metric['standardized'], 'change': comparison['change'],
-                           'comparison_key': comparison['comparison_key'], 'product_recommendation': True})
+                count, denominator = _after_side_difference(matched, adverse)
+                if denominator:
+                    add(f'comparison/{name}_regression', count, denominator,
+                        extra={'compared': {side: matched[side] for side in COMPARISON_SIDES}, 'metric': name, 'direction': metric['direction'],
+                               'standardized': metric['standardized'], 'change': comparison['change'],
+                               'comparison_key': comparison['comparison_key'], 'count_basis': COMPARISON_COUNT_BASIS[adverse],
+                               'product_recommendation': True})
         for gate, metrics_withheld in gates.items():
             name = COMPARISON_GATES[gate]
             crude = comparison['metrics'][name]['matched']
-            add(f'measurement/{gate}_coverage_changed', rules['min_affected'], crude['after']['denominator'],
+            count, denominator = _after_side_difference(crude, 'either')
+            add(f'measurement/{gate}_coverage_changed', count, denominator,
                 extra={'compared': {side: crude[side] for side in COMPARISON_SIDES}, 'coverage_change_pp': comparison['coverage']['changes_pp'][gate],
                        'metrics_withheld': metrics_withheld, 'change': comparison['change'], 'comparison_key': comparison['comparison_key'],
-                       'product_recommendation': False})
+                       'count_basis': COMPARISON_COUNT_BASIS['either'], 'product_recommendation': False})
     # Build typed findings: one per cause, grouped across projects with every project count kept.
     findings, below = [], []
     healthy = feedback_status == 'current'
     degraded = feedback_status in ('stale', 'interrupted')
     for reason, cause in sorted(causes.items()):
-        if cause['count'] <= 0:
+        if (cause['count'] or 0) <= 0:  # zero, or not observed (null): neither is a finding
             continue
         key = f'c1:{reason}'
         if reason.startswith(('comparison/', 'measurement/')):
@@ -4694,9 +5292,10 @@ def findings_view(connection, raw, *, view, parsed, starts, sources, read_error=
             continue
         severity, share = _severity(cause['count'], cause['denominator'], cap)
         items = cause['items']
-        projects = Counter(_item_label(item['project_id'], item['project_ids']) for item in items)
-        workflows = Counter(_item_label(item['workflow_identity'], item['workflows']) for item in items)
-        kinds = Counter(item['outcome_kind'] or 'unknown' for item in items)
+        # Every label is a bounded identifier or its classification: free text (a prose workflow, a project name) is never echoed.
+        item_scope = _scope_counts(items, producers_of)
+        projects, workflows, producers = item_scope['projects'], item_scope['workflows'], item_scope['producers']
+        kinds = Counter(_label(item['outcome_kind'], 'unknown') for item in items)
         times = sorted(item['started_at'] or item['first_at'] for item in items)
         ids = sorted(item['outcome_id'] for item in items)
         recoverable = not reason.startswith(('comparison/', 'measurement/'))
@@ -4707,6 +5306,8 @@ def findings_view(connection, raw, *, view, parsed, starts, sources, read_error=
         if items:
             affected.update({'projects': _counted_rows(projects, rows_limit), 'workflows': _counted_rows(workflows, rows_limit),
                              'outcome_kinds': _counted_rows(kinds, rows_limit)})
+            # A receipt-root cause already names its producers; outcome causes count them like projects.
+            affected.setdefault('producers', _counted_rows(producers, rows_limit))
         else:
             affected.update({'projects': None, 'workflows': None,
                              'projects_reason': 'this evidence is request- or collection-level; the AT05/AT06 sections of this read hold '
@@ -4735,6 +5336,8 @@ def findings_view(connection, raw, *, view, parsed, starts, sources, read_error=
                              if actor == 'oa-producer' else None),
             'sample_outcome_ids': ids[:sample_limit], 'sample_omitted': max(0, len(ids) - sample_limit),
             'affected_digest': _digest(ids) if ids else None,
+            # The next observation that would test this cause: the recovery condition (or, for a comparison, a new declared change).
+            'next_check': condition,
         }
         finding['recovery_check'] = ({
             'version': FINDINGS_VERSION, 'cause_key': key, 'definitions': _findings_definitions(), 'timezone': parsed['timezone'],
@@ -4742,11 +5345,12 @@ def findings_view(connection, raw, *, view, parsed, starts, sources, read_error=
             'baseline': {'generation_run_id': generation.get('run_id'), 'affected': cause['count'], 'denominator': cause['denominator'],
                          'local_dates': (parsed['end'] - parsed['start']).days, 'as_of': _feedback_iso(as_of),
                          'window_start_at': _feedback_iso(parsed['start_at']), 'window_end_at': _feedback_iso(parsed['end_at']),
-                         'source_versions': {p: v for p, v in ((view.get('source_versions') or {}).get('producers') or {}).items()
-                                             if outcomes.IDENTIFIER_RE.fullmatch(p) and all(outcomes.IDENTIFIER_RE.fullmatch(x) for x in v)}},
+                         'source_versions': versions,
+                         # Each affected project, producer, workflow or receipt root with its own baseline denominator.
+                         'scope': _baseline_scope(cause.get('affected_scope') or {}, scopes.get(reason) or {})},
             'condition': condition,
             'falsified_if': 'the later read shows this cause again (persists), or it is not healthy, not later, overlapping, incompatible '
-                            'or below the required denominator (not_demonstrated)',
+                            'or below the required denominator in total or inside any affected scope key (not_demonstrated)',
             'earliest_window_start_at': _feedback_iso(parsed['end_at']),
         } if recoverable and generation.get('run_id') is not None else None)
         finding['finding_id'] = 'f1-' + hashlib.sha256(json.dumps(
@@ -4768,21 +5372,29 @@ def findings_view(connection, raw, *, view, parsed, starts, sources, read_error=
                        'detail': 'confirmed attention comes only from attested intervals (see involvement); elapsed time is never attention'})
     eligible = max(len(starts), result.get('eligible') or 0)
     reasons = list(view.get('status_reasons') or [])
+    # An evidence gap that covers every joinable start leaves the join unjudged: the read cannot say there is no finding.
+    blind = bool(joinable) and len(unlinked) == len(joinable)
     if degraded:
         status = 'stale'
     elif unsupported or not ingestion_ok or feedback_status == 'provisional':
         status = 'partial'
     elif actionable:
         status = 'findings'
-    elif eligible < rules['min_eligible'] or insufficient_inputs:
+    elif eligible < rules['min_eligible'] or insufficient_inputs or blind:
         status = 'insufficient'
-        reasons.append(f'eligible_below_minimum:{eligible}<{rules["min_eligible"]}' if eligible < rules['min_eligible'] else 'comparison_insufficient')
+        if eligible < rules['min_eligible']:
+            reasons.append(f'eligible_below_minimum:{eligible}<{rules["min_eligible"]}')
+        if insufficient_inputs:
+            reasons.append('comparison_insufficient')
+        if blind:
+            reasons.append('no_delivery_evidence_for_any_start')
     else:
         status = 'no_finding'
     current = {f['cause_key']: f for f in findings}
     current.update({entry['cause_key']: {**entry, 'affected': {'count': entry['count']}} for entry in below})
     recovery = [_recovery_result(check, why, current, {f'c1:{name}': value for name, value in denominators.items()}, inputs, parsed,
-                                 healthy=healthy, health_reason=None if healthy else f'feedback_status:{feedback_status}')
+                                 healthy=healthy, health_reason=None if healthy else f'feedback_status:{feedback_status}',
+                                 scopes={f'c1:{name}': value for name, value in scopes.items()})
                 for check, why in checks]
     shown = findings[:limit]
     return {**base, 'status': status, 'status_reasons': reasons, 'inputs': inputs, 'actionable': actionable,
@@ -4800,8 +5412,24 @@ def findings_view(connection, raw, *, view, parsed, starts, sources, read_error=
                                     'descending, then cause_key'}}
 
 
-def _recovery_result(check, why, current, denominators, inputs, parsed, *, healthy, health_reason):
-    """One earlier recovery check against this read. Only a later, healthy, compatible, equivalent read can show recovery."""
+def _scope_shortfall(baseline, current, share):
+    """Each affected scope key whose later denominator is below its required share of the key's own baseline denominator."""
+    short = []
+    for dimension in FINDINGS_SCOPE_DIMENSIONS:
+        for key, then in sorted((baseline.get(dimension) or {}).items()):
+            need = max(1, math.ceil(then * share))
+            have = int((current.get(dimension) or {}).get(key, 0))
+            if have < need:
+                short.append({'dimension': dimension, 'key': key, 'denominator': have, 'required_denominator': need})
+    return short
+
+
+def _recovery_result(check, why, current, denominators, inputs, parsed, *, healthy, health_reason, scopes=None):
+    """One earlier recovery check against this read. Only a later, healthy, compatible, equivalent read can show recovery.
+
+    Equivalent means the required denominator in total and inside every affected project, producer, workflow and receipt root,
+    so a later window in which the affected scope is silent while other work goes on never shows recovery.
+    """
     if check is None:
         return {'status': 'rejected', 'reason': why, 'cause_key': None}
     base = {'cause_key': check['cause_key'], 'baseline': {
@@ -4822,10 +5450,26 @@ def _recovery_result(check, why, current, denominators, inputs, parsed, *, healt
     versions = (inputs.get('source_versions') or {}).get('producers') or {}
     changed = {p: sorted(v) for p, v in versions.items()} != baseline['source_versions'] if baseline['source_versions'] else None
     base['source_versions_changed'] = changed
-    present = current.get(check['cause_key'])
-    if present is not None and present['affected']['count'] > 0:
-        return {**base, 'status': 'persists', 'reason': 'cause_observed', 'current_affected': present['affected']['count'],
-                'degraded': not healthy}
+    scope = baseline.get('scope') or {}
+    now_scope = (scopes or {}).get(check['cause_key']) or {}
+    if reason == 'ingestion/receipts_rejected':
+        # Cumulative counters: only reads and rejections after the baseline count, so a scan that reads nothing shows nothing.
+        roots = sorted(set(scope.get('roots_read') or {}) | set(scope.get('roots_rejected') or {}))
+        read_then, rejected_then = scope.get('roots_read') or {}, scope.get('roots_rejected') or {}
+        read_now, rejected_now = now_scope.get('roots_read') or {}, now_scope.get('roots_rejected') or {}
+        if any(read_now.get(r, 0) < read_then.get(r, 0) or rejected_now.get(r, 0) < rejected_then.get(r, 0) for r in roots):
+            return {**base, 'status': 'not_demonstrated', 'reason': 'counters_reset',
+                    'detail': 'a receipt root\'s cumulative counters are below the baseline (a rebuilt store); compare a new baseline'}
+        new_rejected = sum(rejected_now.get(r, 0) - rejected_then.get(r, 0) for r in roots)
+        new_read = {r: read_now.get(r, 0) - read_then.get(r, 0) for r in roots}
+        if new_rejected > 0:
+            return {**base, 'status': 'persists', 'reason': 'cause_observed', 'current_affected': new_rejected,
+                    'current_affected_basis': 'receipts rejected after the baseline', 'degraded': not healthy}
+    else:
+        present = current.get(check['cause_key'])
+        if present is not None and present['affected']['count'] > 0:
+            return {**base, 'status': 'persists', 'reason': 'cause_observed', 'current_affected': present['affected']['count'],
+                    'degraded': not healthy}
     if not healthy:
         return {**base, 'status': 'not_demonstrated', 'reason': health_reason}
     run_id = inputs['generation'].get('run_id')
@@ -4834,11 +5478,29 @@ def _recovery_result(check, why, current, denominators, inputs, parsed, *, healt
     if parsed['start_at'] < baseline['window_end_at'] or parsed['as_of'] <= baseline['as_of']:
         return {**base, 'status': 'not_demonstrated', 'reason': 'window_overlaps_baseline',
                 'earliest_window_start_at': _feedback_iso(baseline['window_end_at'])}
+    if scope.get('omitted_keys'):
+        return {**base, 'status': 'not_demonstrated', 'reason': 'scope_not_bounded',
+                'detail': f'the baseline scope omitted {scope["omitted_keys"]} affected keys, so equivalence cannot be checked inside each'}
+    if reason == 'ingestion/receipts_rejected':
+        # At least as many new receipts as the baseline rejected (and min_eligible), and at least one from every affected root.
+        required = max(FINDINGS_RULES['min_eligible'], baseline['affected'])
+        observed = sum(new_read.values())
+        short = [{'dimension': 'roots_read', 'key': r, 'denominator': new_read[r], 'required_denominator': 1} for r in roots if new_read[r] < 1]
+        if observed < required or short:
+            return {**base, 'status': 'not_demonstrated', 'reason': 'coverage_not_equivalent', 'denominator': observed,
+                    'required_denominator': required, 'denominator_basis': 'receipt lines read after the baseline',
+                    'scope_shortfall': short[:FINDINGS_RULES['group_rows']], 'scope_shortfall_omitted': max(0, len(short) - FINDINGS_RULES['group_rows'])}
+        return {**base, 'status': 'recovered', 'reason': 'cause_absent_with_equivalent_coverage', 'denominator': observed,
+                'required_denominator': required, 'denominator_basis': 'receipt lines read after the baseline',
+                'generation_run_id': run_id, 'window_start_at': _feedback_iso(parsed['start_at'])}
     dates = (parsed['end'] - parsed['start']).days
+    share = FINDINGS_RULES['recovery_min_denominator_share'] * dates / baseline['local_dates']
     minimum = 1 if reason.startswith('ingestion/receipt_root') else FINDINGS_RULES['min_eligible']
-    required = max(minimum, math.ceil(baseline['denominator'] * FINDINGS_RULES['recovery_min_denominator_share'] * dates / baseline['local_dates']))
-    observed = denominators.get(check['cause_key'], 0)
-    if observed < required:
-        return {**base, 'status': 'not_demonstrated', 'reason': 'coverage_not_equivalent', 'denominator': observed, 'required_denominator': required}
+    required = max(minimum, math.ceil(baseline['denominator'] * share))
+    observed = denominators.get(check['cause_key']) or 0  # an unobserved (null) denominator never meets a requirement
+    short = _scope_shortfall(scope, now_scope, share)
+    if observed < required or short:
+        return {**base, 'status': 'not_demonstrated', 'reason': 'coverage_not_equivalent', 'denominator': observed, 'required_denominator': required,
+                'scope_shortfall': short[:FINDINGS_RULES['group_rows']], 'scope_shortfall_omitted': max(0, len(short) - FINDINGS_RULES['group_rows'])}
     return {**base, 'status': 'recovered', 'reason': 'cause_absent_with_equivalent_coverage', 'denominator': observed,
             'required_denominator': required, 'generation_run_id': run_id, 'window_start_at': _feedback_iso(parsed['start_at'])}

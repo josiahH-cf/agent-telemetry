@@ -640,7 +640,8 @@ def attention_evidence(project_root: Path, state_root: Path, now: dt.datetime) -
             # Valid on its own but not in the full ledger: only the overlap check removes it.
             alone = attention_ledger.parse_ledger_lines([line], project_map, now=now)
             excluded[event_id] = "overlapping" if alone.intervals else "invalid_interval"
-    return {"status": "read", "reason": None, "intervals": intervals, "excluded": excluded,
+    # ledger_records lets a reader tell a timer that was never used (no ledger records) from a used one; neither is a zero.
+    return {"status": "read", "reason": None, "intervals": intervals, "excluded": excluded, "ledger_records": len(raw),
             "active_event_id": active.get("event_id") if isinstance(active, dict) else None}
 
 
@@ -741,7 +742,7 @@ def consumer_view(project_root: Path, state_root: Path, scope: dict[str, Any] | 
         quality = {"status": "not-observed", "groups": [], "outcomes": [], "outcomes_total": 0,
                    "performance": outcome_quality.performance_summary(()), "performance_outcomes": []}
         if "feedback" in scope:
-            base["feedback"] = feedback_unavailable(now, "no-store", scope.get("feedback"))
+            base["feedback"] = _feedback_without_store(now, "no-store", scope.get("feedback"))
         return {**base, "status": "not-configured", "generation": {"status": "no-store"}, "projects": [], "sessions": [], "capacity": [], "coverage": {"roots": [], "missing": [{"source": "observatory", "status": "not-configured"}]}, "attention": attention_view(project_root, state_root, now), "publication": publication_view(state_root), "collection": dict(UNKNOWN_COLLECTION), "quality": quality, "oa_attribution": {"status": "not-configured"}, "accounting": {"status": "not-configured", "run_usage": {}, "previous_period": None, "groups": [], "shared": None, "totals": None, "repositories": [], "sessions": [], "sessions_total": 0, "outcomes": [], "outcomes_total": 0, "coverage_gaps": [{"source": "observatory", "status": "not-configured"}]}}
     try:
         return _store_view(project_root, state_root, store, scope, base, now)
@@ -750,7 +751,7 @@ def consumer_view(project_root: Path, state_root: Path, scope: dict[str, Any] | 
         if "feedback" not in scope:
             raise
         return {**base, "status": "error", "error": f"store unreadable: {type(error).__name__}", "generation": {"status": "read_failed"},
-                "feedback": feedback_unavailable(now, "read_failed", scope.get("feedback"))}
+                "feedback": _feedback_without_store(now, "read_failed", scope.get("feedback"))}
 
 
 def _store_view(project_root: Path, state_root: Path, store: Path, scope: dict[str, Any], base: dict[str, Any], now: dt.datetime) -> dict[str, Any]:
@@ -813,8 +814,9 @@ def _store_view(project_root: Path, state_root: Path, store: Path, scope: dict[s
             if "feedback" in scope:
                 # AT06 reconciles cross-project acquisition to this read's own lifetime accounting total and managed sessions.
                 totals = view["accounting"].get("totals") if isinstance(view.get("accounting"), dict) else None
+                # The timer ledger is read only after the request is validated and the populations are measured.
                 view["feedback"] = outcome_quality.feedback_view(connection, scope.get("feedback"), now=now,
-                                                                 attention=attention_evidence(project_root, state_root, now), managed=managed,
+                                                                 attention=lambda: attention_evidence(project_root, state_root, now), managed=managed,
                                                                  portfolio=totals.get("lifetime") if isinstance(totals, dict) else None)
             _add_execution_timing(view, connection, scope, now)
             view["freshness"] = freshness_view(project_root, state_root, view["capacity"], view["collection"], view["publication"], now)
@@ -823,13 +825,29 @@ def _store_view(project_root: Path, state_root: Path, store: Path, scope: dict[s
     return view
 
 
+def _feedback_without_store(now: dt.datetime, reason: str, request: Any) -> dict[str, Any]:
+    """No store to read: an invalid request is refused exactly as the store path refuses it, else the slice is unavailable."""
+    try:
+        outcome_quality.feedback_request_static(request, now)
+    except outcome_quality.FeedbackRequestError as error:
+        return outcome_quality.feedback_refusal(now, error)
+    return feedback_unavailable(now, reason, request)
+
+
 def feedback_unavailable(now: dt.datetime, reason: str, request: Any = None) -> dict[str, Any]:
     """The opt-in feedback slice when there is no store to read: unmeasured (null), never zero."""
+    limit = outcome_quality.DETAIL_LIMIT
+    if isinstance(request, dict):
+        try:
+            limit = outcome_quality.feedback_request_static(request, now)["detail_limit"]
+        except outcome_quality.FeedbackRequestError:
+            pass
     view = {"contract": outcome_quality.FEEDBACK_CONTRACT, "version": outcome_quality.FEEDBACK_VERSION, "status": "unavailable",
             "status_reasons": [reason], "observed_at": _iso(now), "metric_ids": dict(outcome_quality.FEEDBACK_METRICS),
             "metric_versions": dict(outcome_quality.FEEDBACK_METRIC_VERSIONS), "generation": {"status": reason},
             **{key: None for key in outcome_quality.FEEDBACK_ANCHORS}, "request_lineage": None, "workflow_comparison": None,
-            "involvement": None, "result_evidence": None, "downstream_use": None, "matched_comparison": None, "detail": [], "truncation": None}
+            "involvement": None, "result_evidence": None, "downstream_use": None, "matched_comparison": None, "detail": [],
+            "truncation": outcome_quality.feedback_truncation(None, 0, limit)}
     if isinstance(request, dict) and "findings" in request:
         view["findings"] = outcome_quality.findings_unavailable(request["findings"], reason)
     return view

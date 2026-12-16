@@ -667,7 +667,8 @@ class CrossProjectPrivacyTests(unittest.TestCase):
         self.assertEqual(with_links['feedback']['downstream_use']['totals']['links'], 2)
         self.assertEqual(with_links['accounting'], linked['accounting'])  # a link never moves cost between projects
         downstream = read(self.unlinked, {'feedback': {'version': 1, 'start': '2026-09-15', 'end': '2026-09-16', 'timezone': 'UTC'}})
-        self.assertEqual(downstream['feedback']['downstream_use']['totals']['links'], 0)
+        # The unlinked store never emitted a reference: its links are not observed (null), not an observed zero.
+        self.assertIsNone(downstream['feedback']['downstream_use']['totals']['links'])
 
     def test_the_feedback_read_with_links_keeps_the_one_receipt_pass(self):
         import sqlite3

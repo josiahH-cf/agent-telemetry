@@ -19,6 +19,7 @@ import metric_catalog
 import observatory
 import outcome_quality
 import outcomes
+import signals
 import stability
 import usage
 from tests.test_economics import snapshot as economics_snapshot
@@ -570,7 +571,8 @@ class FeedbackDetailLimitTests(FeedbackCase):
         self.assertEqual(keys, sorted(keys))
         # Rows carry identifiers, enums and times only.
         self.assertEqual(set(full["detail"][0]), {"outcome_id", "outcome_kind", "first_seen_at", "local_date", "project_id", "project_code",
-                                                  "project_attribution", "workflow_identity", "status", "reason", "started", "request_linked"})
+                                                  "project_attribution", "workflow_identity", "workflow_identity_state", "status", "reason",
+                                                  "started", "request_linked"})
 
 
 class FeedbackBoundaryTests(FeedbackCase):
@@ -743,10 +745,13 @@ class FeedbackRequestTests(FeedbackCase):
             self.started("older-retry", inside, parent_intent_id="intent-0"),
             self.started("unlinked", inside),
         ])
-        requests = self.read()["linked_original_requests"]
+        view = self.read()
+        requests = view["linked_original_requests"]
         self.assertEqual((requests["population"], requests["requests"], requests["linked_outcomes"]), (1, 1, 2))
         self.assertEqual(requests["first_seen_without_request_link"], 1)
-        self.assertEqual(requests["population_digest"], hashlib.sha256(b"intent-1").hexdigest())
+        # One request identity across AT01 and AT02: (producer, request intent).
+        self.assertEqual(requests["population_digest"], hashlib.sha256(b"obsidian-agent\x1fintent-1").hexdigest())
+        self.assertEqual(requests["population_digest"], view["request_lineage"]["requests_digest"])
 
     def test_upstream_creation_and_emitter_loss_stay_unavailable_while_collection_and_join_gaps_are_separate(self) -> None:
         inside = self.window_start + dt.timedelta(days=5)
@@ -798,7 +803,9 @@ class FeedbackRequestTests(FeedbackCase):
         self.assertEqual(first["by_local_date"], [{"date": "2026-11-01", "eligible": 1}, {"date": "2026-11-02", "eligible": 1}])
         self.assertEqual((starts["eligible"], starts["first_seen_before_window"]), (3, 1))
         self.assertEqual({k: v for k, v in starts["by_status"].items() if v}, {"delivered": 1, "unknown": 2})
-        self.assertEqual((requests["requests"], requests["linked_outcomes"], requests["first_seen_without_request_link"]), (1, 2, 1))
+        # intent-x is anchored by syn-b's earlier receipt (before the window), exactly as request_lineage anchors it.
+        self.assertEqual((requests["requests"], requests["linked_outcomes"], requests["first_seen_without_request_link"]), (0, 0, 1))
+        self.assertEqual(requests["requests"], view["request_lineage"]["identities"]["requests"])
         self.assertEqual(view["coverage"]["boundaries"]["oa_join"]["starts_without_delivery_link"], 2)
         self.assertEqual((view["truncation"]["total"], view["truncation"]["shown"], view["truncation"]["omitted"]), (2, 2, 0))
 
@@ -812,6 +819,32 @@ class FeedbackRequestTests(FeedbackCase):
             self.assertEqual(row["surface"], "machine-only")
             self.assertTrue(row["unit"] and row["sources"] and row["derivation"].startswith("Version 1.") and row["caveats"])
         self.assertEqual(view["metric_versions"], {metric_id: 1 for metric_id in view["metric_ids"].values()})
+
+    def test_a_filter_value_first_seen_after_as_of_is_refused_before_and_after_it_arrives(self) -> None:
+        as_of = self.window_end - dt.timedelta(hours=1)
+        self.emit([self.started("early", self.window_start + dt.timedelta(days=2), project_id="project_alpha")])
+        request = {"as_of": zulu(as_of), "project_id": "project_late"}
+        before = self.read(request)
+        self.emit([self.started("late", as_of + dt.timedelta(minutes=10), project_id="project_late")])
+        after = self.read(request)
+        # The same as_of gives the same answer: a value known only from a later receipt is not known at that cutoff.
+        self.assertEqual((before["status"], after["status"]), ("error", "error"))
+        self.assertEqual(after["error"], before["error"])
+        # At a later as_of the value is known and the filter is accepted.
+        self.assertNotEqual(self.read({"project_id": "project_late"})["status"], "error")
+
+    def test_detail_rows_never_echo_free_text_workflow_identity_or_an_oversized_source_version(self) -> None:
+        prose = "please fix the login page for the customer"
+        self.emit([self.started("one", self.window_start + dt.timedelta(days=3), parent_intent_id="intent-1", workflow_identity=prose,
+                                source_version="x" * 2000)])
+        view = self.read()
+        text = json.dumps(view)
+        self.assertNotIn(prose, text)
+        self.assertNotIn("x" * 129, text)
+        row = view["detail"][0]
+        self.assertEqual((row["workflow_identity"], row["workflow_identity_state"]), (None, "declared_invalid"))
+        self.assertEqual(view["source_versions"]["producers"], {"obsidian-agent": ["declared_invalid"]})
+        self.assertEqual(view["source_versions"]["invalid_values"], 1)
 
     def test_the_view_carries_no_prose_path_or_private_text(self) -> None:
         inside = self.window_start + dt.timedelta(days=6)
@@ -1137,6 +1170,115 @@ class RequestLineageIngestionTests(RequestLineageCase):
             self.assertNotIn(private, text)
 
 
+class RequestLineageSeamTests(RequestLineageCase):
+    """One request identity, origin and cutoff across the request sections (integration seams of AT01 to AT03)."""
+
+    def correction_rows(self, t0: dt.datetime) -> list[dict]:
+        minutes = lambda n: t0 + dt.timedelta(minutes=n)
+        return [
+            self.ev("outcome.started", "req-parent", t0, parent_intent_id="intent-r", request_origin="manual", attempt_id="att-1"),
+            self.ev("human.intervention", "req-parent", minutes(1), command_id="go", action="begin", actor_origin="human-authenticated",
+                    parent_intent_id="intent-r"),
+            self.ev("human.intervention", "req-parent", minutes(5), command_id="fix", action="correct", actor_origin="human-authenticated",
+                    parent_intent_id="intent-r-fix", intervention_category="correction"),
+        ]
+
+    def test_a_correction_intent_is_not_a_second_original_request_in_any_section(self) -> None:
+        self.emit(self.correction_rows(self.day))
+        view = self.read()
+        # Before the fix AT01 counted the correction's intent as a second original request (2 against AT02's 1).
+        self.assertEqual(view["linked_original_requests"]["requests"], 1)
+        self.assertEqual(view["request_lineage"]["identities"]["requests"], 1)
+        self.assertEqual((view["involvement"]["eligible"], view["result_evidence"]["eligible"]), (1, 1))
+        self.assertEqual(view["linked_original_requests"]["population_digest"], view["request_lineage"]["requests_digest"])
+
+    def test_the_same_intent_text_in_two_producers_is_two_requests_in_at01_and_at02(self) -> None:
+        self.emit([self.ev("outcome.started", "o-1", self.day, parent_intent_id="intent-same")])
+        self.emit_other([self.ev("outcome.started", "o-2", self.day + dt.timedelta(minutes=3), parent_intent_id="intent-same")])
+        view = self.read()
+        self.assertEqual((view["linked_original_requests"]["requests"], view["request_lineage"]["identities"]["requests"]), (2, 2))
+        self.assertEqual(view["linked_original_requests"]["population_digest"], view["request_lineage"]["requests_digest"])
+
+    def test_an_intent_on_a_non_start_receipt_never_overrides_an_explicit_parent_or_repair_link(self) -> None:
+        t0 = self.day
+        minutes = lambda n: t0 + dt.timedelta(minutes=n)
+        self.emit(self.correction_rows(t0) + [
+            # The delegated child names its parent; only its admission command carries the correction's intent.
+            self.ev("outcome.started", "child", minutes(6), parent_outcome_id="req-parent", child_kind="delegated", attempt_id="c1"),
+            self.ev("human.intervention", "child", minutes(6), command_id="admit", actor_origin="coordinator", parent_intent_id="intent-r-fix"),
+            # The repair names what it repairs; a later receipt carries some other intent.
+            self.ev("outcome.started", "repair", minutes(20), repair_of="req-parent", attempt_id="r1"),
+            self.ev("phase.changed", "repair", minutes(21), parent_intent_id="intent-elsewhere"),
+        ])
+        view = self.read()
+        ids = view["request_lineage"]["identities"]
+        self.assertEqual((ids["requests"], ids["root_outcomes"], ids["child_outcomes"], ids["repair_outcomes"]), (1, 1, 1, 1))
+        self.assertEqual(view["linked_original_requests"]["requests"], 1)
+        self.assertEqual(view["request_lineage"]["detail"][0]["request_id"], "intent-r")
+
+    def test_a_parent_loop_through_a_declared_request_is_cyclic_and_keeps_its_origin_and_attempt(self) -> None:
+        t0 = self.day
+        self.emit([
+            # cyc-x declares its own request and also names cyc-y as parent; cyc-y names cyc-x: the links form a loop.
+            self.ev("outcome.started", "cyc-x", t0, parent_intent_id="intent-x", request_origin="automation", attempt_id="att-x",
+                    parent_outcome_id="cyc-y"),
+            self.ev("outcome.started", "cyc-y", t0 + dt.timedelta(minutes=1), parent_outcome_id="cyc-x", attempt_id="att-y"),
+        ])
+        lineage = self.lineage()
+        self.assertEqual(lineage["gaps"]["by_reason"].get("cyclic_link"), 2)
+        self.assertEqual((lineage["identities"]["requests"], lineage["identities"]["root_outcomes"]), (1, 1))
+        self.assertEqual(lineage["origin"]["by_origin"]["automation"], 1)
+        row = lineage["detail"][0]
+        self.assertEqual((row["request_id"], row["root_outcomes"]), ("intent-x", 1))
+        self.assertGreaterEqual(row["attempts"], 1)
+
+    def test_a_command_with_conflicting_origins_authenticates_no_manual_request(self) -> None:
+        t0 = self.day
+        self.emit([
+            self.ev("outcome.started", "o-1", t0, parent_intent_id="intent-m", request_origin="manual", attempt_id="a1"),
+            self.ev("human.intervention", "o-1", t0 + dt.timedelta(minutes=1), command_id="go", actor_origin="human-authenticated",
+                    parent_intent_id="intent-m"),
+            self.ev("human.intervention", "o-1", t0 + dt.timedelta(minutes=2), command_id="go", actor_origin="agent", parent_intent_id="intent-m"),
+        ])
+        view = self.read()
+        # AT04 treats the command as unknown origin, so AT02 cannot use it to authenticate a manual request.
+        self.assertEqual(view["involvement"]["interventions"]["commands"]["conflicting_origin"], 1)
+        self.assertEqual(view["request_lineage"]["origin"]["by_origin"]["manual"], 0)
+
+    def test_observed_settings_use_only_evidence_at_or_before_as_of(self) -> None:
+        signals.ensure_schema(self.store)
+        self.session("sess-1", 100)
+        as_of = self.window_end - dt.timedelta(hours=1)
+        t0 = self.window_start + dt.timedelta(days=2)
+        turn = lambda key, at, effort: self.store.execute(
+            "INSERT INTO signal_turns(file_id, turn_key, vendor, session_id, started_at, ended_at, origin, origin_source, effort) VALUES(?,?,?,?,?,?,?,?,?)",
+            ("file-1", key, "openai", "sess-1", zulu(at), zulu(at + dt.timedelta(minutes=1)), "human", "observed", effort))
+        turn("t1", t0 + dt.timedelta(minutes=5), "high")
+        self.store.commit()
+        self.emit([self.ev("outcome.started", "o-1", t0, parent_intent_id="intent-1", attempt_id="a1"),
+                   self.ev("session.bound", "o-1", t0 + dt.timedelta(minutes=1), attempt_id="a1", vendor="openai", native_session_id="sess-1")])
+        dimensions = lambda: self.read({"as_of": zulu(as_of)})["workflow_comparison"]["dimensions"]
+        before = dimensions()["observed_effort"]["groups"]
+        turn("t2", as_of + dt.timedelta(minutes=30), "low")  # the same session continues after the cutoff
+        self.store.commit()
+        self.assertEqual(dimensions()["observed_effort"]["groups"], before)
+        self.assertEqual(before.get("high"), 1)
+        # A session-level model carries no time: a session last observed after as_of cannot place it at the cutoff.
+        self.store.execute("UPDATE sessions SET models_json=?, last_ts=? WHERE session_id='sess-1'",
+                           (json.dumps(["gpt-test"]), zulu(as_of + dt.timedelta(minutes=40))))
+        self.store.commit()
+        model = dimensions()["observed_model"]
+        self.assertEqual(model["unknown_by_reason"], {"not_reconstructable_at_cutoff": 1})
+        self.assertEqual(self.read()["workflow_comparison"]["dimensions"]["observed_model"]["groups"].get("gpt-test"), 1)
+
+    def test_an_event_id_conflict_recorded_after_as_of_is_not_counted_at_that_as_of(self) -> None:
+        as_of = self.now - dt.timedelta(hours=1)
+        original = self.ev("outcome.started", "kept", self.day, parent_intent_id="intent-kept")
+        self.emit([original], ingest_at=as_of - dt.timedelta(hours=1))
+        self.emit([{**original, "outcome_id": "intruder", "evidence_digest": digest("other evidence")}])  # recorded at now
+        self.assertEqual(self.lineage({"as_of": zulu(as_of)})["gaps"]["event_id_conflicts"], 0)
+        self.assertEqual(self.lineage()["gaps"]["event_id_conflicts"], 1)
+
 
 # --------------------------------------------------------------------------- AT04 human involvement and rework
 from tests.test_attention import ledger_record as attention_record, write_projects  # noqa: E402
@@ -1454,7 +1596,7 @@ class InvolvementAttentionTests(InvolvementCase):
         self.assertEqual((rejected["ambiguous"], rejected["no_request"]), (2, 1))
         self.assertEqual(attention["confirmed"]["requests"], 0)
 
-    def test_missing_ledger_evidence_stays_unknown_and_a_read_empty_ledger_is_measured(self) -> None:
+    def test_a_missing_or_unused_timer_stays_unknown_and_only_a_used_timer_measures_zero(self) -> None:
         t0 = self.day
         self.emit(self.correction(t0) + [self.bind("req-parent", t0 + dt.timedelta(minutes=30), interval_id(31))])
         unprovided = self.involvement(attention=None)["attention"]
@@ -1464,11 +1606,67 @@ class InvolvementAttentionTests(InvolvementCase):
         self.assertEqual(unprovided["references"]["rejected_by_reason"]["ledger_unavailable"], 1)
         unreadable = self.involvement(attention={"status": "unavailable", "reason": "ledger_permissions_invalid"})["attention"]
         self.assertEqual((unreadable["status"], unreadable["ledger"]["reason"]), ("unavailable", "ledger_permissions_invalid"))
+        # The operator never ran the timer: no ledger records. Before the fix this was an observed zero.
+        never = self.involvement()["attention"]
+        self.assertEqual((never["status"], never["ledger"]["reason"], never["project_scope_reason"]),
+                         ("not_observed", "no_timer_ledger", "no_timer_ledger"))
+        self.assertIsNone(never["confirmed"]["seconds"])
+        self.assertIsNone(never["project_scope"])
+        self.assertEqual(never["references"]["rejected_by_reason"]["unmatched"], 1)
+        # A ledger holding only a cancelled interval has no valid stopped interval: still unknown, with its own reason.
+        self.raw_ledger({**attention_record(32, TIMER_PROJECT, "rework", t0 + dt.timedelta(minutes=40), t0 + dt.timedelta(minutes=50),
+                                            status="cancelled"), "event_id": interval_id(32)})
+        unused = self.involvement()["attention"]
+        self.assertEqual((unused["status"], unused["ledger"]["reason"]), ("not_observed", "no_valid_stopped_interval"))
+        self.assertIsNone(unused["confirmed"]["seconds"])
+        self.assertIsNone(unused["project_scope"])
+        # A used timer: a valid stopped interval no request names makes the unattested request a measured zero.
+        self.timer(interval_id(33), t0 + dt.timedelta(minutes=60), 10)
         measured = self.involvement()["attention"]
-        self.assertEqual(measured["status"], "observed")
+        self.assertEqual((measured["status"], measured["project_scope_reason"]), ("observed", None))
         self.assertEqual(measured["confirmed"]["seconds"], 0)
-        self.assertEqual(measured["references"]["rejected_by_reason"]["unmatched"], 1)
+        self.assertEqual((measured["project_scope"]["intervals"], measured["project_scope"]["seconds"]), (1, 600))
         self.assertEqual(measured["coverage"]["requests_unknown"], 1)
+
+    def test_a_project_filter_keeps_project_scope_attention_to_its_linked_timer_code(self) -> None:
+        t0 = self.day
+        self.timer(interval_id(61), t0 + dt.timedelta(minutes=2), 10)
+        attention_ledger.start_timer(self.project_root, self.state_root, "proj-public-b", "rework", now=t0 + dt.timedelta(minutes=20),
+                                     event_id=interval_id(62))
+        attention_ledger.stop_timer(self.state_root, now=t0 + dt.timedelta(minutes=25))
+        self.emit(self.correction(t0) + [self.ev("outcome.started", "beta-run", t0 + dt.timedelta(minutes=30), parent_intent_id="intent-b",
+                                                 project_id="project_beta")])
+        whole = self.involvement()["attention"]
+        self.assertEqual(whole["project_scope"]["seconds_by_project"], {TIMER_PROJECT: 600, "proj-public-b": 300})
+        self.assertIsNone(whole["project_scope_filter"])
+        # Without an explicit link a filtered read cannot place project-only timer time; before the fix it reported both projects.
+        unlinked = self.involvement({"project_id": "project_private-name"})["attention"]
+        self.assertIsNone(unlinked["project_scope"])
+        self.assertEqual(unlinked["project_scope_reason"], "project_filter_not_linked")
+        self.assertEqual(unlinked["project_scope_filter"], {"project_id": "project_private-name", "project_code_linked": False})
+        self.store.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('economics_project_links', ?)",
+                           (json.dumps({"project_private-name": TIMER_PROJECT, "project_beta": "proj-public-b"}),))
+        self.store.commit()
+        alpha = self.involvement({"project_id": "project_private-name"})["attention"]
+        self.assertEqual(alpha["project_scope"]["seconds_by_project"], {TIMER_PROJECT: 600})
+        beta = self.involvement({"project_id": "project_beta"})["attention"]
+        self.assertEqual(beta["project_scope"]["seconds_by_project"], {"proj-public-b": 300})
+
+    def test_an_invalid_feedback_request_is_refused_alike_with_and_without_a_store_before_the_ledger_is_read(self) -> None:
+        self.emit(self.correction(self.day))
+        invalid = {"feedback": {"version": 2, "bogus": 1}}
+        with mock.patch.object(consumer, "attention_evidence", side_effect=AssertionError("ledger read")) as evidence:
+            stored = consumer.consumer_view(self.project_root, self.root / "state", invalid, now=self.now)["feedback"]
+            absent = consumer.consumer_view(self.project_root, self.root / "absent", invalid, now=self.now)["feedback"]
+        evidence.assert_not_called()
+        self.assertEqual((stored["status"], stored["status_reasons"]), ("error", ["invalid_request"]))
+        self.assertEqual(absent, stored)
+        # A valid request without a store and a measured read report truncation in one shape.
+        valid = {"feedback": {"version": 1}}
+        unavailable = consumer.consumer_view(self.project_root, self.root / "absent", valid, now=self.now)["feedback"]
+        measured = consumer.consumer_view(self.project_root, self.root / "state", valid, now=self.now)["feedback"]
+        self.assertEqual(set(unavailable["truncation"]), set(measured["truncation"]))
+        self.assertEqual((unavailable["truncation"]["total"], unavailable["truncation"]["omitted"]), (None, None))
 
     def test_the_binding_survives_ingestion_replay_and_reads_are_stable(self) -> None:
         t0 = self.day
@@ -1943,6 +2141,67 @@ class ResultEvidenceConsumerTests(ResultEvidenceCase):
             self.assertIn(metric, catalog)
 
 
+class ResultEvidenceSeamTests(ResultEvidenceCase):
+    """Corrections, filters and totals that AT05 shares with the other request sections."""
+
+    def test_a_shared_correction_intent_counts_for_neither_request_in_both_sections(self) -> None:
+        t0 = self.day
+        fix = dict(action="correct", actor_origin="human-authenticated", parent_intent_id="intent-fix", intervention_category="correction")
+        rows = self.report(t0, "rep-1", "intent-a") + self.report(t0 + dt.timedelta(hours=2), "rep-2", "intent-b")
+        rows += [self.ev("human.intervention", "rep-1", t0 + dt.timedelta(hours=1), command_id="cmd-1", **fix),
+                 self.ev("human.intervention", "rep-2", t0 + dt.timedelta(hours=3), command_id="cmd-2", **fix)]
+        self.emit(rows)
+        view = self.read()
+        interventions, totals = view["involvement"]["interventions"], view["result_evidence"]["totals"]
+        # Before the fix AT05 counted the one correction intent as a correction of each request (2) while AT04 counted it
+        # for neither. Both now count it for neither and report it as shared once per request that names it.
+        self.assertEqual((interventions["by_category"]["correction"], interventions["interventions_in_multiple_requests"]), (0, 2))
+        self.assertEqual((totals["corrections"], totals["corrections_in_multiple_requests"]), (0, 2))
+
+    def test_a_correction_with_conflicting_origins_is_counted_in_neither_section(self) -> None:
+        t0 = self.day
+        rows = self.report(t0, "rep-1", "intent-a")
+        rows += [self.ev("human.intervention", "rep-1", t0 + dt.timedelta(hours=1), command_id="cmd-split", actor_origin="human-authenticated",
+                         parent_intent_id="intent-fix", intervention_category="correction"),
+                 self.ev("human.intervention", "rep-1", t0 + dt.timedelta(hours=1, minutes=1), command_id="cmd-split", actor_origin="agent",
+                         parent_intent_id="intent-fix", intervention_category="correction")]
+        self.emit(rows)
+        view = self.read()
+        interventions = view["involvement"]["interventions"]
+        self.assertEqual(interventions["commands"]["conflicting_origin"], 1)
+        self.assertEqual(view["result_evidence"]["totals"]["corrections"], interventions["by_category"]["correction"])
+        self.assertEqual(view["result_evidence"]["totals"]["corrections"], 0)
+
+    def test_a_project_filter_keeps_another_projects_outcome_facts_out_of_the_request_sections(self) -> None:
+        t0 = self.day
+        self.emit([
+            self.ev("outcome.started", "a-root", t0, parent_intent_id="intent-x", project_id="project_alpha", attempt_id="a1"),
+            timing(self.next_seq(), "a-root", t0, t0 + dt.timedelta(minutes=30), "failed"),
+            self.ev("outcome.started", "b-child", t0 + dt.timedelta(minutes=5), parent_intent_id="intent-x", parent_outcome_id="a-root",
+                    child_kind="delegated", project_id="project_beta", attempt_id="b1"),
+            timing(self.next_seq(), "b-child", t0 + dt.timedelta(minutes=5), t0 + dt.timedelta(minutes=50), "verified"),
+        ])
+        alpha, beta, whole = self.read({"project_id": "project_alpha"}), self.read({"project_id": "project_beta"}), self.read()
+        # Before the fix the alpha read counted project_beta's child and its verified delivery.
+        self.assertEqual((alpha["request_lineage"]["identities"]["outcomes"], alpha["first_seen_outcomes"]["eligible"]), (1, 1))
+        self.assertEqual(alpha["result_evidence"]["facts"]["delivered"]["by_state"]["verified"], 0)
+        self.assertEqual(alpha["request_lineage"]["filter"]["outcomes_outside_filter"], 1)
+        self.assertEqual(beta["result_evidence"]["facts"]["delivered"]["by_state"]["verified"], 1)
+        # The request keeps its whole anchor, so each filtered read and the unfiltered read count the same one request.
+        self.assertEqual([v["request_lineage"]["eligible"] for v in (alpha, beta, whole)], [1, 1, 1])
+        self.assertEqual(whole["request_lineage"]["identities"]["outcomes"], 2)
+
+    def test_totals_are_integer_counts_for_a_single_request(self) -> None:
+        t0 = self.day
+        self.emit(self.report(t0) + [self.review("rep-1", t0 + dt.timedelta(hours=1), "accepted", "fb-1")])
+        view = self.evidence()
+        for key, value in view["totals"].items():
+            if key != "basis":
+                self.assertIs(type(value), int, key)
+        self.assertIs(type(view["delivery"]["acknowledged_without_verified_delivery"]), int)
+        self.assertNotIn("true", json.dumps(view["totals"]))
+
+
 # --------------------------------------------------------------------------- AT07 matched-period comparison
 # Moving dates: the change is 40 Chicago dates before today, so both 28-date windows are complete and mature at the read.
 
@@ -2110,9 +2369,15 @@ class MatchedComparisonRecomputeTests(MatchedComparisonCase):
         # Exposure and the unsliced composition keep the research share visible.
         self.assertEqual(view["exposure"]["before"]["eligible_requests"], 15)
         self.assertEqual(view["composition"]["by_dimension"]["workflow_family"]["research"], {"before": 3, "after": 0})
-        self.assertEqual(view["strata"], [{"key": {"workflow_family": "implementation", "originating_system": "obsidian-agent", "provider": "openai",
-                                                   "client": "Codex", "workload_class": "implementation"},
-                                           "before": 12, "after": 12, "weight": 1.0, "before_share": 1.0, "after_share": 1.0}])
+        shown = [{name: value for name, value in row.items() if name not in ("metrics", "tokens")} for row in view["strata"]]
+        self.assertEqual(shown, [{"key": {"workflow_family": "implementation", "originating_system": "obsidian-agent", "provider": "openai",
+                                          "client": "Codex", "workload_class": "implementation"},
+                                  "before": 12, "after": 12, "weight": 1.0, "before_share": 1.0, "after_share": 1.0}])
+        # The stratum row carries the per-side cells the standardized values recompute from.
+        stratum = view["strata"][0]
+        self.assertEqual(stratum["metrics"]["verified_results"], {"before": {"numerator": 9, "denominator": 12},
+                                                                  "after": {"numerator": 6, "denominator": 12}})
+        self.assertEqual((stratum["tokens"]["before"]["tokens"], stratum["tokens"]["before"]["verified_results"]), (before_tokens, 9))
 
     def test_retries_and_failed_attempts_join_the_token_pool_once(self) -> None:
         self.seed()
@@ -2492,6 +2757,214 @@ class MatchedComparisonReproductionTests(MatchedComparisonCase):
         self.assertIn("## Matched-period comparison (2026-12-16, AT07)", doc)
 
 
+def rebuild_standardized(view: dict, name: str) -> dict:
+    """The standardized side values, delta and interval of one metric from the returned strata rows and pinned rules alone."""
+    kind = view["metrics"][name]["kind"]
+    z = view["pinned"]["rules"]["interval_z"]
+    total = sum(stratum["before"] + stratum["after"] for stratum in view["strata"])
+
+    def stats(cell: dict) -> tuple[float, float, int]:
+        n, x = cell["denominator"], cell["numerator"]
+        mean = x / n
+        if kind == "mean":
+            variance = (cell["sum_squares"] - n * mean * mean) / (n - 1) / n if n > 1 else 0.0
+        else:
+            variance = mean * (1 - mean) / n
+            if variance == 0:  # the Wilson-type (Agresti-Coull) substitute the rules name
+                adjusted_n = n + z * z
+                p = (x + z * z / 2) / adjusted_n
+                variance = p * (1 - p) / adjusted_n
+        return mean, variance, n
+
+    used = [(stratum, {side: stats(stratum["metrics"][name][side]) for side in ("before", "after")}) for stratum in view["strata"]
+            if stratum["metrics"][name]["before"]["denominator"] and stratum["metrics"][name]["after"]["denominator"]]
+    weights = [(stratum["before"] + stratum["after"]) / total for stratum, _cells in used]
+    covered = sum(weights)
+    values = {side: sum(w / covered * cells[side][0] for w, (_s, cells) in zip(weights, used)) for side in ("before", "after")}
+    variance = sum((w / covered) ** 2 * (cells["before"][1] + cells["after"][1]) for w, (_s, cells) in zip(weights, used))
+    delta = values["after"] - values["before"]
+    spread = z * variance ** 0.5
+    scale = 100 if kind != "mean" else 1
+    digits = 2 if kind != "mean" else 4
+    return {"before": round(values["before"], 4), "after": round(values["after"], 4), "delta": round(delta * scale, digits),
+            "interval": [round((delta - spread) * scale, digits), round((delta + spread) * scale, digits)],
+            "small": any(cells[side][2] < 2 for _s, cells in used for side in ("before", "after"))}
+
+
+class MatchedComparisonSeamTests(MatchedComparisonCase):
+    """AT07 seams: horizon-bound classification and tokens, the as_of cut, small strata and independent recomputation."""
+
+    def request(self, rid: str, side: str, index: int, *, definition: str | None = None, **extra) -> list[dict]:
+        t0 = self.anchor(side, index)
+        outcome = f"out-{rid}"
+        return [self.ev("outcome.started", outcome, t0, parent_intent_id=f"intent-{rid}", attempt_id="att-1", actor_origin="agent",
+                        workflow_identity=definition or ("def-old" if side == "before" else "def-new"), workflow_kind="implementation", **extra),
+                timing(self.next_seq(), outcome, t0, t0 + dt.timedelta(hours=2), "verified")]
+
+    def test_a_receipt_after_the_horizon_never_reclassifies_a_request(self) -> None:
+        rows = []
+        for n in range(12):
+            rows += self.request(f"b{n}", "before", 16 + n, definition="def-same", source_version="v1")
+            rows += self.request(f"a{n}", "after", n, definition="def-same", source_version="v2")
+        self.emit(rows)
+        spec = {"changed_dimension": "source_version", "before": "v1", "after": "v2"}
+        clean = self.compare(spec)
+        # Four days after b11's anchor (past its 72-hour horizon, before as_of) the upgraded producer stamps v2, a new
+        # definition and a new workload class on b11's outcome.
+        late = self.anchor("before", 27) + dt.timedelta(days=4)
+        self.emit([receipt(self.next_seq(), "feedback.recorded", "out-b11", at=zulu(late), feedback_id="fb-late", source_version="v2",
+                           actor_origin="agent", workflow_identity="def-other", outcome_kind="research")])
+        later = self.compare(spec)
+        self.assertEqual(clean["maturity"], "mature")
+        self.assertEqual(later["counts"]["before"], clean["counts"]["before"])
+        self.assertEqual(later["strata"], clean["strata"])
+        self.assertEqual(later["pinned"]["source_versions"], clean["pinned"]["source_versions"])
+        self.assertEqual(later["pinned"]["source_versions"]["before"], ["v1"])
+
+    def test_tokens_after_a_requests_horizon_stay_out_of_its_pool(self) -> None:
+        rows = []
+        for n in range(12):
+            rows += self.work(f"b{n}", "before", n, tokens=100)
+            rows += self.work(f"a{n}", "after", n, tokens=100)
+        self.emit(rows)
+        clean = self.compare()
+        # Ten days after b0's anchor (its 72-hour horizon long closed) a retry of b0 runs a 1000-token session, and b1's own
+        # outcome binds a second session after its horizon.
+        late = self.anchor("before", 0) + dt.timedelta(days=10)
+        self.emit([self.ev("outcome.started", "out-b0-late", late, parent_intent_id="intent-b0", attempt_id="att-2", actor_origin="agent",
+                           workflow_identity="def-old", workflow_kind="implementation", native_session_id="sess-b0-late"),
+                   timing(self.next_seq(), "out-b0-late", late, late + dt.timedelta(hours=1), "verified"),
+                   self.ev("session.bound", "out-b1", late, attempt_id="att-3", native_session_id="sess-b1-late")])
+        self.usage_session("sess-b0-late", 1000, late + dt.timedelta(minutes=1), late + dt.timedelta(minutes=30))
+        self.usage_session("sess-b1-late", 500, late + dt.timedelta(minutes=1), late + dt.timedelta(minutes=30))
+        later = self.compare()
+        pool, before = later["tokens"]["matched"]["before"], clean["tokens"]["matched"]["before"]
+        self.assertEqual(later["metrics"]["verified_results"]["matched"], clean["metrics"]["verified_results"]["matched"])
+        self.assertEqual((pool["tokens"], pool["outcomes"], pool["status"]), (before["tokens"], 12, "exact"))
+        self.assertEqual(pool["tokens"], 1200)
+        self.assertEqual(pool["tokens_per_verified_result"], before["tokens_per_verified_result"])
+
+    def test_singleton_or_degenerate_strata_never_establish_a_difference(self) -> None:
+        rows = []
+        for n in range(10):
+            for side, delivered in (("before", True), ("after", n != 9)):
+                t0 = self.anchor(side, n)
+                outcome = f"out-{side}-{n}"
+                rows += [receipt(self.next_seq(), "outcome.started", outcome, at=zulu(t0), outcome_kind=f"class{n}",
+                                 parent_intent_id=f"intent-{side}-{n}", attempt_id="att-1", actor_origin="agent",
+                                 workflow_identity="def-old" if side == "before" else "def-new", workflow_kind="implementation"),
+                         timing(self.next_seq(), outcome, t0, t0 + dt.timedelta(hours=2), "verified" if delivered else "failed")]
+        self.emit(rows)
+        view = self.compare()
+        verified = view["metrics"]["verified_results"]
+        self.assertEqual((view["status"], len(view["strata"])), ("comparable", 10))
+        self.assertEqual(verified["claim"], "comparable")
+        self.assertFalse(verified["established"])  # 10/10 against 9/10 in ten singleton strata
+        self.assertIn("stratum_below_two", verified["established_withheld"])
+        self.assertGreater(verified["standardized"]["interval_pp"][1], verified["standardized"]["interval_pp"][0])
+        self.assertEqual(verified["standardized"]["strata_below_two"], 10)
+
+    def test_a_receipt_after_a_pinned_cutoff_leaves_the_token_pool_unchanged(self) -> None:
+        self.move_change(self.today - dt.timedelta(days=20))
+        rows = []
+        for n in range(10):
+            rows += self.work(f"b{n}", "before", n, tokens=100)
+            rows += self.work(f"a{n}", "after", n % 6, delivered=n < 6, tokens=90)
+        self.emit(rows)
+        as_of = zulu(self.now - dt.timedelta(days=5))
+        first = self.compare(request={"as_of": as_of})
+        # After as_of an unrelated outcome names b0's session, which ended weeks before the cutoff.
+        self.emit([self.ev("outcome.started", "out-x", self.now - dt.timedelta(hours=1), parent_intent_id="intent-x", attempt_id="att-1",
+                           actor_origin="agent", workflow_identity="def-new", workflow_kind="implementation", native_session_id="sess-b0")])
+        second = self.compare(request={"as_of": as_of})
+        self.assertEqual(first["tokens"]["matched"]["before"]["status"], "exact")
+        self.assertEqual(second["tokens"], first["tokens"])
+
+    def test_a_workload_mix_reversal_is_no_token_win_once_standardized(self) -> None:
+        rows = []
+        for side, research, implementation in (("before", 2, 8), ("after", 8, 2)):
+            for n in range(research):
+                rows += self.work(f"{side}-r{n}", side, n, family="research", tokens=100)
+            for n in range(implementation):
+                rows += self.work(f"{side}-i{n}", side, research + n, delivered=n < implementation // 2, tokens=1000)
+        self.emit(rows)
+        view = self.compare()
+        tokens = view["tokens"]["matched"]
+        self.assertTrue(view["composition"]["changed"])
+        # The crude pools differ only by mix (1366.67 against 311.11); that difference is withheld, never shown as a win.
+        self.assertEqual((tokens["before"]["tokens_per_verified_result"], tokens["after"]["tokens_per_verified_result"]), (1366.67, 311.11))
+        self.assertIsNone(tokens["delta_tokens_per_verified_result"])
+        self.assertIsNone(tokens["delta_tokens_per_request"])
+        self.assertEqual(tokens["delta_withheld_reason"], "composition_changed")
+        # Within each workload class tokens per verified result are equal: research 100, implementation 2000.
+        standardized = tokens["standardized"]
+        self.assertEqual((standardized["before"], standardized["after"], standardized["delta_tokens_per_verified_result"]),
+                         (1050.0, 1050.0, 0.0))
+        self.assertEqual((standardized["strata_used"], standardized["weight_covered"]), (2, 1.0))
+        self.assertEqual(view["tokens"]["claim"], "descriptive")
+
+    def test_the_standardized_values_rebuild_from_the_returned_rows(self) -> None:
+        rows = []
+        for side, research, implementation, delivered in (("before", 4, 8, 4), ("after", 7, 5, 3)):
+            for n in range(research):
+                rows += self.work(f"{side}-r{n}", side, n, family="research", tokens=100 + n)
+            for n in range(implementation):
+                rows += self.work(f"{side}-i{n}", side, research + n, delivered=n < delivered, tokens=900 + 10 * n)
+        # Authenticated corrections on some requests so the per-request mean (manual touches) has spread.
+        for side, n in (("before", 4), ("before", 5), ("after", 7)):
+            outcome = f"out-{side}-i{n - (4 if side == 'before' else 7)}"
+            t0 = self.anchor(side, n)
+            rows.append(self.ev("human.intervention", outcome, t0 + dt.timedelta(minutes=5), command_id=f"fix-{outcome}", action="correct",
+                                actor_origin="human-authenticated", parent_intent_id=f"intent-fix-{outcome}", intervention_category="correction"))
+        self.emit(rows)
+        view = self.compare()
+        self.assertEqual(view["status"], "comparable", view["reasons"])
+        for name in ("verified_results", "rework", "manual_touches"):
+            with self.subTest(metric=name):
+                metric = view["metrics"][name]
+                rebuilt = rebuild_standardized(view, name)
+                key = "_pp" if metric["kind"] != "mean" else ""
+                std = metric["standardized"]
+                self.assertEqual((rebuilt["before"], rebuilt["after"]), (std["before"], std["after"]))
+                self.assertEqual(rebuilt["delta"], std["delta" + key])
+                self.assertEqual(rebuilt["interval"], std["interval" + key])
+        # Every detail row names its stratum, and the strata rows' counts are the detail rows' counts.
+        counts = Counter((row["side"], json.dumps(row["stratum"], sort_keys=True)) for row in view["detail"] if row["matched"])
+        for stratum in view["strata"]:
+            key = json.dumps(stratum["key"], sort_keys=True)
+            self.assertEqual((counts[("before", key)], counts[("after", key)]), (stratum["before"], stratum["after"]))
+            self.assertEqual(stratum["metrics"]["verified_results"]["before"]["denominator"], stratum["before"])
+        # The standardized token efficiency rebuilds from the strata rows' token cells.
+        tokens = view["tokens"]["matched"]["standardized"]
+        total = sum(s["before"] + s["after"] for s in view["strata"])
+        used = [s for s in view["strata"] if all(s["tokens"][side]["tokens_per_verified_result"] is not None for side in ("before", "after"))]
+        covered = sum((s["before"] + s["after"]) / total for s in used)
+        rebuilt = {side: round(sum((s["before"] + s["after"]) / total / covered * s["tokens"][side]["tokens"] / s["tokens"][side]["verified_results"]
+                                   for s in used), 2) for side in ("before", "after")}
+        self.assertEqual((rebuilt["before"], rebuilt["after"]), (tokens["before"], tokens["after"]))
+
+    def test_horizon_classification_declares_what_the_lineage_pass_declares(self) -> None:
+        # Drift guard: the horizon re-classification over every visible receipt equals the lineage pass's own facts.
+        t0 = self.anchor("before", 3)
+        rows = self.request("g0", "before", 3, source_version="v1", client="Codex", model="gpt-5", effort="high",
+                            channel="text", native_session_id="sess-g0")
+        rows += [self.ev("feedback.recorded", "out-g0", t0 + dt.timedelta(hours=1), feedback_id="fb-g0", source_version="v2",
+                         workflow_identity="def-other", workflow_kind="research", client="Claude"),
+                 receipt(self.next_seq(), "outcome.started", "out-g1", at=zulu(t0), parent_intent_id="intent-g1", workflow_identity=7,
+                         outcome_kind=3)]
+        self.emit(rows)
+        with outcome_quality.read_scope(self.store):
+            found, _decided = outcome_quality.lineage(self.store, self.now)
+        # The fixture exercises the declared facts, so an equal empty classification cannot pass by accident.
+        self.assertTrue(any(len(item["clients"]) == 2 and item["start_models"] and item["start_efforts"] and len(item["source_versions"]) == 2
+                            and len(item["workflow_kinds"]) == 2 and item["channels"] and item["sessions"] and item["projects"]
+                            for item in found.values()))
+        for key, item in found.items():
+            with self.subTest(outcome=key[1]):
+                facts = outcome_quality._classification(item["timed_rows"])
+                self.assertEqual(facts, {name: item[name] for name in facts})
+                self.assertIs(outcome_quality._classified_by(item, item["last_at"]), item)
+
 
 # --------------------------------------------------------------------------- AT08 actionable findings
 
@@ -2685,9 +3158,15 @@ class FindingsRecoveryTests(FindingsCase):
         self.emit(self.batch("new-ok", end + dt.timedelta(days=2), "proj-a", 6, True, days=5))
         self.assertEqual(self.later(check, end)["reason"], "generation_not_later")
         self.record_run("success", self.now - dt.timedelta(minutes=1))
+        # proj-b held three of the five missing links. While it is silent, other projects' work in total demonstrates nothing.
+        silent = self.later(check, end)
+        self.assertEqual((silent["status"], silent["reason"]), ("not_demonstrated", "coverage_not_equivalent"), json.dumps(silent))
+        self.assertEqual([(short["dimension"], short["key"]) for short in silent["scope_shortfall"]], [("projects", "proj-b")])
+        self.emit(self.batch("new-b", end + dt.timedelta(days=2), "proj-b", 2, True))
         result = self.later(check, end)
         self.assertEqual(result["status"], "recovered", json.dumps(result))
-        self.assertEqual((result["denominator"], result["required_denominator"]), (6, 5))
+        self.assertEqual((result["denominator"], result["required_denominator"]), (8, 5))
+        self.assertEqual(result["scope_shortfall"] if "scope_shortfall" in result else [], [])
         self.assertIn("preserved", result["original_unknown_effects"])
         # The baseline's unknown items keep their state in a re-read of the baseline window.
         early = end - dt.timedelta(days=10)
@@ -2714,7 +3193,9 @@ class FindingsRecoveryTests(FindingsCase):
     def test_a_changed_definition_or_scope_is_incompatible(self) -> None:
         check, end = self.baseline()
         self.record_run("success", self.now - dt.timedelta(minutes=1))
-        self.emit(self.batch("new-ok", end + dt.timedelta(days=2), "proj-a", 6, True, days=5))
+        # Equivalent later work inside the affected scope (both projects), so only the changed check decides the result.
+        self.emit(self.batch("new-ok", end + dt.timedelta(days=2), "proj-a", 6, True, days=5)
+                  + self.batch("new-b", end + dt.timedelta(days=2), "proj-b", 2, True))
         changed = json.loads(json.dumps(check))
         changed["definitions"]["result_evidence"] = 99
         result = self.later(changed, end)
@@ -2913,6 +3394,255 @@ class FindingsContractTests(FindingsCase):
         stability_doc = (PROJECT_ROOT / "docs" / "STABILITY.md").read_text(encoding="utf-8")
         self.assertIn("AT08", stability_doc)
         self.assertEqual(outcome_quality.FINDINGS_DEFINITION.split("#")[0], "docs/OUTCOME_ADAPTER.md")
+
+
+# --------------------------------------------------------------------------- AT08 seams: recovery scope, join regression, rejection, counts, labels
+REJECTED = "c1:ingestion/receipts_rejected"
+LINK_GAP = "c1:oa_join/delivery_link_not_emitted_for_kind"
+
+
+class FindingsSeamTests(FindingsCase):
+    """Synthetic receipts only. Each test fixes one seam between a cause's count, its scope and its recovery."""
+
+    def closed_window(self, rows_for_day) -> tuple[dict, dt.date, dt.date]:
+        """A closed earlier window (10 dates, 30 days back) read at an earlier cutoff by the current generation."""
+        early = self.today - dt.timedelta(days=30)
+        for n in range(5):
+            self.emit(rows_for_day(n, early + dt.timedelta(days=n)))
+        end = early + dt.timedelta(days=10)
+        return self.window(early, end), early, end
+
+    def window(self, early: dt.date, end: dt.date, *, now: dt.datetime | None = None) -> dict:
+        return self.findings(request={"start": early.isoformat(), "end": end.isoformat(),
+                                      "as_of": zulu(local_start(end) + dt.timedelta(days=1))}, now=now)
+
+    def later(self, check: dict, start: dt.date, *, now: dt.datetime | None = None) -> dict:
+        view = self.findings({"recovery_checks": [check]}, {"start": start.isoformat(), "end": (start + dt.timedelta(days=10)).isoformat()},
+                             now=now)
+        self.assertEqual(len(view["recovery"]), 1)
+        return view["recovery"][0]
+
+    # Item 22 ----------------------------------------------------------------------------------------------------------
+    def test_recovery_needs_equivalent_coverage_inside_the_affected_project_not_only_in_total(self) -> None:
+        view, _early, end = self.closed_window(lambda n, day: self.start(f"old-miss-{n}", local_at(day, 9), "proj-b")
+                                               + self.start(f"old-ok-{n}", local_at(day, 11), "proj-a", delivered=True))
+        finding = self.cause(view, JOIN)
+        check = finding["recovery_check"]
+        scope = check["baseline"]["scope"]
+        # Every missing link was in proj-b, so the baseline keeps proj-b (not proj-a) with proj-b's own denominator.
+        self.assertEqual(set(scope["projects"]), {"proj-b"})
+        self.assertGreater(scope["projects"]["proj-b"], 0)
+        self.assertEqual(set(scope["producers"]), {"obsidian-agent"})
+        self.assertEqual(set(scope["workflows"]), {"def-impl"})
+        self.assertEqual(scope["omitted_keys"], 0)
+        # Later only proj-a works and delivers; proj-b, the affected scope, emits nothing.
+        self.emit(self.batch("new-ok", end + dt.timedelta(days=2), "proj-a", 6, True, days=5))
+        self.record_run("success", self.now - dt.timedelta(minutes=1))
+        silent = self.later(check, end)
+        self.assertEqual((silent["status"], silent["reason"]), ("not_demonstrated", "coverage_not_equivalent"), json.dumps(silent))
+        self.assertGreaterEqual(silent["denominator"], silent["required_denominator"], "the total alone would have shown recovery")
+        shortfall = {(short["dimension"], short["key"]): short for short in silent["scope_shortfall"]}
+        self.assertEqual(set(shortfall), {("projects", "proj-b")})
+        self.assertEqual(shortfall["projects", "proj-b"]["denominator"], 0)
+        self.assertGreaterEqual(shortfall["projects", "proj-b"]["required_denominator"], 1)
+        # Equivalent work in proj-b without the cause demonstrates recovery.
+        self.emit(self.batch("new-b", end + dt.timedelta(days=3), "proj-b", scope["projects"]["proj-b"], True))
+        result = self.later(check, end)
+        self.assertEqual(result["status"], "recovered", json.dumps(result))
+
+    def test_a_tampered_or_oversized_baseline_scope_is_rejected_or_never_recovers(self) -> None:
+        view, _early, end = self.closed_window(lambda n, day: self.start(f"old-miss-{n}", local_at(day, 9), "proj-b")
+                                               + self.start(f"old-ok-{n}", local_at(day, 11), "proj-a", delivered=True))
+        check = self.cause(view, JOIN)["recovery_check"]
+        missing = json.loads(json.dumps(check))
+        del missing["baseline"]["scope"]
+        prose = json.loads(json.dumps(check))
+        prose["baseline"]["scope"]["projects"] = {"a private project name": 5}
+        unknown = json.loads(json.dumps(check))
+        unknown["baseline"]["scope"]["channels"] = {}
+        omitted = json.loads(json.dumps(check))
+        omitted["baseline"]["scope"]["omitted_keys"] = 3
+        self.emit(self.batch("new-ok", end + dt.timedelta(days=2), "proj-a", 6, True, days=5)
+                  + self.batch("new-b", end + dt.timedelta(days=2), "proj-b", 5, True))
+        self.record_run("success", self.now - dt.timedelta(minutes=1))
+        view = self.findings({"recovery_checks": [missing, prose, unknown, omitted]},
+                             {"start": end.isoformat(), "end": (end + dt.timedelta(days=10)).isoformat()})
+        self.assertEqual([(r["status"], r["reason"]) for r in view["recovery"]],
+                         [("rejected", "invalid_baseline_scope")] * 3 + [("not_demonstrated", "scope_not_bounded")])
+
+    # Item 23 ----------------------------------------------------------------------------------------------------------
+    def test_starts_that_all_stop_joining_after_earlier_links_are_an_actionable_join_regression(self) -> None:
+        # The producer linked implementation outcomes before this window; now none of the window's starts carries a link.
+        self.emit(self.batch("old-ok", self.today - dt.timedelta(days=45), "proj-a", 4, True))
+        day = self.day.astimezone(CHICAGO).date()
+        self.emit(self.batch("a-miss", day, "proj-a", 3, None) + self.batch("b-miss", day + dt.timedelta(days=1), "proj-b", 3, None))
+        view = self.findings()
+        self.assertNotEqual(view["status"], "no_finding")
+        self.assertEqual((view["status"], view["actionable"]), ("findings", 1), view.get("status_reasons"))
+        join = self.cause(view, JOIN)
+        self.assertEqual((join["kind"], join["actionable"], join["boundary"], join["boundaries"]["oa_join"]), ("defect", True, "oa_join", "gap"))
+        # Every start in the read is affected, counted against the same population.
+        self.assertEqual(join["affected"]["count"], join["affected"]["denominator"])
+        self.assertEqual(join["affected"]["count"], 6)
+        self.assertEqual({row["key"] for row in join["affected"]["projects"]["rows"]}, {"proj-a", "proj-b"})
+        self.assertIn("implementation", join["outcome_kinds_with_links"])
+        self.assertEqual(join["outcome_kinds_linked_only_before"], ["implementation"])
+        self.assertEqual(join["producer_gap"]["field"], "timing.interval")
+        self.assertTrue(join["next_check"])
+        self.assertEqual(join["next_check"], join["recovery_check"]["condition"])
+        self.assertNotIn(LINK_GAP, [f["cause_key"] for f in view["findings"]], "a kind linked before is never only an evidence gap")
+
+    def test_a_link_timed_after_the_cutoff_does_not_turn_an_evidence_gap_into_a_join_defect(self) -> None:
+        day = self.day.astimezone(CHICAGO).date()
+        self.emit(self.batch("a-miss", day, "proj-a", 3, None) + self.batch("b-miss", day, "proj-b", 3, None))
+        # The producer's first link is timed after the cutoff (and after the window), so the cut read has not seen it.
+        self.emit(self.batch("late-ok", day + dt.timedelta(days=5), "proj-a", 2, True))
+        window = {"start": day.isoformat(), "end": (day + dt.timedelta(days=2)).isoformat()}
+        cut = self.findings(request={**window, "as_of": zulu(local_start(day + dt.timedelta(days=3)))})
+        self.assertNotIn(JOIN, [f["cause_key"] for f in cut["findings"]])
+        self.assertIn(LINK_GAP, [f["cause_key"] for f in cut["findings"]])
+        # Read at the present cutoff, the same starts are a join defect against the producer's now-visible link.
+        present = self.findings(request=window)
+        self.assertIn(JOIN, [f["cause_key"] for f in present["findings"]])
+        self.assertNotIn(LINK_GAP, [f["cause_key"] for f in present["findings"]])
+
+    def test_an_evidence_gap_over_every_start_is_insufficient_never_no_finding(self) -> None:
+        # The producer never linked any start: the join cannot be judged, so the read cannot say there is no finding.
+        day = self.day.astimezone(CHICAGO).date()
+        self.emit(self.batch("a-miss", day, "proj-a", 3, None) + self.batch("b-miss", day, "proj-b", 3, None))
+        view = self.findings()
+        self.assertEqual(view["actionable"], 0)
+        gap = self.cause(view, LINK_GAP)
+        self.assertEqual(gap["affected"]["count"], gap["affected"]["denominator"])
+        self.assertEqual(view["status"], "insufficient", view.get("status_reasons"))
+        self.assertIn("no_delivery_evidence_for_any_start", view["status_reasons"])
+
+    # Item 24 ----------------------------------------------------------------------------------------------------------
+    def test_an_empty_later_scan_neither_clears_nor_recovers_rejected_receipts(self) -> None:
+        _view, early, end = self.closed_window(lambda n, day: self.start(f"ok-{n}", local_at(day, 11), "proj-a", delivered=True))
+        self.emit([], extra_lines="{not json\n{still not json\n{nor this\n")
+        first = self.window(early, end)
+        rejected = self.cause(first, REJECTED)
+        self.assertEqual(rejected["affected"]["count"], 3)
+        self.assertLessEqual(rejected["affected"]["count"], rejected["affected"]["denominator"])
+        self.assertEqual(rejected["rejected_by_reason"], {"unparseable": 3})
+        check = rejected["recovery_check"]
+        self.assertEqual(set(check["baseline"]["scope"]["roots_rejected"]), {"oa_outcomes"})
+        # A later collection that reads nothing new: no fix and no new receipt.
+        later_now = self.now + dt.timedelta(minutes=5)
+        self.emit([], ingest_at=self.now + dt.timedelta(minutes=2))
+        self.record_run("success", self.now + dt.timedelta(minutes=3))
+        again = self.cause(self.window(early, end, now=later_now), REJECTED)
+        self.assertEqual((again["affected"]["count"], again["affected"]["denominator"]),
+                         (rejected["affected"]["count"], rejected["affected"]["denominator"]), "an empty scan changes nothing")
+        result = self.later(check, end, now=later_now)
+        self.assertEqual((result["status"], result["reason"]), ("not_demonstrated", "coverage_not_equivalent"), json.dumps(result))
+        self.assertEqual(result["denominator"], 0)
+        # Later scans that read new receipts from the same root and reject none of them demonstrate recovery.
+        fixed_now = self.now + dt.timedelta(minutes=10)
+        self.emit(self.batch("fixed", end + dt.timedelta(days=2), "proj-a", 5, True), ingest_at=self.now + dt.timedelta(minutes=6))
+        self.record_run("success", self.now + dt.timedelta(minutes=7))
+        result = self.later(check, end, now=fixed_now)
+        self.assertEqual(result["status"], "recovered", json.dumps(result))
+        self.assertGreaterEqual(result["denominator"], result["required_denominator"])
+        # A later rejection persists, counted only after the baseline.
+        self.emit([], extra_lines="{bad again\n", ingest_at=self.now + dt.timedelta(minutes=11))
+        result = self.later(check, end, now=self.now + dt.timedelta(minutes=12))
+        self.assertEqual((result["status"], result["current_affected"]), ("persists", 1))
+
+    # Item 25 ----------------------------------------------------------------------------------------------------------
+    def comparison(self) -> dict:
+        return {"version": 1, "change_at": zulu(self.change_at), "changed_dimension": "workflow_definition", "before": "def-old",
+                "after": "def-new"}
+
+    def test_a_comparison_regression_counts_the_after_side_shortfall_on_the_after_side_denominator(self) -> None:
+        rows = []
+        for n in range(40):
+            rows += self.work(f"b{n}", "before", n, delivered=n < 20)
+        for n in range(10):
+            rows += self.work(f"a{n}", "after", n, delivered=False)
+        self.emit(rows)
+        view = self.findings(request={"comparison": self.comparison()})
+        finding = self.cause(view, "c1:comparison/verified_results_regression")
+        affected, compared = finding["affected"], finding["compared"]
+        self.assertEqual(affected["denominator"], compared["after"]["denominator"])
+        expected = compared["before"]["numerator"] / compared["before"]["denominator"] * compared["after"]["denominator"]
+        self.assertEqual(affected["count"], int(expected - compared["after"]["numerator"] + 0.5))
+        self.assertLessEqual(affected["count"], affected["denominator"])
+        self.assertEqual(affected["share"], round(affected["count"] / affected["denominator"], 4))
+        self.assertEqual(finding["severity"], "medium", "comparison causes are capped at medium")
+        self.assertIn("after-side", finding["count_basis"])
+        for each in view["findings"]:
+            if each["affected"]["denominator"]:
+                self.assertLessEqual(each["affected"]["count"], each["affected"]["denominator"], each["cause_key"])
+
+    def test_a_coverage_change_carries_its_real_after_side_count(self) -> None:
+        rows = []
+        for n in range(10):
+            rows += self.work(f"b{n}", "before", n, delivered=True)
+            rows += self.work(f"a{n}", "after", n, delivered=True if n < 7 else None)
+        self.emit(rows)
+        finding = self.cause(self.findings(request={"comparison": self.comparison()}), "c1:measurement/delivery_coverage_changed")
+        compared, affected = finding["compared"], finding["affected"]
+        expected = compared["before"]["numerator"] / compared["before"]["denominator"] * compared["after"]["denominator"]
+        self.assertEqual((affected["count"], affected["denominator"]),
+                         (int(abs(compared["after"]["numerator"] - expected) + 0.5), compared["after"]["denominator"]))
+        self.assertEqual(affected["count"], 3, "three after-side requests lost their delivery evidence; not a floor")
+        self.assertEqual(finding["severity"], "medium")
+        self.assertFalse(finding["product_recommendation"])
+
+    # Item 26 ----------------------------------------------------------------------------------------------------------
+    def test_free_text_workflows_and_project_ids_are_classified_never_echoed(self) -> None:
+        day = self.day.astimezone(CHICAGO).date()
+        rows = []
+        for n in range(3):
+            rows += self.start(f"miss-{n}", local_at(day, 9, n), "proj-a", workflow="PRIVATE free text copied from a prompt")
+        for n in range(2):
+            rows += self.start(f"named-{n}", local_at(day, 10, n), "Private Client Name")
+        rows += self.batch("ok", day, "proj-a", 3, True)
+        self.emit(rows)
+        view = self.findings()
+        text = json.dumps(view)
+        for private in ("PRIVATE free text", "copied from a prompt", "Private Client Name"):
+            self.assertNotIn(private, text)
+        join = self.cause(view, JOIN)
+        self.assertIn({"key": "declared_invalid", "count": 3}, join["affected"]["workflows"]["rows"])
+        self.assertIn({"key": "declared_invalid", "count": 2}, join["affected"]["projects"]["rows"])
+        scope = join["recovery_check"]["baseline"]["scope"]
+        self.assertIn("declared_invalid", scope["workflows"])
+        self.assertIn("declared_invalid", scope["projects"])
+        # The returned check is accepted back unchanged.
+        self.assertEqual(self.findings({"recovery_checks": [join["recovery_check"]]})["recovery"][0]["status"], "persists")
+
+    # Item 27 ----------------------------------------------------------------------------------------------------------
+    def test_a_failed_or_unsupported_findings_read_reports_null_counts(self) -> None:
+        self.two_projects()
+        import sqlite3
+        with mock.patch.object(outcome_quality, "_findings_producers", side_effect=sqlite3.OperationalError("disk I/O error")):
+            failed = self.findings()
+        self.assertEqual((failed["status"], failed["actionable"], failed["evidence_gaps"]), ("unavailable", None, None))
+        self.assertIsNone(failed["truncation"]["total"])
+        for raw, status in (({"version": 2}, "incompatible"), ({"version": 1, "limit": 99}, "error")):
+            with self.subTest(status=status):
+                section = self.read({"findings": raw})["findings"]
+                self.assertEqual((section["status"], section["actionable"], section["evidence_gaps"]), (status, None, None))
+        # A measured read still reports an observed zero.
+        self.assertEqual(self.findings()["actionable"], 1)
+
+
+class FindingsUnavailableCountTests(unittest.TestCase):
+    def test_an_unavailable_findings_read_reports_null_counts_not_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            view = consumer.consumer_view(PROJECT_ROOT, Path(temporary) / "no-store", {"feedback": {"version": 1, "findings": FINDINGS}}, now=NOW)
+        findings = view["feedback"]["findings"]
+        self.assertEqual(findings["status"], "unavailable")
+        self.assertIsNone(findings["actionable"], "not observed, never an observed zero")
+        self.assertIsNone(findings["evidence_gaps"])
+        self.assertEqual(findings["findings"], [])
+        for raw, status in (({"version": 2}, "incompatible"), ({"version": 1, "extra": 1}, "error")):
+            with self.subTest(status=status):
+                section = consumer.feedback_unavailable(NOW, "no-store", {"version": 1, "findings": raw})["findings"]
+                self.assertEqual((section["status"], section["actionable"], section["evidence_gaps"]), (status, None, None))
 
 
 if __name__ == "__main__":

@@ -505,12 +505,16 @@ python3 consumer.py --json --scope '{"feedback": {"version": 1, "start": "2026-1
 - `as_of` is an instant with an offset, at or before the read time; default the
   read time. Only receipts timed at or before it are used.
 - `project_id` (the producer's Project) and `workflow_identity` filter on values
-  some stored receipt carries; an unseen or free-text value is an error rather
-  than an empty answer.
+  some stored receipt timed at or before `as_of` carries; an unseen or free-text
+  value is an error rather than an empty answer, and a value first seen after
+  `as_of` is refused at that `as_of` even after later ingestion.
 - `detail_limit` is 0 to 100, default 100.
 
-A bad request answers `{"status": "error", "error": "..."}` in `feedback` only;
-every other key of the view is unchanged.
+A bad request answers `{"status": "error", "status_reasons": ["invalid_request"],
+"error": "..."}` (plus `contract`, `version`, `metric_ids`, `metric_versions` and
+`observed_at`) in `feedback` only; every other key of the view is unchanged. The
+no-store and unreadable-store paths refuse an invalid request with the same
+shape and message. The request is validated before the timer ledger is read.
 
 ### Response
 
@@ -525,15 +529,23 @@ every other key of the view is unchanged.
   `as_of`, `observed_at`, `generation` (run id, finish, digest, age, freshness,
   `newer_run`), `filters`, `metric_ids`, `metric_versions`, `source_versions`
   (receipt interface and each producer's `source_version` values in the
-  population), `anchors`, `cutoff` and `basis`.
+  population; a value that is not a bounded identifier is listed as
+  `declared_invalid` and counted in `invalid_values`, never echoed), `anchors`,
+  `cutoff` and `basis`.
 - Three parallel populations, each with its own anchor. They are never
   subtracted from one another:
   - `first_seen_outcomes`: the outcome's earliest receipt of any kind.
   - `supported_starts`: its earliest `outcome.started` receipt, with
     `start_receipts`, `first_seen_before_start` and `first_seen_before_window`
     showing where the two anchors part.
-  - `linked_original_requests`: each producer `parent_intent_id` once, at its
-    earliest receipt; `linked_outcomes` and `first_seen_without_request_link`.
+  - `linked_original_requests`: exactly the `request_lineage` population: each
+    (producer, `parent_intent_id`) request once, resolved as in Request lineage
+    and anchored at the earliest receipt of any of its outcomes, with the same
+    filters. Its `population_digest` equals `request_lineage.requests_digest`.
+    A correction's intent carried only on a command is an intervention, not a
+    second request, and the same intent text from two producers is two
+    requests. `linked_outcomes` and `first_seen_without_request_link` (an
+    outcome that reaches no request).
 - Each outcome population gives `population`, `excluded` and
   `excluded_by_reason`, `eligible`, and exact partitions of the eligible set:
   `by_status` (`delivered`, `repaired`, `failed`, `incomplete`, `unknown`,
@@ -550,8 +562,12 @@ every other key of the view is unchanged.
   ingested starts without, or with conflicting, owner delivery links.
 - Counts come from the full eligible set before `detail`. `detail` lists at most
   `detail_limit` eligible first-seen outcomes, newest first receipt first, then
-  outcome id; `truncation` gives `total`, `shown`, `omitted` and the order. A
-  row carries identifiers, enums, times and booleans only.
+  outcome id; `truncation` always has `total`, `shown`, `omitted`, `limit` and
+  `order` (an unmeasured or unavailable read has null `total` and `omitted`). A
+  row carries identifiers, enums, times and booleans only: `workflow_identity`
+  is an identifier-valid definition or null, with `workflow_identity_state`
+  (`declared`, `multiple`, `declared_invalid`, `not_declared`) as in the
+  workflow comparison, so free text is never echoed.
 - `comparison_key` (`fb1-` plus SHA-256 of the canonical bounds, cutoff, zone,
   filters and definitions, without generation or detail limit) names the
   question. Each population's `population_digest` is SHA-256 of its sorted
@@ -582,6 +598,10 @@ makes the window 49 hours: `start_at` 2026-11-01T05:00:00Z, `end_at`
 
 `syn-c` falls on 2026-11-02 local (23:30 CST), so all three are inside the
 window by their own anchors except `syn-b`'s first receipt (2026-10-31 local).
+`syn-a` and `syn-b` form one request, `intent-x`, anchored at the earliest
+receipt of either outcome, `syn-b`'s 2026-10-31 receipt, so the request belongs
+to the previous window. Within this window `linked_original_requests` therefore
+counts no request; `syn-c` carries no intent and reaches no request.
 The response, abbreviated to its non-zero counts:
 
 ```json
@@ -590,7 +610,7 @@ The response, abbreviated to its non-zero counts:
   "by_local_date": [{"date": "2026-11-01", "eligible": 1}, {"date": "2026-11-02", "eligible": 1}]},
  "supported_starts": {"eligible": 3, "first_seen_before_window": 1,
   "by_status": {"delivered": 1, "unknown": 2}},
- "linked_original_requests": {"requests": 1, "linked_outcomes": 2, "first_seen_without_request_link": 1},
+ "linked_original_requests": {"requests": 0, "linked_outcomes": 0, "first_seen_without_request_link": 1},
  "coverage": {"boundaries": {"emitter": {"status": "unavailable", "upstream_creations": null},
   "oa_join": {"starts_without_delivery_link": 2}}},
  "truncation": {"total": 2, "shown": 2, "omitted": 0}}
@@ -695,19 +715,28 @@ root and file order, so the first delivery in that order is the one kept.
   whose receipts declare two environments is reported as `environment_conflict`.
   Text, timing, native session, folder and project never join.
 - **Request.** The producer's `parent_intent_id` on the outcome's
-  `outcome.started` receipts, else on its earliest receipt that names one. Two
-  different intents on start receipts are `contradictory_request`. Without its
-  own intent an outcome joins the request of the outcome its `parent_outcome_id`
-  or `repair_of` names. Links are resolved by a worklist, not recursion: a link
-  to an outcome not visible at `as_of` is `unresolved_link`, a loop (including a
-  self-link) is `cyclic_link`, a link to an outcome without a request is
-  `linked_outcome_without_request`, and no link at all is `no_request_link`.
-  These reasons partition `outcomes_without_request` (outcomes first seen in the
-  window). Nothing is invented.
+  `outcome.started` receipts. Two different intents on start receipts are
+  `contradictory_request`. Without a start intent an outcome joins the request
+  of the outcome its `parent_outcome_id` or `repair_of` names; an intent seen
+  only on a non-start receipt (for example a coordinator's admission command
+  carrying a correction's intent) never overrides that link, so a delegated
+  child stays with its parent's request and the correction stays one
+  intervention. Only an outcome with neither a start intent nor a link takes
+  the intent of its earliest receipt that names one. Links are resolved by a
+  worklist, not recursion: a link to an outcome not visible at `as_of` is
+  `unresolved_link`, a loop (including a self-link) is `cyclic_link`, a link to
+  an outcome without a request is `linked_outcome_without_request`, and no link
+  at all is `no_request_link`. These reasons partition
+  `outcomes_without_request` (outcomes first seen in the window). Nothing is
+  invented.
 - **Roles.** An outcome whose parent link resolves is a `child` (or `fork` when
   every `child_kind` says so); one whose `repair_of` resolves is a `repair`; any
   other member is a `root`. A child whose own intent differs from its parent's
   request keeps its own request and the edge is `contradictory_parent_request`.
+  A parent loop that passes through an outcome declaring its own request on
+  `outcome.started` keeps that outcome as the root, with its declared origin and
+  attempts; each member of the loop is still reported in `gaps.by_reason` as
+  `cyclic_link`.
 - **Intents and commands.** `intents` are the distinct intents the request's
   receipts name; `intents_beyond_origin` excludes the request's own (for
   example a correction). `commands` are distinct `human.intervention` command
@@ -728,10 +757,12 @@ root and file order, so the first delivery in that order is the one kept.
 - **Delivery.** The existing per-outcome performance classification (task
   owner timing or the exact OA Run proof). A missing link stays unknown.
 - **Origin.** The `request_origin` declared on the request's root outcomes.
-  `manual` also needs a `human.intervention` with `actor_origin`
-  `human-authenticated` carrying the request's intent; otherwise it is
-  `unknown` with `manual_not_authenticated`. A command parent alone never
-  authenticates a human. With no declaration an authenticated human command
+  `manual` also needs a distinct command (the same command units as Human
+  involvement) whose only `actor_origin` is `human-authenticated` and which
+  carries the request's intent; otherwise it is `unknown` with
+  `manual_not_authenticated`. A command seen with conflicting origins is
+  unknown in every section and never authenticates a human, and a command
+  parent alone never does. With no declaration an authenticated human command
   makes it `manual`; else `unknown` with `not_declared`. Two declarations are
   `conflicting_origin`.
 - **Cutoff and window.** Every receipt, and so every edge, is used only when
@@ -741,17 +772,28 @@ root and file order, so the first delivery in that order is the one kept.
   arrives late joins a later read; earlier responses are never rewritten, and
   `requests_digest` (SHA-256 of sorted `producer`, unit separator, request id)
   changes to show it.
+- **Filters.** With a `project_id` or `workflow_identity` filter a request is
+  eligible when at least one of its outcomes passes. Per-outcome facts
+  (outcomes, attempts, effects, results, reviews, delivery and the result
+  stages) then come only from the outcomes that pass, so a filtered read never
+  reports another project's delivery. `filter.outcomes_outside_filter` and
+  `filter.requests_with_outcomes_outside_filter` count what was left out.
+  Request-level facts (anchor, origin, interventions and confirmed attention)
+  belong to the whole request, so a request reaching two projects appears in
+  both filtered reads.
 
 ### Response
 
 `request_lineage` gives `status`, `version`, `definition`, `anchor`, `basis`,
 `population`, `eligible`, `excluded` (by the AT01 filters, when no member
-outcome passes), `requests_digest`, `identities` (requests, intents, outcomes by
-role, attempts, retries, resumed attempts, commands, scoped results, reviews,
+outcome passes), `requests_digest`, `filter` (applied filters, outcomes left
+outside them and the semantics above), `identities` (requests, intents, outcomes
+by role, attempts, retries, resumed attempts, commands, scoped results, reviews,
 effects), `effects`, `delivery`, `origin`, `outcomes_without_request` (total,
-partition, bounded detail), `gaps` (`by_reason`, `event_id_conflicts` across all
-time, `orphan_receipts`), `optional_evidence`, a bounded `detail` per request
-(newest anchor first; at most 20 outcome ids each) and `truncation`.
+partition, bounded detail), `gaps` (`by_reason`, `event_id_conflicts` recorded at
+or before `as_of`, `orphan_receipts`), `optional_evidence`, a bounded `detail`
+per request (newest anchor first; at most 20 outcome ids each) and
+`truncation`.
 
 Synthetic example: request `intent-r` starts `req-parent` (declared `manual`,
 human-authenticated `cmd-go`). Attempt `att-1` dispatches `eff-first` with status
@@ -780,8 +822,10 @@ AT01's `first_seen_outcomes` counts two outcomes for the same request.
 - Receipts that name no outcome cannot reach a request and are not counted here
   (`receipts_without_outcome` is null with its reason), so the read stays on the
   one shared receipt pass.
-- `event_id_conflicts` is cumulative, not windowed, and exists only from this
-  reader's first collection; earlier collisions were ignored without record.
+- `event_id_conflicts` counts conflicts recorded (their `observed_at`) at or
+  before `as_of`, so a pinned read is reproducible after later ingestion; it is
+  not limited to the read dates, and exists only from this reader's first
+  collection; earlier collisions were ignored without record.
 - Effects without `effect_id`, such as earlier `publication.result` receipts,
   are not counted as effects; their delivery is still classified per outcome.
 
@@ -849,7 +893,7 @@ values are never resolved by preference), or `unknown` with a named reason.
 | `provider` | declared | receipt `vendor` (the provider, not the client) |
 | `client` | declared | receipt `client` (bounded; otherwise `declared_invalid`) |
 | `requested_model`, `requested_effort` | declared | `model`, `effort` on root `outcome.started` receipts |
-| `observed_model`, `observed_effort`, `observed_client` | observed | provider transcripts of the request's bound native sessions (`sessions`, `signal_sessions`, `signal_turns`); a model switch is `multiple` |
+| `observed_model`, `observed_effort`, `observed_client` | observed | provider transcripts of the request's bound native sessions (`sessions`, `signal_sessions`, `signal_turns`) at or before `as_of`: turns count when they started by then; session-level values count only for a session last observed by then, else, without turn evidence, the value is `unknown` (`not_reconstructable_at_cutoff`); a model switch is `multiple` |
 | `host` | declared | receipt `host_os`: where the provider process ran |
 | `execution_environment` | derived | the bound sessions' working directories (the existing rule) |
 | `channel` | declared | explicit receipt `channel` only |
@@ -919,7 +963,10 @@ The free text never reaches storage, logs or the response. The full fixture is
 - Observed client, model and effort exist only where the signal pass has read
   the bound session's transcript; otherwise `not_observed`. Requests without a
   bound native session are `no_bound_session` for every session-derived
-  dimension.
+  dimension. Only evidence at or before `as_of` counts: a turn that started
+  later is ignored, and a session-level value of a session last observed after
+  `as_of` cannot be placed in time, so without earlier turn evidence the value
+  is `unknown` (`not_reconstructable_at_cutoff`).
 - The mapping lists only kinds seen in the producer's source; a new kind stays
   `unmapped_kind` until a later mapping version names it.
 
@@ -948,7 +995,7 @@ below applies only to this section.
 | `produced` | `observed`, `failed`, `unknown` | `result.produced`; versions are `result_version`, else the full commit. A draft is produced and nothing more. |
 | `delivered` | `verified`, `failed`, `stopped`, `missing_boundary`, `invalid_boundary`, `conflicting_link`, `ambiguous_attempts`, `missing_link`, `not_classified` | The performance projection per outcome. `basis` is `linked_task` (owner task timing carrying the outcome) or `oa_run_proof` (the exact single-attempt OA Run proof). |
 | `verified` | `passed`, `failed`, `unknown` | The latest automated `check.result` per outcome. |
-| `used` | `used`, `not-used`, `unknown` | The producer's `observed_use`, latest per `use_id` (else event). |
+| `used` | `used`, `not-used`, `unknown` | The producer's `observed_use`, latest per `use_id` (else event); a receipt carrying a valid `upstream_outcome_id` is excluded, because its `observed_use` qualifies the cross-project link only. |
 | `accepted` | `accepted`, `needs-changes`, `conflicting`, `unanswered` | The current authenticated verdict. |
 | `needs_changes` | `observed`, `not_observed` | Any authenticated `needs-changes` verdict, current or superseded. |
 | `benefit` | `stated`, `not-stated`, `conflicting`, `unauthenticated`, `unknown` | Explicit `benefit` on a `human-authenticated` receipt, latest per `feedback_id` (else event). |
@@ -956,6 +1003,13 @@ below applies only to this section.
 Each row also carries `at` (the earliest establishing receipt, or for delivery
 the owner's end bound), the version or versions involved, `verdict_history`,
 deduplicated `corrections` and `feedback`, and up to 20 outcome ids.
+`corrections` are Human involvement's intervention units of category
+`correction`: a distinct command whose only origin is `human-authenticated`,
+an intent other than the request's own, and one declared category. A command
+seen with conflicting origins or categories is not a correction, and one
+correction intent named by two requests counts for neither; each request that
+names it adds one to `totals.corrections_in_multiple_requests`, as Human
+involvement's `interventions_in_multiple_requests` does.
 
 ### Rules
 
@@ -1011,7 +1065,9 @@ deduplicated `corrections` and `feedback`, and up to 20 outcome ids.
 `totals` exposes separately the reviewed numerator (`reviewed`), the eligible
 population (`eligible`), `unanswered` (eligible minus reviewed), `accepted`,
 `needs_changes`, `known_used`, `explicit_benefit`, `delivered_unanswered`,
-`corrections` and `feedback`. No rate between them is implied.
+`corrections`, `corrections_in_multiple_requests` and `feedback`, each an
+integer count (never a JSON boolean, including when one request is eligible).
+No rate between them is implied.
 
 Synthetic example: a report `rep-1` (request `intent-rep`) is produced as
 `v1` and delivered under a linked owner task. Nobody reviews it, and three
@@ -1103,7 +1159,11 @@ only this section (`status: "error"`). A malformed check is returned as
 - `no_finding`: a measured, healthy read with no actionable cause. Evidence gaps
   may still be listed.
 - `insufficient`: fewer than `rules.min_eligible` (5) eligible starts or
-  requests, or a requested comparison that is insufficient.
+  requests (`eligible_below_minimum`), a requested comparison that is
+  insufficient (`comparison_insufficient`), or an evidence gap that covers
+  every joinable start, so the join cannot be judged
+  (`no_delivery_evidence_for_any_start`). Every reason that applies is
+  listed. A read whose gap covers every start is never `no_finding`.
 - `stale`: the generation is stale or interrupted. Findings come from the last
   successful generation, are marked `degraded: true` and clear nothing.
 - `partial`: source coverage is partial, the read is provisional, or an input
@@ -1112,6 +1172,9 @@ only this section (`status: "error"`). A malformed check is returned as
 - `unavailable`: there is no store, the feedback read is unmeasured, or a read
   failed (`read_failed`).
 - `error`: the `findings` request is malformed.
+
+For `unavailable`, `incompatible` and `error`, `actionable` and
+`evidence_gaps` are null: nothing was observed, which is not an observed zero.
 
 Each finding carries:
 
@@ -1122,8 +1185,9 @@ Each finding carries:
 | `evidence_class` | `observed`, `collection_state`, `collector_counter`, `absence`, `derived_matched` or `measurement_change` |
 | `kind`, `actionable` | `defect` (actionable) or `evidence_gap` (a stage nobody has evidenced yet; never counted in `actionable`) |
 | `severity` | Affected share of the cause's own denominator: `high` ≥ 0.5, `medium` ≥ 0.2, otherwise `low`. Absence evidence is capped at medium and unanswered reviews at low |
-| `affected` | `count`, `denominator`, `share`, `unit`, and for outcome-level causes `projects`, `workflows` and `outcome_kinds`. Each has its top 10 rows plus `omitted_keys` and `omitted_count`, so the rows and the remainder sum to the count |
-| `compared` | Comparison causes only: the before and after numerator and denominator |
+| `affected` | `count`, `denominator`, `share`, `unit`, and for outcome-level causes `projects`, `workflows`, `producers` and `outcome_kinds`. Each has its top 10 rows plus `omitted_keys` and `omitted_count`, so the rows and the remainder sum to the count. The count and denominator describe one population: the count never exceeds the denominator and is never floored to a minimum. A label that is not a bounded identifier (`[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}`), such as a prose workflow or project name, is grouped as `declared_invalid` and never echoed |
+| `compared`, `count_basis` | Comparison and measurement causes only: the before and after numerator and denominator, and how the count was derived. A regression counts the after-side shortfall (or excess) against the before-side rate on the after-side denominator. A coverage change counts the after-side difference from the before-side coverage |
+| `next_check` | The next observation that would test the cause: its recovery condition, or for a comparison a new declared change |
 | `coverage`, `timestamps`, `inputs` | Source coverage, first and last affected times, as_of, generation run, digest and finish time, comparison key and definition versions |
 | `owner`, `suggested_action`, `producer_gap`, `applied` | Who acts (`oa`, `oa-producer`, `agent-telemetry`), the existing OA owner, the suggested action, the exact producer field and the recovery order. `applied` is always false |
 | `product_recommendation` | False for every measurement-only cause, so a capture change is never presented as a product change |
@@ -1150,11 +1214,20 @@ attention. These are never findings and never zero.
 | `comparison/<metric>_regression`, `measurement/<gate>_coverage_changed` | from AT07 | oa | AL19/AL21 |
 
 Every finding also names AL22–24/AL31 for qualification. A missing delivery
-link is a join defect only for outcome kinds that have delivery evidence
-somewhere in the population (`outcome_kinds_with_links`). A kind with no
-delivery evidence at all, such as review outcomes in the December store, is
-the `delivery_link_not_emitted_for_kind` evidence gap. Whether that kind needs
-a link is OA's decision. A start whose
+link is a join defect for an outcome kind its producer has linked with
+delivery evidence on any outcome visible at `as_of`, including before the
+read window (`outcome_kinds_with_links`). A listed kind with no linked start
+in the window is named in `outcome_kinds_linked_only_before`: its starts
+stopped joining, which is a join regression and an actionable finding, not an
+evidence gap. A kind its producer has never linked at all, such as review
+outcomes in the December store, is the `delivery_link_not_emitted_for_kind`
+evidence gap. Whether that kind needs a link is OA's decision.
+
+`ingestion/receipts_rejected` counts rejected receipt lines cumulatively per
+receipt root, against every line that root has read. The reader counts each
+line once, so a later scan that reads nothing neither hides nor clears the
+count. `rejected_by_reason` is the most recent scan's breakdown, the only one
+the store keeps. A start whose
 producer's receipt root is unavailable is counted under the ingestion cause
 (`possibly_affected_starts`) and never under the join. A comparison regression
 is reported only when AT07 marks the matched metric `comparable` and
@@ -1165,24 +1238,44 @@ AT07 claim becomes a `measurement/` finding with
 ### Recovery
 
 A finding's `recovery_check` records its baseline: generation run, affected
-count, denominator, window, `as_of`, scope and definitions. Send it back
-unchanged in `findings.recovery_checks`. Each check then returns one of
-`recovered`, `persists`, `not_demonstrated`, `incompatible` or `rejected`:
+count, denominator, window, `as_of`, definitions and `scope`. The `scope`
+keeps each affected project, producer and workflow (for receipt-root causes,
+each affected root) with its own baseline denominator, at most 64 keys per
+dimension, plus `omitted_keys`. Send the check back unchanged in
+`findings.recovery_checks`. A check without a valid `scope` is `rejected`
+(`invalid_baseline_scope`). Each check then returns one of `recovered`,
+`persists`, `not_demonstrated`, `incompatible` or `rejected`:
 
 - `incompatible`: the definition versions, time zone or filters differ.
-- `persists`: the cause is present in this read.
+- `persists`: the cause is present in this read. For rejected receipts, a
+  rejection after the baseline.
 - `not_demonstrated`: one of these reasons applies:
   - the read is not healthy (`feedback_status:<status>`)
   - the generation is not later than the baseline's
   - the window starts before the baseline window's end, or the cutoff is not
     later
+  - the baseline scope omitted keys, so equivalence cannot be checked inside
+    each (`scope_not_bounded`)
   - the denominator is below
-    `max(5, ceil(baseline denominator × 0.5 × dates / baseline dates))`
-    (`coverage_not_equivalent`)
+    `max(5, ceil(baseline denominator × 0.5 × dates / baseline dates))`, or
+    any affected scope key is below `max(1, ceil(its baseline denominator ×
+    0.5 × dates / baseline dates))` (`coverage_not_equivalent`, with each
+    short key in `scope_shortfall`)
 - `recovered`: only when none of the above applies.
 
 A newer generation with an empty window is therefore `not_demonstrated`. It is
-never a recovery. A producer version change is reported as
+never a recovery. Neither is a later window in which only unaffected projects
+worked: if every missing link was in one project and that project is silent
+later, the total can be met while `scope_shortfall` names the silent project.
+
+Rejected receipts recover on their own counters, not the read window. Only
+lines read and rejected after the baseline count. Recovery needs at least
+`max(5, baseline affected)` new lines in total, at least one new line from
+every affected root, and no new rejection. A scan that reads nothing is
+`coverage_not_equivalent`, and counters below the baseline (a rebuilt store)
+are `counters_reset`.
+
+A producer version change is reported as
 `source_versions_changed`. It does not by itself block recovery, because that
 change is usually the fix. `original_unknown_effects` stays `preserved`:
 recovery is shown only by later requests, and the baseline's affected items
@@ -1203,8 +1296,11 @@ two of each. The read returns one cause, not two per-project recommendations:
    "boundaries": {"emission": "not_established", "ingestion": "observed", "oa_join": "gap", "delivery": "not_inferred",
                   "verified_use": "not_inferred", "human_feedback": "not_inferred"},
    "owner": {"acts": "oa-producer", "role": "review"}, "producer_gap": {"field": "timing.interval"}, "applied": false,
+   "next_check": "in a later healthy generation, a window that starts after the baseline window shows no ingested start without a delivery link among at least the required starts",
    "recovery_check": {"version": 1, "cause_key": "c1:oa_join/missing_delivery_link",
-                      "baseline": {"generation_run_id": 1, "affected": 5, "denominator": 10, "local_dates": 28}}}]}
+                      "baseline": {"generation_run_id": 1, "affected": 5, "denominator": 10, "local_dates": 28,
+                                   "scope": {"projects": {"proj-a": 6, "proj-b": 4}, "producers": {"obsidian-agent": 10},
+                                             "workflows": {"def-impl": 10}, "omitted_keys": 0}}}}]}
 ```
 
 A later read must meet all of these conditions to return `recovered`:
@@ -1213,6 +1309,8 @@ A later read must meet all of these conditions to return `recovered`:
 - its window starts at or after the baseline window's end
 - its status is `current`
 - it has at least 5 starts
+- at least 3 of them in `proj-a` and 2 in `proj-b` (half of each project's
+  baseline denominator for a window of the same length)
 - it has no start without a delivery link
 
 The `FindingsRecoveryTests` and `FindingsContractTests` in

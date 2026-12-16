@@ -554,6 +554,110 @@ class CrossProjectAcquisitionTests(unittest.TestCase):
         self.assertIsNone(view["acquisition"]["reconciliation"]["portfolio_tokens"])
 
 
+def cycle_rows(b_start: str) -> list[dict[str, object]]:
+    """Requests A (project_impl) and B (project_second) each claim the other's produced version enabled it."""
+    return [
+        receipt(1, "outcome.started", "run-b", "project_second", session=None, at=b_start, parent_intent_id="intent-b"),
+        receipt(2, "outcome.started", "run-a", "project_impl", session=None, at=T + "09:00:00Z", parent_intent_id="intent-a"),
+        receipt(3, "result.produced", "run-a", "project_impl", session=None, at=T + "09:01:00Z", status="succeeded", result_version="ca1"),
+        use_reference(4, "run-b", "project_second", "run-a", "ca1", "use-b", session=None, at=T + "09:10:00Z"),
+        receipt(5, "result.produced", "run-b", "project_second", session=None, at=T + "09:20:00Z", status="succeeded", result_version="cb1"),
+        use_reference(6, "run-a", "project_impl", "run-b", "cb1", "use-a", session=None, at=T + "09:30:00Z"),
+        owner_timing(7, "run-a", T + "09:00:00Z", T + "10:00:00Z"),
+        owner_timing(8, "run-b", b_start, T + "10:00:00Z"),
+    ]
+
+
+def whole_session_rows() -> list[dict[str, object]]:
+    """Upstream research alone in whole session S3; an implementation in S2 uses its uv1."""
+    return [
+        receipt(1, "outcome.started", "run-up", "project_research", session=S3, at=T + "08:00:00Z", parent_intent_id="intent-up"),
+        receipt(2, "result.produced", "run-up", "project_research", session=S3, at=T + "08:30:00Z", status="succeeded", result_version="uv1"),
+        owner_timing(3, "run-up", T + "08:00:00Z", T + "08:40:00Z"),
+        receipt(10, "outcome.started", "run-impl", "project_impl", session=S2, at=T + "09:00:00Z", parent_intent_id="intent-impl"),
+        use_reference(11, "run-impl", "project_impl", "run-up", "uv1", "use-impl", session=S2, at=T + "09:05:00Z"),
+        owner_timing(12, "run-impl", T + "09:00:00Z", T + "10:00:00Z"),
+    ]
+
+
+def link_states(view: dict[str, object]) -> dict[str, tuple[object, object]]:
+    return {row["receiving_request_id"]: (row["state"], row["reason"]) for row in view["detail"]}  # type: ignore[index, union-attr]
+
+
+class CrossProjectSeamTests(unittest.TestCase):
+    """AT06 seams: cycles, the as_of cut, AT05 use and unobserved link evidence."""
+
+    def test_a_cycle_hidden_by_the_project_filter_or_window_is_still_rejected(self) -> None:
+        from tests.test_attribution_overlay import rejection_rows  # that module imports this one
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            config = at06_store(Path(first), rejection_rows(), {})
+            unfiltered = link_states(at06_feedback(config)["downstream_use"])
+            filtered = at06_feedback(config, {"project_id": "project_impl"})["downstream_use"]
+            cycle = at06_store(Path(second), cycle_rows("2026-09-14T20:00:00Z"), {})
+            narrow = at06_feedback(cycle)["downstream_use"]  # 2026-09-15 only; intent-b is anchored the day before
+            wide = at06_feedback(cycle, {"start": "2026-09-14"})["downstream_use"]
+        self.assertEqual(unfiltered["intent-cyc-a"], ("rejected", "cyclic_link"))
+        self.assertEqual(link_states(filtered)["intent-cyc-a"], ("rejected", "cyclic_link"))
+        self.assertNotIn("intent-cyc-b", link_states(filtered))  # the partner claim decides the cycle but is not reported
+        self.assertEqual(link_states(wide), {"intent-a": ("rejected", "cyclic_link"), "intent-b": ("rejected", "cyclic_link")})
+        self.assertEqual(link_states(narrow), {"intent-a": ("rejected", "cyclic_link")})
+        self.assertEqual((narrow["totals"]["links"], narrow["totals"]["rejected_links"]), (0, 1))
+
+    def test_a_receipt_after_the_cutoff_leaves_the_acquisition_at_that_cutoff_unchanged(self) -> None:
+        sessions = {S3: [(T + "08:10:00Z", 60)], S2: [(T + "09:10:00Z", 80)]}
+        later = [receipt(40, "outcome.started", "run-later", "project_second", session=S3, at=T + "13:00:00Z", parent_intent_id="intent-later")]
+        cutoff = {"as_of": T + "12:00:00Z"}
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            before = at06_feedback(at06_store(Path(first), whole_session_rows(), sessions), cutoff)["downstream_use"]
+            after = at06_feedback(at06_store(Path(second), whole_session_rows() + later, sessions), cutoff)["downstream_use"]
+        self.assertEqual(before["acquisition"]["upstream"]["tokens"], 60)
+        self.assertEqual(after["totals"], before["totals"])
+        self.assertEqual(after["acquisition"]["upstream"], before["acquisition"]["upstream"])
+        self.assertEqual(after["acquisition"]["receiving"], before["acquisition"]["receiving"])
+        self.assertEqual(after["acquisition"]["reconciliation"]["endpoint_sessions"], before["acquisition"]["reconciliation"]["endpoint_sessions"])
+
+    def test_observed_use_on_a_reference_belongs_to_the_link_not_to_the_receiving_result(self) -> None:
+        def rows(observed_use: str | None) -> list[dict[str, object]]:
+            extra = {"observed_use": observed_use} if observed_use else {}
+            return research_rows() + [
+                receipt(10, "outcome.started", "run-impl", "project_impl", session=S2, at=T + "09:00:00Z", parent_intent_id="intent-impl"),
+                use_reference(11, "run-impl", "project_impl", "run-research", "rv1", "use-impl", session=S2, at=T + "09:05:00Z", **extra),
+                receipt(12, "result.produced", "run-impl", "project_impl", session=S2, at=T + "10:30:00Z", status="succeeded", result_version="iv1"),
+                owner_timing(13, "run-impl", T + "09:00:00Z", T + "11:00:00Z")]
+        out = {}
+        with tempfile.TemporaryDirectory() as temporary:
+            for label in (None, "used", "not-used"):
+                feedback = at06_feedback(at06_store(Path(temporary) / str(label), rows(label)))
+                link = next(row for row in feedback["downstream_use"]["detail"] if row["receiving_request_id"] == "intent-impl")
+                result = next(row for row in feedback["result_evidence"]["detail"] if row["request_id"] == "intent-impl")
+                out[label] = ((link["state"], link["reason"]), result["used"]["state"], feedback["result_evidence"]["totals"]["known_used"])
+        self.assertEqual(out[None], (("verified", None), "unknown", 0))
+        self.assertEqual(out["used"], (("verified", None), "unknown", 0))
+        self.assertEqual(out["not-used"], (("rejected", "declared_not_used"), "unknown", 0))
+
+    def test_links_of_a_producer_that_never_emitted_references_are_unobserved_not_zero(self) -> None:
+        nothing = ("links", "possible_links", "rejected_links", "link_identities", "upstream_results", "receiving_results", "attested_benefit")
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            legacy = at06_feedback(at06_store(Path(first), research_rows() + implementation_rows(reference=False)))["downstream_use"]
+            later_day = [receipt(50, "outcome.started", "run-next", "project_impl", session=None, at="2026-09-16T08:00:00Z",
+                                 parent_intent_id="intent-next"), owner_timing(51, "run-next", "2026-09-16T08:00:00Z", "2026-09-16T09:00:00Z")]
+            emitting = at06_store(Path(second), research_rows() + implementation_rows() + later_day)
+            zero = at06_feedback(emitting, {"start": "2026-09-16", "end": "2026-09-17"})["downstream_use"]
+        self.assertEqual(legacy["coverage"]["producer_support"]["obsidian-agent"]["status"], "not_emitted")
+        for name in nothing:
+            self.assertIsNone(legacy["totals"][name], name)
+        self.assertEqual(legacy["links_by_state"], {"verified": None, "possible": None, "rejected": None})
+        self.assertEqual((legacy["enablement"]["direct"], legacy["enablement"]["attested_benefit"], legacy["enablement"]["possible"]),
+                         (None, None, None))
+        self.assertIsNone(legacy["benefit"]["attested"])
+        gap = next(row for row in legacy["coverage"]["gaps"] if row["reason"] == "reference_fields_not_emitted")
+        self.assertEqual((gap["field"], gap["owner"], gap["count"]), ("upstream_outcome_id", "obsidian-agent", legacy["eligible"]))
+        # A producer that has emitted references at the cutoff, with none in this window, is an observed zero.
+        self.assertEqual(zero["coverage"]["producer_support"]["obsidian-agent"]["status"], "observed")
+        self.assertEqual((zero["eligible"], zero["totals"]["links"], zero["enablement"]["direct"]), (1, 0, 0))
+        self.assertFalse(any(row["reason"] == "reference_fields_not_emitted" for row in zero["coverage"]["gaps"]))
+
+
 # --------------------------------------------------------------------------- AT07 matched-period comparison
 S3 = "33333333-3333-4333-8333-333333333333"
 S4 = "44444444-4444-4444-8444-444444444444"

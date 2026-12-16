@@ -362,9 +362,17 @@ outcome that reaches no request).
 confirmed attention, eligible requests and `requests_unknown`. A request without
 a confirmed interval has unknown attention, never zero. When the ledger was not
 read (`not_provided` or `unavailable` with its reason) `confirmed.seconds` and
-`project_scope` are null. `project_scope` sums valid stopped intervals that ended
-in the window and were confirmed for no request. That time stays with its
-project code only.
+`project_scope` are null. An absent or unused timer is not an observed zero:
+when the ledger holds no records (`no_timer_ledger`) or no valid stopped interval
+ended by `as_of` (`no_valid_stopped_interval`), `status` is `not_observed`,
+`confirmed.seconds` and `project_scope` are null and `project_scope_reason`
+names why. `status` is `observed` only when a valid stopped interval exists, and
+then an unattested request window measures zero. `project_scope` sums valid
+stopped intervals that ended in the window and were confirmed for no request.
+That time stays with its project code only. Under a project filter it sums only
+intervals of the filtered project's linked code (`project_scope_filter`); a
+filtered project with no linked code gives null `project_scope` with reason
+`project_filter_not_linked`.
 
 ### Observed timing (not attention)
 
@@ -468,10 +476,13 @@ A link takes the first reason that applies, in this order:
 A link with none of these reasons is **verified**. Projects come from the
 restricted as_of mapping (`economics.outcome_fields`, its `performance`
 attribution). Delivery comes from the AT05 per-outcome projection; a request
-takes its strongest outcome state. The cycle check runs over the claims that are
-not already rejected. Every claim on a cycle is rejected; no direction is
-chosen. The check only rejects claims. No chain of links is followed to infer
-value. `transitive_value_inferred` is always `false`.
+takes its strongest outcome state. The cycle check runs over every
+request-level claim visible at `as_of` that is not already rejected, whatever
+the read's window or filters; those only choose which links are reported and
+counted. So a cycle whose other claim lies outside the window or filter is
+still rejected. Every claim on a cycle is rejected; no direction is chosen. The
+check only rejects claims. No chain of links is followed to infer value.
+`transitive_value_inferred` is always `false`.
 
 **Enablement** keeps three counts apart. `direct` counts verified links.
 `attested_benefit` counts the verified links whose use identity carries an
@@ -484,9 +495,10 @@ gives verified links by `attested`, `not_stated`, `conflicting`,
 identity no reference names. A request's own AT05 benefit is never
 cross-project benefit.
 
-Only `observed_use` on a reference receipt qualifies the link. Elsewhere,
-`observed_use` is the AT05 fact that the request's own result was used, so it
-never forms, rejects or confirms a link.
+Only `observed_use` on a reference receipt qualifies the link, and there it
+belongs to the link alone: AT05 never counts it as use of the receiving
+request's own result. Elsewhere, `observed_use` is the AT05 fact that the
+request's own result was used, so it never forms, rejects or confirms a link.
 
 **Totals** are independent counts: `links`, `upstream_results` (distinct
 producer, outcome and version), `upstream_outcomes`, `receiving_results`
@@ -496,10 +508,18 @@ producer, outcome and version), `upstream_outcomes`, `receiving_results`
 `possible_by_reason` and `rejected_by_reason` list every reason, including
 zeros.
 
+Null means not observed. Until some eligible producer has emitted
+`upstream_outcome_id` on a receipt visible at `as_of` (in any window or
+project), the link, enablement and benefit counts are `null`, never `0`, and a
+`reference_fields_not_emitted` gap names each such producer.
+`reference_receipts` and `benefit.without_use_link` stay counts. Once a producer
+has emitted the field, a window without references is an observed zero.
+
 ### Acquisition and reconciliation
 
 When verified links exist, `acquisition` applies the established private
-`phase_usage_union` at the cutoff to four sets: the upstream outcomes, the
+`phase_usage_union` at the cutoff, with only the receipts timed at or before
+`as_of` and the session owners they bind, to four sets: the upstream outcomes, the
 receiving request outcomes, both together (`endpoints`), and each project
 (`by_project`). Each endpoint outcome follows its own resolved project. A whole
 session counts only when every owner is selected. Explicit turn portions are
@@ -519,7 +539,8 @@ portfolio_tokens = attributed_by_project + shared_across_projects
 `shared_across_projects` is endpoint usage that no single project's union
 claims, such as a session that two upstream projects share.
 `unclaimed_in_endpoint_sessions` is the rest of the observed sessions bound to
-an endpoint. A negative part is reported as `not_reconciled`, never clipped.
+an endpoint by receipts visible at `as_of`. A receipt timed after the cutoff
+never changes that read's acquisition or reconciliation. A negative part is reported as `not_reconciled`, never clipped.
 When the accounting total is absent (a direct reader call), the status is
 `unavailable` with reason `portfolio_total_not_supplied`.
 
@@ -538,9 +559,12 @@ to its first delivery. These are machine intervals, never human time.
 | `reference_without_version` | `upstream_result_version` |
 | `reference_without_use_id` | `use_id` |
 | `reference_without_request` | `parent_intent_id` |
+| `reference_fields_not_emitted` | `upstream_outcome_id` (count: the producer's eligible requests, whose links are null) |
 
-`producer_support` lists each eligible producer with `observed` or
-`not_emitted`, its reference receipts and `fields_needed`.
+`producer_support` lists each eligible producer with `observed` (it has
+emitted `upstream_outcome_id` on some receipt visible at `as_of`) or
+`not_emitted`, its reference receipts in the read and `fields_needed` (the
+reference fields it has never emitted).
 `references_after_cutoff` counts the reference receipts timed after `as_of`,
 across the ledger; they are never joined. Detail rows carry the minimum private
 evidence that lets the receiving owner check a link: request and outcome ids,
@@ -564,7 +588,8 @@ exact tokens and references `rv1` under `use-second` (abbreviated):
 ```
 
 The research cost stays 30 whether one or two projects use it. Removing the
-reference receipts leaves zero links and `benefit.without_use_link: 1`. The
+reference receipts leaves the links unobserved (`null`, with a
+`reference_fields_not_emitted` gap) and `benefit.without_use_link: 1`. The
 implementation's own AT05 benefit is unchanged.
 
 ### Independent recomputation
@@ -573,7 +598,8 @@ From the restricted store at the same `as_of`, select the receipts that carry a
 valid `upstream_outcome_id`, group them by link identity and apply the rules in
 the order above. Then compare `links_by_state`, the totals and the detail rows.
 For acquisition, call `outcome_quality.phase_usage_union` with the verified
-endpoint outcome ids and `finished_at` equal to `as_of`. Compare `portfolio_tokens`
+endpoint outcome ids, `finished_at` equal to `as_of`, and the receipts and
+session owners cut at `as_of`. Compare `portfolio_tokens`
 with `accounting.totals.lifetime.tokens` from the same read.
 
 ### Preservation, gaps and rollback
@@ -586,7 +612,7 @@ with `accounting.totals.lifetime.tokens` from the same read.
   rows are `machine-only`.
 - No producer emits `upstream_outcome_id`, `upstream_result_version` or `use_id`
   yet. Until a separate producer release, every request shows
-  `producer_support: not_emitted` and zero links. That is a coverage gap, not
+  `producer_support: not_emitted` and null links. That is a coverage gap, not
   evidence of no use. Verify that release by ingestion and readback against the
   same generation and cutoff.
 - The upstream must share the receiving producer's outcome namespace. A
@@ -629,7 +655,11 @@ midnights, so a DST date keeps its true 23 or 25 hours in `exposure.hours`.
 
 Each request counts only facts timed at or before its anchor plus the horizon.
 That covers delivery, verdicts, corrections, use, links, interventions and
-receipts. An eligible request in a window is excluded by the first reason that
+receipts, and the request's classification: the changed dimension, workload
+class, workflow definition, source version and every held-constant value. So a
+later receipt carrying a new version never moves a request into
+`mixed_versions` or another stratum. An outcome first seen after the horizon is
+not part of the request. An eligible request in a window is excluded by the first reason that
 applies:
 
 | Reason | Meaning |
@@ -663,9 +693,19 @@ is half the summed share differences of the matched strata.
 Each matched stratum's weight is its share of both sides' matched requests.
 `standardized` is the direct standardization over the strata whose denominator
 is positive on both sides, with renormalized weights. Its interval is a normal
-approximation with z = 1.96 (binary p(1−p)/n, counts s²/n). It is
-approximate and never a significance test. `established` requires a comparable
-claim and an interval that excludes zero.
+approximation with z = 1.96: binary p(1−p)/n, or the Agresti–Coull
+p̃(1−p̃)/(n+z²) with p̃ = (x+z²/2)/(n+z²) where p(1−p) is 0, and counts s²/n.
+It is approximate and never a significance test. `established` requires a
+comparable claim, an interval that excludes zero, at least two requests per
+side in every stratum used and no count stratum with zero variance. Otherwise
+`established_withheld` names `stratum_below_two` or `degenerate_variance`, and
+`standardized` counts `strata_below_two` and `strata_degenerate`.
+
+Each `strata` row carries `metrics` (per metric and side, its `numerator` and
+`denominator`, plus `sum_squares` for `manual_touches`) and `tokens` (per side,
+the stratum's pool `tokens`, `verified_results`, `tokens_per_verified_result`
+and `status`). Each detail row carries its `stratum` key. So the weights,
+standardized values and intervals recompute from the response alone.
 
 ### Status
 
@@ -713,10 +753,13 @@ confirmed attention at `as_of`) and is never turned into time saved.
 ### Token efficiency
 
 `tokens` applies the established private `phase_usage_union` per side to every
-outcome of the side's requests. That includes retried and failed attempts,
-delegated children and repairs. The pool runs from the side start to its last
-anchor plus the horizon, never after `as_of`, so a shared session or turn counts
-once.
+outcome of the side's requests first seen by each request's horizon. That
+includes retried and failed attempts, delegated children and repairs. Receipts
+and session owners are cut at `as_of`, so a pinned read never changes when later
+receipts arrive. Each request covers only its anchor to anchor plus the
+horizon: its outcomes keep only receipts timed by then, and a whole session
+counts only inside its owners' spans. A shared session or turn counts once, and
+later follow-up never joins a side's tokens.
 
 `tokens_per_verified_result` is the union divided by the verified results of the
 same requests. It is null unless the union is exact and at least one result is
@@ -724,8 +767,13 @@ verified; the reason is then `no_verified_results`, `usage_unavailable` or
 `partial_usage`. `tokens_per_request` is reported beside it, so a cheaper
 request cannot hide fewer verified results. Each side also shows
 whole-session token classes, `tokens_without_classes`, unpriced and dollar-less
-tokens, and coverage. The token claim is `descriptive` or `withheld`, never a
-saving.
+tokens, and coverage. `matched.standardized` standardizes tokens per verified
+result by stratum with the rates' weights, over the strata whose pools are exact
+with a verified result on both sides. When `composition.changed` is true, the
+crude `delta_tokens_per_verified_result` and `delta_tokens_per_request` are
+`null` with `delta_withheld_reason: composition_changed`, so a workload-mix
+change never shows as a token win. The token claim is `descriptive` or
+`withheld`, never a saving.
 
 ### Pinned reproduction
 
@@ -761,10 +809,13 @@ in each window and apply the exclusions above. Group the requests by the
 held-constant values. For each metric, count the numerator and denominator per
 side and stratum from receipts timed by anchor plus horizon. Then compare them
 with `matched`, the stratum weights and `standardized`. For tokens, call
-`outcome_quality.phase_usage_union` with every outcome id of a side's requests,
-`started_at` at the side start and `finished_at` at the side's last horizon. The
-test suite does this from its fixtures for counts, medians, percentage points
-and token deltas.
+`outcome_quality.phase_usage_union` with every outcome id of a side's requests
+first seen by their horizons, `started_at` at the side start, `finished_at` at
+the side's last horizon, receipts cut at `as_of` and at each request's horizon,
+and `bounds` set to each outcome's request anchor and horizon. The test suite
+does this from its fixtures for counts, medians, percentage points and token
+deltas, and rebuilds the standardized values, intervals and token efficiency
+from the returned strata rows alone.
 
 ### Preservation, gaps and rollback
 

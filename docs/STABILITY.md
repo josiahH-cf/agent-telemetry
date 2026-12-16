@@ -18,10 +18,24 @@
     - a later healthy generation
     - a later window that does not overlap the baseline
     - the same definitions and scope
-    - an equivalent denominator
-  - A newer empty generation therefore cannot clear a finding.
+    - an equivalent denominator in total and inside every affected
+      project, producer, workflow and receipt root (the baseline `scope`)
+  - A newer empty generation therefore cannot clear a finding, and neither
+    can a later window in which only unaffected projects worked.
+  - Rejected receipts are counted cumulatively per receipt root. A scan
+    that reads nothing neither clears nor recovers them; recovery needs
+    new receipts from every affected root and no new rejection.
+  - When a producer has linked an outcome kind in any receipt visible at
+    `as_of`, starts of that kind that stop joining are an actionable join
+    finding. A gap that covers every start is `insufficient`, never
+    `no_finding`.
+  - A comparison count is the after-side shortfall on the after-side
+    denominator, never floored and never above it.
+  - Labels that are not bounded identifiers are returned as
+    `declared_invalid`, never echoed.
   - Stale reads keep their findings as `degraded`.
-  - Failed and unmeasured reads are `unavailable` and clear nothing.
+  - Failed and unmeasured reads are `unavailable` and clear nothing. Their
+    `actionable` and `evidence_gaps` are null (not observed), never 0.
   - Unsupported versions are `incompatible`.
   - Partial coverage is `partial`.
   - Measurement-only coverage changes never carry

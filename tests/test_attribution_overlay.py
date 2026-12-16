@@ -299,11 +299,14 @@ class WorkflowComparisonTests(unittest.TestCase):
     def test_a_producer_that_emits_no_upstream_reference_is_a_named_coverage_gap(self) -> None:
         """AT06 on legacy receipts: no link is invented from shared sessions, folders or Projects; the missing fields are named."""
         downstream = self.view["downstream_use"]
-        self.assertEqual(downstream["totals"]["links"], 0)
-        self.assertEqual(downstream["links_by_state"], {"verified": 0, "possible": 0, "rejected": 0})
+        # Until the producer emits the reference fields its links are not observed (null), never an observed zero.
+        self.assertIsNone(downstream["totals"]["links"])
+        self.assertEqual(downstream["links_by_state"], {"verified": None, "possible": None, "rejected": None})
         support = downstream["coverage"]["producer_support"]["obsidian-agent"]
         self.assertEqual(support["status"], "not_emitted")
         self.assertEqual(support["fields_needed"], ["upstream_outcome_id", "upstream_result_version", "use_id"])
+        gap = next(row for row in downstream["coverage"]["gaps"] if row["reason"] == "reference_fields_not_emitted")
+        self.assertEqual((gap["field"], gap["owner"]), ("upstream_outcome_id", "obsidian-agent"))
         self.assertEqual(downstream["requests_digest"], self.view["request_lineage"]["requests_digest"])
 
 
@@ -460,7 +463,8 @@ class CrossProjectEnablementTests(unittest.TestCase):
             config = at06_store(Path(temporary), research_rows() + implementation_rows(reference=False))
             feedback = at06_feedback(config)
         view = feedback["downstream_use"]
-        self.assertEqual((view["totals"]["links"], view["enablement"]["direct"], view["enablement"]["attested_benefit"]), (0, 0, 0))
+        # No reference was ever emitted, so links and enablement are not observed (null); the stated benefit is still counted.
+        self.assertEqual((view["totals"]["links"], view["enablement"]["direct"], view["enablement"]["attested_benefit"]), (None, None, None))
         self.assertEqual(view["benefit"]["without_use_link"], 1)
         self.assertEqual(view["acquisition"]["status"], "no_verified_links")
         # The receiving request's own stated benefit stays an AT05 fact; it never becomes cross-project benefit.
@@ -469,7 +473,7 @@ class CrossProjectEnablementTests(unittest.TestCase):
 
     def test_future_evidence_never_joins_an_earlier_cutoff(self) -> None:
         early = at06_feedback(self.config, {"as_of": T + "09:02:00Z"})["downstream_use"]
-        self.assertEqual(early["totals"]["links"], 0)
+        self.assertIsNone(early["totals"]["links"])  # no reference is visible yet at 09:02: links are not observed, not zero
         self.assertEqual(early["coverage"]["references_after_cutoff"], 3)
         middle = at06_feedback(self.config, {"as_of": T + "10:30:00Z"})["downstream_use"]
         # By 10:30 both uses are visible, but only run-second's delivery (10:00) has arrived.
