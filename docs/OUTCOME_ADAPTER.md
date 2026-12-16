@@ -1255,7 +1255,8 @@ returns one of `recovered`, `persists`, `not_demonstrated`, `incompatible` or
   check returned before rules version 2 (AT10, 2026-12-16) reads
   `definitions_changed` here and is never re-judged under the new rule.
 - `persists`: the cause is present in this read. For rejected receipts, a
-  rejection after the baseline in any receipt root of this read.
+  rejection after the baseline in any receipt root of this read, counted as
+  described below.
 - `not_demonstrated`: one of these reasons applies:
   - the read is not healthy (`feedback_status:<status>`)
   - the generation is not later than the baseline's
@@ -1264,7 +1265,8 @@ returns one of `recovered`, `persists`, `not_demonstrated`, `incompatible` or
   - an outcome cause's scope records no combinations
     (`scope_combinations_missing`)
   - the baseline scope omitted combinations or keys, so equivalence cannot be
-    checked inside each (`scope_not_bounded`)
+    checked inside each, and for rejected receipts a rejection in a root the
+    scope does not name cannot be judged new (`scope_not_bounded`)
   - the denominator is below
     `max(5, ceil(baseline denominator × 0.5 × dates / baseline dates))`, or
     any affected combination (for receipt-root causes, any affected root) is
@@ -1273,8 +1275,9 @@ returns one of `recovered`, `persists`, `not_demonstrated`, `incompatible` or
     `scope_shortfall`: at most 10 rows plus `scope_shortfall_omitted`)
 - `recovered`: only when none of the above applies.
 
-`incompatible`, `counters_reset`, `scope_combinations_missing` and
-`scope_not_bounded` carry `next_step`: compare a new baseline, that is, read
+`incompatible` (`definitions_changed` or `scope_changed`), `counters_reset`,
+`scope_combinations_missing` and `scope_not_bounded` carry `next_step`:
+compare a new baseline, that is, read
 the findings again and send the check that read returns with a later,
 non-overlapping window.
 
@@ -1296,14 +1299,20 @@ denominator, and the free text itself is never returned.
 
 Rejected receipts recover on their own counters, not the read window. Only
 lines read and rejected after the baseline count. A rejection after the
-baseline in any receipt root of the later read, including one clean or absent
-at the baseline (its baseline is 0), `persists` with its count
-(`current_affected`, and per root in `new_rejections_by_root`). Recovery needs
-at least `max(5, baseline affected)` new lines in total from the affected
-roots, at least one new line from every affected root, and no new rejection
-anywhere. A scan that reads nothing is `coverage_not_equivalent`, and a
-recorded root whose counters are below the baseline (a rebuilt store) is
-`counters_reset`.
+baseline in any receipt root of the later read `persists` with its count
+(`current_affected`, and per root in `new_rejections_by_root`). A recorded
+root counts the rejections above its baseline. A root clean or absent at the
+baseline counts from 0, but only when the baseline scope recorded every
+affected root: when the 64-key bound omitted some (`omitted_keys`), a
+rejecting root the scope does not name may be an omitted one, so it is not
+counted and the check reads `scope_not_bounded`. New rejections are counted
+before counters are compared, so a rebuilt store never hides one: a recorded
+root whose counters are below the baseline adds nothing to the count
+(`roots_below_baseline` says how many such roots there are), and when nothing
+new is rejected the check reads `counters_reset`. Recovery needs at least
+`max(5, baseline affected)` new lines in total from the affected roots, at
+least one new line from every affected root, and no new rejection anywhere. A
+scan that reads nothing is `coverage_not_equivalent`.
 
 A producer version change is reported as
 `source_versions_changed`. It does not by itself block recovery, because that

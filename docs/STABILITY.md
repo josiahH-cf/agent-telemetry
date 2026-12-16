@@ -12,13 +12,15 @@
   proj-a ran only def-impl (T31). Every free-text label folded into one
   `declared_invalid` key.
 - **Repair:** findings rules version 2. New rejections count in every receipt
-  root of the later read, a root outside the baseline counting from 0; any
-  one `persists` with its count. A recorded root below its baseline still
-  reads `counters_reset`, and the coverage rule over the affected roots is
-  unchanged. Outcome causes record up to 24 affected (project, producer,
-  workflow) combinations, each with its baseline denominator, and each must
-  reach its share in the later read; a short one is named in
-  `scope_shortfall`, and more than 24 read `scope_not_bounded`.
+  root of the later read, a root outside the baseline counting from 0 when
+  the baseline recorded every affected root (otherwise the check reads
+  `scope_not_bounded`); any one `persists` with its count, even when a
+  recorded root reads below its baseline. A recorded root below its baseline
+  with nothing new rejected still reads `counters_reset`, and the coverage
+  rule over the affected roots is unchanged. Outcome causes record up to 24
+  affected (project, producer, workflow) combinations, each with its baseline
+  denominator, and each must reach its share in the later read; a short one
+  is named in `scope_shortfall`, and more than 24 read `scope_not_bounded`.
   Classifications (`unattributed`, `declared_invalid`, `multiple`, `unknown`)
   match only as that class and are listed in `matched_by_class`; free text is
   never echoed.
@@ -28,9 +30,21 @@
   compare a new baseline. Recovery speaks only about later requests and never
   reclassifies earlier ones. Without `findings`, the feedback response and the
   default read are unchanged.
-- **Rollback:** revert the AT10 commit forward on current main. Checks issued
-  under rules version 2 then read `definitions_changed` against the reverted
-  reader, never a silent re-judgement.
+- **Review repair (same day, before release):** three rules-version-2 gaps.
+  A rejecting root left out by the 64-key scope bound was counted from 0, so
+  65 roots that each rejected one line at the baseline and nothing later read
+  `persists` (1); it now reads `scope_not_bounded`. With a rebuilt store,
+  `counters_reset` returned before roots outside the recorded scope were
+  counted, so 4 new rejections in a root absent at the baseline went
+  unreported; they now read `persists` with 4. An `incompatible`
+  (`scope_changed`) result lacked the documented `next_step`; it now carries
+  it.
+- **Rollback:** revert the AT10 commit and its review repair forward on
+  current main. Against the reverted reader a rules-version-2 rejected-receipts
+  check reads `incompatible` (`definitions_changed`), and a rules-version-2
+  outcome-cause check, which carries `combinations`, reads `rejected`
+  (`invalid_baseline_scope`) because the older reader refuses that key before
+  it compares definitions. Neither is silently re-judged.
 
 ## AT08 — Actionable findings returned to OA reviews (2026-12-16)
 

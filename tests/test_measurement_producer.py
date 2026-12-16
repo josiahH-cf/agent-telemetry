@@ -3502,6 +3502,77 @@ class FindingsRecoveryTests(FindingsCase):
         result = self.later(rebuilt, end, now=self.now + dt.timedelta(minutes=5))
         self.assertEqual((result["status"], result["reason"]), ("not_demonstrated", "counters_reset"), json.dumps(result))
 
+    def test_a_root_left_out_by_the_scope_bound_is_never_counted_from_zero(self) -> None:
+        # One more rejecting root than the scope keeps: the omitted root's baseline rejection is not new.
+        early, end = self.closed(lambda n, day: self.start(f"ok-{n}", local_at(day, 11), "proj-a", delivered=True))
+        bound = outcome_quality.FINDINGS_SCOPE_KEYS
+        for index in range(bound + 1):
+            path = self.root / f"rj{index:02d}"
+            path.mkdir()
+            self.config["observatory"]["receipt_roots"].append(
+                {"root_id": f"rj{index:02d}", "producer": "rj-agent", "environment": "personal", "path": str(path)})
+            write(path / "batch-001.jsonl", [], extra_lines="{bad\n")
+        outcomes.ingest_receipt_roots(self.store, self.config, self.now)
+        cause = self.cause(self.findings(request=self.pinned(early, end)), REJECTED)
+        check = cause["recovery_check"]
+        scope = check["baseline"]["scope"]
+        self.assertEqual((cause["affected"]["count"], len(scope["roots_rejected"])), (bound + 1, bound))
+        self.assertNotIn(f"rj{bound:02d}", scope["roots_rejected"])
+        self.assertGreater(scope["omitted_keys"], 0)
+        # Later: good lines only; no root rejects anything after the baseline.
+        self.emit(self.batch("new-ok", end + dt.timedelta(days=2), "proj-a", 6, True, days=5), ingest_at=self.now + dt.timedelta(minutes=2))
+        self.record_run("success", self.now + dt.timedelta(minutes=3))
+        later_now = self.now + dt.timedelta(minutes=5)
+        result = self.later(check, end, now=later_now)
+        # Counterexample: counting the omitted root from 0 read persists with current_affected 1, though nothing new was rejected.
+        self.assertEqual((result["status"], result["reason"]), ("not_demonstrated", "scope_not_bounded"), json.dumps(result))
+        self.assertEqual(result["next_step"], outcome_quality.FINDINGS_NEXT_STEP)
+        # A new rejection in a recorded root still persists with its count.
+        write(self.root / "rj00" / "batch-002.jsonl", [], extra_lines="{bad again\n")
+        outcomes.ingest_receipt_roots(self.store, self.config, later_now)
+        result = self.later(check, end, now=later_now + dt.timedelta(minutes=1))
+        self.assertEqual((result["status"], result["reason"], result["current_affected"]), ("persists", "cause_observed", 1), json.dumps(result))
+        self.assertEqual(result["new_rejections_by_root"]["rows"], [{"key": "rj00", "count": 1}])
+
+    def test_a_new_rejection_elsewhere_persists_before_counters_reset(self) -> None:
+        early, end = self.closed(lambda n, day: self.start(f"ok-{n}", local_at(day, 11), "proj-a", delivered=True))
+        self.emit([], extra_lines="{not json\n{still not json\n{nor this\n")
+        check = self.cause(self.findings(request=self.pinned(early, end)), REJECTED)["recovery_check"]
+        # A rebuilt store: the file holding the three rejected lines was rotated away, then the store was rebuilt from what remains.
+        (self.receipts / f"batch-{self.batches:03d}.jsonl").unlink()
+        self.store.close()
+        (self.root / "state" / "observatory.sqlite3").unlink()
+        self.store = observatory.connect_store(self.root / "state" / "observatory.sqlite3")
+        outcomes.ingest_receipt_roots(self.store, self.config, self.now)
+        for _ in range(3):  # the rebuilt store numbers runs again; its generation must still be later than the baseline's
+            self.record_run("success", self.now - dt.timedelta(minutes=1))
+        self.emit(self.batch("new-ok", end + dt.timedelta(days=2), "proj-a", 6, True, days=5), ingest_at=self.now + dt.timedelta(minutes=2))
+        self.record_run("success", self.now + dt.timedelta(minutes=3))
+        reset = self.later(check, end, now=self.now + dt.timedelta(minutes=5))
+        self.assertEqual((reset["status"], reset["reason"]), ("not_demonstrated", "counters_reset"), json.dumps(reset))
+        # A second root, absent at the baseline, now rejects four lines. Its baseline of 0 cannot fall, so they persist.
+        second = self.root / "receipts-2"
+        second.mkdir()
+        self.config["observatory"]["receipt_roots"].append(
+            {"root_id": "oa_second", "producer": "second-agent", "environment": "personal", "path": str(second)})
+        write(second / "batch-001.jsonl", [], extra_lines="{broken\n{broken again\n{and again\n{and once more\n")
+        outcomes.ingest_receipt_roots(self.store, self.config, self.now + dt.timedelta(minutes=6))
+        self.record_run("success", self.now + dt.timedelta(minutes=7))
+        result = self.later(check, end, now=self.now + dt.timedelta(minutes=9))
+        # Counterexample: counters_reset returned first and the four new rejections went unreported.
+        self.assertEqual((result["status"], result["reason"], result["current_affected"]), ("persists", "cause_observed", 4), json.dumps(result))
+        self.assertEqual(result["new_rejections_by_root"]["rows"], [{"key": "oa_second", "count": 4}])
+        self.assertEqual(result["roots_below_baseline"], 1)
+
+    def test_a_changed_time_zone_reads_incompatible_with_the_next_step(self) -> None:
+        check, end = self.combination_baseline()
+        self.record_run("success", self.now - dt.timedelta(minutes=1))
+        self.emit(self.batch("b-impl", end + dt.timedelta(days=2), "proj-b", 6, True, days=5))
+        self.assertEqual(self.later(check, end)["status"], "recovered")
+        result = self.later({**check, "timezone": "UTC"}, end)
+        self.assertEqual((result["status"], result["reason"]), ("incompatible", "scope_changed"), json.dumps(result))
+        self.assertEqual(result["next_step"], outcome_quality.FINDINGS_NEXT_STEP)
+
     def test_too_many_affected_combinations_are_scope_not_bounded(self) -> None:
         bound = outcome_quality.FINDINGS_SCOPE_COMBINATIONS
         early, end = self.closed(lambda n, day: [row for p in range(bound + 1) if p % 5 == n

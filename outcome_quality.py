@@ -4781,8 +4781,9 @@ FINDINGS_RULES = {
                    'from the before-side coverage; neither is floored to a minimum or exceeds its denominator',
     'rejection_basis': 'rejected receipts are counted cumulatively per receipt root since it was configured, against every receipt line it '
                        'read; recovery counts only rejections and reads after the baseline, so a scan that reads nothing clears and shows nothing; '
-                       'a rejection after the baseline in any receipt root of the later read persists, a root outside the baseline '
-                       'counting from 0',
+                       'a rejection after the baseline in any receipt root of the later read persists, counted before counters_reset: a '
+                       'recorded root above its baseline count, and a root outside the baseline scope from 0 only when that scope recorded '
+                       'every affected root (with omitted keys it is not counted and the check is scope_not_bounded)',
 }
 FINDINGS_SCOPE_DIMENSIONS = ('projects', 'producers', 'workflows', 'roots', 'roots_read', 'roots_rejected')
 FINDINGS_SCOPE_KEYS = 64
@@ -5583,7 +5584,7 @@ def _recovery_result(check, why, current, denominators, inputs, parsed, *, healt
         return {**base, 'status': 'incompatible', 'reason': 'definitions_changed',
                 'detail': {'check': check['definitions'], 'reader': _findings_definitions()}, 'next_step': FINDINGS_NEXT_STEP}
     if check['timezone'] != parsed['timezone'] or check['filters'] != parsed['filters']:
-        return {**base, 'status': 'incompatible', 'reason': 'scope_changed'}
+        return {**base, 'status': 'incompatible', 'reason': 'scope_changed', 'next_step': FINDINGS_NEXT_STEP}
     if reason.startswith(('comparison/', 'measurement/')) or reason not in FINDINGS_CAUSES:
         return {**base, 'status': 'not_demonstrated', 'reason': 'no_recovery_rule_for_cause'}
     if current is None:
@@ -5595,23 +5596,32 @@ def _recovery_result(check, why, current, denominators, inputs, parsed, *, healt
     now_scope = (scopes or {}).get(check['cause_key']) or {}
     if reason == 'ingestion/receipts_rejected':
         # Cumulative counters: only reads and rejections after the baseline count, so a scan that reads nothing shows nothing.
-        # The recorded (affected) roots carry the coverage rule; new rejections count in every root of this read, a root outside
-        # the baseline scope counting from 0 (it rejected nothing then, or it would have been recorded).
-        roots = sorted(set(scope.get('roots_read') or {}) | set(scope.get('roots_rejected') or {}))
+        # The recorded (affected) roots carry the coverage rule. A recorded root counts the rejections above its baseline; one whose
+        # counters fell below it (a rebuilt store) adds nothing, as its rejections since the baseline cannot be told apart. A root
+        # outside the baseline scope counts from 0 (it rejected nothing then, or it would have been recorded), but only when that
+        # scope recorded every affected root: with omitted keys it may be an omitted affected root, so it is never counted and the
+        # check reads scope_not_bounded below. New rejections are counted before counters_reset, so a rebuilt store never hides one.
+        recorded = set(scope.get('roots_read') or {}) | set(scope.get('roots_rejected') or {})
+        roots = sorted(recorded)
         read_then, rejected_then = scope.get('roots_read') or {}, scope.get('roots_rejected') or {}
         read_now, rejected_now = now_scope.get('roots_read') or {}, now_scope.get('roots_rejected') or {}
-        if any(read_now.get(r, 0) < read_then.get(r, 0) or rejected_now.get(r, 0) < rejected_then.get(r, 0) for r in roots):
-            return {**base, 'status': 'not_demonstrated', 'reason': 'counters_reset', 'next_step': FINDINGS_NEXT_STEP,
-                    'detail': 'a receipt root\'s cumulative counters are below the baseline (a rebuilt store); compare a new baseline'}
-        new_by_root = Counter({r: rejected_now.get(r, 0) - rejected_then.get(r, 0) for r in sorted(set(roots) | set(rejected_now))})
-        new_by_root = +new_by_root  # a root whose recorded counter did not move contributes nothing
+        reset = [r for r in roots if read_now.get(r, 0) < read_then.get(r, 0) or rejected_now.get(r, 0) < rejected_then.get(r, 0)]
+        new_by_root = Counter({r: rejected_now.get(r, 0) - rejected_then.get(r, 0) for r in roots if r not in reset})
+        if not scope.get('omitted_keys'):
+            new_by_root.update({r: count for r, count in rejected_now.items() if r not in recorded})
+        new_by_root = +new_by_root  # a root whose counter did not move contributes nothing
         new_rejected = sum(new_by_root.values())
-        new_read = {r: read_now.get(r, 0) - read_then.get(r, 0) for r in roots}
         if new_rejected > 0:
             return {**base, 'status': 'persists', 'reason': 'cause_observed', 'current_affected': new_rejected,
-                    'current_affected_basis': 'receipts rejected after the baseline in every receipt root of this read; a root outside '
-                                              'the baseline scope counts from 0',
-                    'new_rejections_by_root': _counted_rows(new_by_root, FINDINGS_RULES['group_rows']), 'degraded': not healthy}
+                    'current_affected_basis': 'receipts rejected after the baseline: each recorded root above its baseline count (a root '
+                                              'whose counters fell below it adds nothing) and, when the baseline scope recorded every '
+                                              'affected root, every other root of this read counted from 0',
+                    'new_rejections_by_root': _counted_rows(new_by_root, FINDINGS_RULES['group_rows']),
+                    'roots_below_baseline': len(reset), 'degraded': not healthy}
+        if reset:
+            return {**base, 'status': 'not_demonstrated', 'reason': 'counters_reset', 'next_step': FINDINGS_NEXT_STEP,
+                    'detail': 'a receipt root\'s cumulative counters are below the baseline (a rebuilt store); compare a new baseline'}
+        new_read = {r: read_now.get(r, 0) - read_then.get(r, 0) for r in roots}
     else:
         present = current.get(check['cause_key'])
         if present is not None and present['affected']['count'] > 0:
@@ -5634,8 +5644,10 @@ def _recovery_result(check, why, current, denominators, inputs, parsed, *, healt
     if scope.get('omitted_keys') or (by_combination and scope.get('omitted_combinations')):
         omitted = scope.get('omitted_combinations') if by_combination and scope.get('omitted_combinations') else scope.get('omitted_keys')
         unit = 'combinations' if by_combination and scope.get('omitted_combinations') else 'keys'
+        unjudged = (', and a rejection in a receipt root it did not record cannot be told apart from one it omitted'
+                    if reason == 'ingestion/receipts_rejected' else '')
         return {**base, 'status': 'not_demonstrated', 'reason': 'scope_not_bounded', 'next_step': FINDINGS_NEXT_STEP,
-                'detail': f'the baseline scope omitted {omitted} affected {unit}, so equivalence cannot be checked inside each'}
+                'detail': f'the baseline scope omitted {omitted} affected {unit}, so equivalence cannot be checked inside each{unjudged}'}
     if reason == 'ingestion/receipts_rejected':
         # At least as many new receipts as the baseline rejected (and min_eligible), and at least one from every affected root.
         required = max(FINDINGS_RULES['min_eligible'], baseline['affected'])
