@@ -3,26 +3,26 @@
     {
       "coverage": {
         "from": "2026-02-28T12:19:02+00:00",
-        "to": "2026-12-16T21:30:17+00:00"
+        "to": "2026-12-16T21:45:19+00:00"
       },
       "dataset": "projects",
       "path": "data/machine/projects.jsonl",
       "rows": 16,
       "schema": "data/schema/projects.schema.json",
       "semantics": "One public project identity or bulk bucket with lifetime totals and per-OS coverage.",
-      "sha256": "d3a4d5c782be3ab7ba83825fe1d98791679c5c2b14cb464240f077f3810d7005"
+      "sha256": "aa669285de5ba1d1daa91d9fd86d2b2f0cc70ee286d7272765ee08c291368e50"
     },
     {
       "coverage": {
         "from": "2026-02-28T12:19:02+00:00",
-        "to": "2026-12-16T21:30:17+00:00"
+        "to": "2026-12-16T21:45:19+00:00"
       },
       "dataset": "sessions",
       "path": "data/machine/sessions.jsonl",
-      "rows": 16828,
+      "rows": 16827,
       "schema": "data/schema/sessions.schema.json",
       "semantics": "One provider session after cross-source event deduplication; working directories are excluded.",
-      "sha256": "2a278ebf8e795c72f9d1430b9083e4bf9ec53a4b2c44a041545700ec61f073bb"
+      "sha256": "dc1f0e177d20607c540e9186f2d91fc7c0e0dbc6c02f8324d43f98bd7a29187e"
     },
     {
       "coverage": {
@@ -34,7 +34,7 @@
       "rows": 876,
       "schema": "data/schema/days.schema.json",
       "semantics": "UTC daily usage by public project identity, vendor, and host operating system.",
-      "sha256": "202999060bdc1504d169f1ad4f9a161a40f8cec70ac02dcb84804033775cb4a1"
+      "sha256": "20f329b499173d6cf86c145691e12e69f3dce6b6e30d34f1fcc7bea78a012dfd"
     },
     {
       "coverage": {
@@ -207,7 +207,7 @@
       "dataset": "execution_timing",
       "path": "data/machine/execution_timing.jsonl",
       "report": {
-        "as_of": "2026-12-16T21:30:07.000000Z",
+        "as_of": "2026-12-16T21:45:05.000000Z",
         "windows": {
           "30": {
             "contract": "telemetry-execution-timing-v1",
@@ -320,7 +320,7 @@
                 "exclusions": {},
                 "incomplete": 0,
                 "invalid": 0,
-                "mean_seconds": 13956.092921052632,
+                "mean_seconds": 13956.982965587044,
                 "median_seconds": 227.0365,
                 "n": 988,
                 "observed_from": "2026-11-17",
@@ -505,7 +505,7 @@
                 "exclusions": {},
                 "incomplete": 0,
                 "invalid": 0,
-                "mean_seconds": 12234.47942086331,
+                "mean_seconds": 12237.642600719426,
                 "median_seconds": 820.3835,
                 "n": 278,
                 "observed_from": "2026-12-10",
@@ -690,7 +690,7 @@
                 "exclusions": {},
                 "incomplete": 0,
                 "invalid": 0,
-                "mean_seconds": 16306.12790577989,
+                "mean_seconds": 16306.82415597783,
                 "median_seconds": 198.329,
                 "n": 1263,
                 "observed_from": "2026-09-18",
@@ -875,7 +875,7 @@
                 "exclusions": {},
                 "incomplete": 0,
                 "invalid": 0,
-                "mean_seconds": 4742.197282539682,
+                "mean_seconds": 4742.35237319224,
                 "median_seconds": 255.859,
                 "n": 5670,
                 "observed_from": "2026-02-28",
@@ -954,9 +954,9 @@
       "rows": 10785,
       "schema": "data/schema/execution_timing.schema.json",
       "semantics": "One deidentified sample per stable measurement subject and metric. Date is the UTC cohort date. Interval microseconds are relative to the first boundary; union them to reproduce duration. Identical rows can represent distinct subjects. Incomplete and invalid samples have no duration.",
-      "sha256": "f4002ed7f525cddde86493abde0e15e2eb745a59168f0668b10210d6b5dc8e7f"
+      "sha256": "ede1cef90cfaee87b291469b4737fbc6312abf1227f9994539bf7d7277aa317a"
     }
   ],
-  "generated_at": "2026-12-16T21:30:07+00:00",
+  "generated_at": "2026-12-16T21:45:05+00:00",
   "schema_version": 1
 }
