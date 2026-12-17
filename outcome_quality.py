@@ -193,8 +193,13 @@ def performance_rows(connection, as_of=None):
                      lambda: _performance_rows(connection, as_of))
 
 
+def owner_evidence(connection, as_of):
+    """The read's owner task and OA Run delivery evidence at as_of, memoized: shared by the AT05 projection and AT14."""
+    return read_memo(connection, ('owner_outcomes', as_of), lambda: execution_timing.owner_outcomes(connection, as_of))
+
+
 def _performance_rows(connection, as_of):
-    evidence = execution_timing.owner_outcomes(connection, as_of)
+    evidence = owner_evidence(connection, as_of)
     by_outcome = _receipts(connection)[0]
     measured = {}
     for oid, rows in by_outcome.items():
@@ -2311,8 +2316,9 @@ def interaction_receipts(connection, as_of, span_of):
     attribution (the performance project when it has a performance fact), so an unattributed outcome keys under None.
     Returns (cells, runs, read): ``cells`` hold question.opened receipts, failed check receipts and performance facts per
     cell and the verified deliveries of outcomes without a recorded request by declared workflow kind; ``runs`` lists each
-    requested outcome verified delivered in a span with whether it opened a question, its first receipt and bound sessions,
-    for the caller's one turn pass to decide with_jo or without_jo; ``read`` counts outcomes and receipts scanned.
+    requested outcome verified delivered in a span with whether it opened a question by its delivery, its first receipt,
+    its delivery (the owner evidence end) and bound sessions, for the caller's one turn pass to decide with_jo or without_jo
+    over that interval only, so a closed span never changes later; ``read`` counts outcomes and receipts scanned.
     """
     import economics  # economics imports this module at load time
 
@@ -2333,11 +2339,11 @@ def interaction_receipts(connection, as_of, span_of):
         field = fields.get(oid) or {}
         fact = performance.get(oid)
         project = (field.get('performance') or {}).get('project_id') if fact is not None else field.get('project_id')
-        questioned = False
+        asked = []
         for at, r in item['timed_rows']:
             kind = r.get('kind')
             if kind == 'question.opened':
-                questioned = True
+                asked.append(at)
                 span = span_of(at)
                 if span is not None:
                     cells[(project, span)]['oa_questions'] += 1
@@ -2359,8 +2365,10 @@ def interaction_receipts(connection, as_of, span_of):
             kinds = item['workflow_kinds']
             cell['without_request'][next(iter(kinds)) if len(kinds) == 1 else WORKFLOW_MULTIPLE if kinds else 'not_declared'] += 1
             continue
-        runs.append({'cell': (project, span), 'questioned': questioned, 'first_at': item['first_at'],
-                     'sessions': sorted(item['sessions'])})
+        owner = owner_evidence(connection, as_of).get(key) or {}
+        delivered_at = owner.get('end') or dt.datetime(day.year, day.month, day.day, tzinfo=dt.timezone.utc) + dt.timedelta(days=1)
+        runs.append({'cell': (project, span), 'questioned': any(at <= delivered_at for at in asked if at is not None),
+                     'first_at': item['first_at'], 'delivered_at': delivered_at, 'sessions': sorted(item['sessions'])})
     return cells, runs, read
 
 

@@ -84,21 +84,37 @@ project as AT13 files it (unfiled sessions in their own row) and per UTC ISO wee
 (`weeks` closed weeks, 0–26, default 4, plus the current week marked `partial`):
 
 - `turns_started`: root turns with origin human, by `vendor:trigger`;
-- `turns_stopped`: the person's interactive root turns (`by_person`), with other
-  stops counted apart by reason;
+- `turns_stopped`: interrupted root turns in an interactive client (`by_person`),
+  unless OA's own worker ran the turn (origin `oa_managed`), whatever started it;
+  the turn's own client and origin decide, never which receipts name its session.
+  Other abort reasons, subagent and sidechain turns, OA-run turns and
+  non-interactive clients are counted apart by reason;
 - `agent_questions`: client question tools by vendor and Obsidian Agent
   `question.opened` receipts;
 - `oa_runs`: outcomes with a recorded request (AT02 lineage) verified delivered in
-  the week (AT05), split `without_jo` and `with_jo` (a question, or a human turn
-  in a bound session after the run started); a bound session with no transcribed
-  turns is `unknown`. Outcomes without a request are counted apart by declared
-  workflow kind.
+  the week (AT05), split `with_jo` (a question, or a human turn in a bound
+  session, between the run's first receipt and its verified delivery, so a closed
+  week never changes later) and `without_jo`, which needs every bound session
+  read in full by parser 4 and no turn of unknown origin in that interval.
+  Otherwise the run is `unknown` with its reason (`session_turns_unobserved`,
+  `session_not_read_in_full` or `turn_origin_unknown`). Outcomes without a
+  request are counted apart by declared workflow kind.
+
+Unknown is never zero. A count reads `null` whenever any of its turns could not
+carry its signal, with their number beside it: `turns_started.total` beside
+`turns_unknown_origin` (root turns whose origin reads unknown, including Codex
+turns restated as `parsed_before_turn_trigger`), `turns_stopped.by_person`
+beside `turns_without_stop_signal` (Claude turns read before parser 4), and
+`agent_questions.client_tools.total` beside `turns_without_question_signal`
+(turns read before parser 4). A breakdown lists only the turns observed.
 
 Beside them: tokens, API-equivalent cost, verified deliveries, commits (null
 without a code root), attempts, failed attempts, failed checks and repairs, with
 coverage per source. A missing source is `null` and named in `coverage.unknown`,
 never zero. The read makes one pass over deduplicated turns and one keyed pass
-over receipts, and reports its time and rows scanned under `cost`. An invalid
+over receipts, and reports its time and rows scanned under `cost`;
+`turn_rows_scanned` is every stored turn row, which the deduplicating window
+function visits whatever the window. An invalid
 request returns `{"status": "error", "error": ...}` naming the argument. The
 weekly account carries the same counts for its closed days under
 `weekly_account.interaction`. Counts are not attention, minutes, value or a

@@ -1122,11 +1122,14 @@ CODEX_INTERACTIVE_CLIENTS = {name.replace(" ", "_") for name in CODEX_INTERACTIV
 INTERACTION_BASIS = (
     "Counts only, from what the clients and Obsidian Agent already record. A turn is one deduplicated provider turn, filed under "
     "the project its session files under. turns_started: root turns (no sidechain, no parent turn) whose origin reads human. "
-    "turns_stopped.by_person: root turns in an interactive client, outside OA-run and automated sessions, stopped with "
-    "abort_reason interrupted; every other stop is counted by reason and never as the person's. agent_questions: calls of the "
-    "question tools by name, and OA question.opened receipts, kept apart. oa_runs: OA outcomes with a recorded request (AT02 "
-    "lineage) that reached a verified delivery in the span, split without_jo (no question.opened and no human turn in a bound "
-    "session after the first receipt) and with_jo; a bound session whose turns were never read is unknown, never without_jo. "
+    "turns_stopped.by_person: root turns in an interactive client stopped with abort_reason interrupted, unless OA's own worker "
+    "ran the turn (origin oa_managed), whatever started it; other abort reasons, subagent and sidechain turns, OA-run turns and "
+    "non-interactive clients are counted apart by reason and never as the person's. agent_questions: calls of the question tools "
+    "by name, and OA question.opened receipts, kept apart. A count reads null whenever any of its turns could not carry its signal "
+    "(an unknown origin, or a turn read before parser 4), with their number beside it. oa_runs: OA outcomes with a recorded "
+    "request (AT02 lineage) that reached a verified delivery in the span, split with_jo (a question.opened or a human turn in a "
+    "bound session between the first receipt and the verified delivery) and without_jo, which needs every bound session read in "
+    "full by parser 4 and no turn of unknown origin in that interval; otherwise unknown with its reason, never without_jo. "
     "No minutes, ratio, score or value is derived.")
 
 
@@ -1174,7 +1177,20 @@ def _span_finder(spans: list[dict[str, Any]], key: str, now: dt.datetime) -> Any
 
 def _blank_cell() -> dict[str, Any]:
     return {"started": collections.Counter(), "stopped": 0, "other_stops": collections.Counter(),
-            "client_questions": collections.Counter(), "old_parser_turns": 0}
+            "client_questions": collections.Counter(), "old_parser_turns": 0,
+            # Turns that could not carry a count's signal: the count reads null beside their number, never a partial count.
+            "unknown_origin_roots": 0, "no_stop_signal": 0, "no_question_signal": 0}
+
+
+# Rows of signal_files whose turns parser 4 read in full: a deleted file keeps the version that read it.
+def _read_in_full(parser_version: Any, status: Any, cursor: Any, size: Any) -> bool:
+    if int(parser_version or 0) < TRIGGER_PARSER_VERSION:
+        return False
+    return status == "source_missing" or (status == "ok" and int(cursor or 0) >= int(size or 0))
+
+
+def _known(count: int, unknown: int, available: bool = True) -> int | None:
+    return count if available and not unknown else None
 
 
 def interaction_view(connection: sqlite3.Connection, request: Any, now: dt.datetime, *,
@@ -1202,7 +1218,6 @@ def interaction_view(connection: sqlite3.Connection, request: Any, now: dt.datet
     by_code = {code: public for public, code in projects.values()}
     session_project = ({(str(vendor), str(sid)): projects.get(str(project), (None, None))[1]
                         for _h, _c, _l, project, vendor, sid, *_rest in consumer._session_scan(connection)} if has("sessions") else {})
-    oa_sessions = set(consumer._oa_session_projects(connection))
 
     # OA: the read's receipt pass, lineage and performance, keyed by (project code, span).
     oa_cells, runs, oa_read = outcome_quality.interaction_receipts(connection, now, span_of)
@@ -1217,18 +1232,26 @@ def interaction_view(connection: sqlite3.Connection, request: Any, now: dt.datet
     versions: collections.Counter[str] = collections.Counter()
     missing_files = 0
     human_starts: dict[tuple[str, str], list[dt.datetime]] = collections.defaultdict(list)
+    unknown_starts: dict[tuple[str, str], list[dt.datetime | None]] = collections.defaultdict(list)
     if turns_collected and lower is not None:
-        cursor = connection.execute(f"SELECT * FROM ({VERSIONED_TURNS}) WHERE started_at>=?", (iso(lower),))
+        # One statement: the window function numbers every stored turn, so the rows it visits are the whole table,
+        # counted by the same statement (scalar subquery), whatever the window.
+        cursor = connection.execute(f"SELECT v.*, (SELECT count(*) FROM signal_turns) AS rows_visited FROM ({VERSIONED_TURNS}) v "
+                                    "WHERE v.started_at>=?", (iso(lower),))
         names = [item[0] for item in cursor.description]
+        visited = None
         for row in cursor:
             turn = dict(zip(names, row))
-            scanned += 1
+            visited = turn["rows_visited"]
             restated_now = restate(turn)
             cls = origin_class(turn["origin"], turn["sidechain"])
             when = parse_ts(turn["started_at"])
             session = (str(turn["vendor"]), str(turn["session_id"]))
-            if cls == "human" and session in needed and when is not None:
-                human_starts[session].append(when)
+            if session in needed:
+                if cls == "human" and when is not None:
+                    human_starts[session].append(when)
+                elif turn["origin"] == "unknown":
+                    unknown_starts[session].append(when)
             label = span_of(when)
             if label is None:
                 continue
@@ -1240,13 +1263,20 @@ def interaction_view(connection: sqlite3.Connection, request: Any, now: dt.datet
             if session not in session_project:
                 unfiled += 1
             cell = cells[(session_project.get(session), label)]
+            vendor = str(turn["vendor"])
             if version < PARSER_VERSION:
                 cell["old_parser_turns"] += 1
-            vendor = str(turn["vendor"])
+                # Parsers before 4 counted no question tools, and read a Claude stop record as a new turn.
+                cell["no_question_signal"] += 1
+                cell["no_stop_signal"] += vendor == "anthropic"
             root = not turn["sidechain"] and not turn["parent_turn_id"] and cls != "subagent"
             if root and cls == "human":
                 cell["started"][f"{vendor}:{turn.get('client_trigger') or 'none'}"] += 1
+            elif root and turn["origin"] == "unknown":
+                cell["unknown_origin_roots"] += 1
             if turn["aborted"]:
+                # Decided by the turn's own client and origin, never by which receipts name its session: in an interactive
+                # client an interrupted root turn is the person's stop unless OA's own worker ran it, whatever started it.
                 client = turn["client"]
                 interactive = (client in CODEX_INTERACTIVE_CLIENTS) if vendor == "openai" else (
                     client is not None and client not in CLAUDE_SDK_ENTRYPOINTS)
@@ -1254,19 +1284,23 @@ def interaction_view(connection: sqlite3.Connection, request: Any, now: dt.datet
                     cell["other_stops"]["other_abort_reason"] += 1
                 elif not root:
                     cell["other_stops"]["subagent"] += 1
-                elif cls == "oa_managed" or session in oa_sessions:
+                elif cls == "oa_managed":
                     cell["other_stops"]["oa_run"] += 1
-                elif cls == "automated":
-                    cell["other_stops"]["automated"] += 1
                 elif not interactive:
                     cell["other_stops"]["non_interactive_client"] += 1
                 else:
                     cell["stopped"] += 1
             if questions_recorded and turn.get("agent_questions"):
                 cell["client_questions"][vendor] += int(turn["agent_questions"])
-    # A bound session counts as read when the signal pass has its transcript: one keyed search per bound session.
-    read_sessions = {session for session in needed if has("signal_sessions") and connection.execute(
-        "SELECT 1 FROM signal_sessions WHERE session_id=? AND vendor=? LIMIT 1", (session[1], session[0])).fetchone()}
+        scanned = visited if visited is not None else connection.execute("SELECT count(*) FROM signal_turns").fetchone()[0]
+    # A bound session's turns: never read, read but not in full by parser 4 (an older parser, a backlog or a partial read),
+    # or read in full. One keyed search per bound session.
+    session_reads: dict[tuple[str, str], str] = {}
+    for session in needed:
+        files = connection.execute(
+            "SELECT f.parser_version, f.status, f.cursor_offset, f.size_bytes FROM signal_sessions s JOIN signal_files f ON f.file_id=s.file_id "
+            "WHERE s.session_id=? AND s.vendor=?", (session[1], session[0])).fetchall() if has("signal_sessions") and turns_collected else []
+        session_reads[session] = ("unobserved" if not files else "full" if all(_read_in_full(*row) for row in files) else "not_in_full")
 
     # Requested OA runs verified delivered in a span: with or without the person, or unknown when a bound session was never read.
     run_cells: dict[tuple[Any, str], dict[str, Any]] = collections.defaultdict(
@@ -1274,11 +1308,18 @@ def interaction_view(connection: sqlite3.Connection, request: Any, now: dt.datet
     for run in runs:
         target = run_cells[run["cell"]]
         target["requested_delivered"] += 1
-        human = any(when > run["first_at"] for session in run["sessions"] for when in human_starts.get(session, ()))
+        # Only between the run's first receipt and its verified delivery, so a closed span never changes later.
+        inside = lambda when: when is not None and run["first_at"] < when <= run["delivered_at"]  # noqa: E731
+        human = any(inside(when) for session in run["sessions"] for when in human_starts.get(session, ()))
+        states = {session_reads.get(session, "unobserved") for session in run["sessions"]}
         if run["questioned"] or human:
             target["with_jo"] += 1
-        elif any(session not in read_sessions for session in run["sessions"]):
+        elif "unobserved" in states:
             target["unknown"]["session_turns_unobserved"] += 1
+        elif "not_in_full" in states:
+            target["unknown"]["session_not_read_in_full"] += 1
+        elif any(when is None or inside(when) for session in run["sessions"] for when in unknown_starts.get(session, ())):
+            target["unknown"]["turn_origin_unknown"] += 1
         else:
             target["without_jo"] += 1
             target["without_jo_no_bound_session"] += not run["sessions"]
@@ -1338,13 +1379,16 @@ def interaction_view(connection: sqlite3.Connection, request: Any, now: dt.datet
             without_request = oa["without_request"] if oa else collections.Counter()
             weeks.append({
                 span_key: label, "from": span["from"], "to": span["to"], "partial": span["partial"],
-                "turns_started": {"total": sum(cell["started"].values()) if turns_collected else None,
-                                  "by_vendor_trigger": dict(sorted(cell["started"].items()))},
-                "turns_stopped": {"by_person": cell["stopped"] if turns_collected else None,
-                                  "other_stops": dict(sorted(cell["other_stops"].items()))},
+                "turns_started": {"total": _known(sum(cell["started"].values()), cell["unknown_origin_roots"], turns_collected),
+                                  "by_vendor_trigger": dict(sorted(cell["started"].items())),
+                                  "turns_unknown_origin": cell["unknown_origin_roots"]},
+                "turns_stopped": {"by_person": _known(cell["stopped"], cell["no_stop_signal"], turns_collected),
+                                  "other_stops": dict(sorted(cell["other_stops"].items())),
+                                  "turns_without_stop_signal": cell["no_stop_signal"]},
                 "agent_questions": {
-                    "client_tools": {"total": sum(cell["client_questions"].values()) if questions_recorded else None,
-                                     "by_vendor": dict(sorted(cell["client_questions"].items()))},
+                    "client_tools": {"total": _known(sum(cell["client_questions"].values()), cell["no_question_signal"], questions_recorded),
+                                     "by_vendor": dict(sorted(cell["client_questions"].items())),
+                                     "turns_without_question_signal": cell["no_question_signal"]},
                     "oa_receipts": (oa["oa_questions"] if oa else 0) if oa_observed else None},
                 "oa_runs": {
                     "requested_delivered": run["requested_delivered"] if run else 0,
@@ -1384,7 +1428,10 @@ def interaction_view(connection: sqlite3.Connection, request: Any, now: dt.datet
                       "question_column": "present" if questions_recorded else "missing",
                       "backlog": (json.loads(last[0]).get("backlog") if last else None),
                       "note": "Turns read by a parser before version 4 carry no stop, question or trigger evidence; "
-                              "turns_before_parser_4 counts them per span. Turns from transcripts pruned before collection are unavailable."},
+                              "turns_before_parser_4 counts them per span. A count reads null whenever any of its turns could not "
+                              "carry its signal, with their number beside it (turns_unknown_origin, turns_without_stop_signal, "
+                              "turns_without_question_signal); a breakdown lists only the turns observed. Turns from transcripts "
+                              "pruned before collection are unavailable."},
             "oa_receipts": {"status": "observed" if oa_observed else "not-observed",
                             "from": iso(oa_read["first_at"]) if oa_read and oa_read["first_at"] else None,
                             "to": iso(oa_read["last_at"]) if oa_read and oa_read["last_at"] else None,

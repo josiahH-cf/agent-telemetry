@@ -863,24 +863,27 @@ class WeeklyInteractionTests(unittest.TestCase):
         self.assertEqual(found, {
             # Two typed prompts on 12-15 (one stopped by the person, one subagent stop apart), ExitPlanMode once;
             # run-a1 delivered 12-10 without the person, run-a2 (OA question 12-09) and run-a3 (typed turn after it) with.
-            a: {'filing': 'filed', 'turns_started': {'total': 2, 'by_vendor_trigger': {'anthropic:none': 2}},
-                'turns_stopped': {'by_person': 1, 'other_stops': {'subagent': 1}},
-                'agent_questions': {'client_tools': {'total': 1, 'by_vendor': {'anthropic': 1}}, 'oa_receipts': 0},
+            a: {'filing': 'filed', 'turns_started': {'total': 2, 'by_vendor_trigger': {'anthropic:none': 2}, 'turns_unknown_origin': 0},
+                'turns_stopped': {'by_person': 1, 'other_stops': {'subagent': 1}, 'turns_without_stop_signal': 0},
+                'agent_questions': {'client_tools': {'total': 1, 'by_vendor': {'anthropic': 1}, 'turns_without_question_signal': 0},
+                                    'oa_receipts': 0},
                 'oa_runs': {**none, 'requested_delivered': 3, 'without_jo': 1, 'with_jo': 2}},
-            # remote_ios on 12-16 starts one turn; the child turn is not a root; the app-tool turn is an automated stop.
-            b: {'filing': 'filed', 'turns_started': {'total': 1, 'by_vendor_trigger': {'openai:remote_ios': 1}},
-                'turns_stopped': {'by_person': 0, 'other_stops': {'automated': 1}},
-                'agent_questions': {'client_tools': {'total': 0, 'by_vendor': {}}, 'oa_receipts': 0},
+            # remote_ios on 12-16 starts one turn; the child turn is not a root; the app-tool turn the person stops in his
+            # interactive client is his stop, whatever started it (AT14 follow-up).
+            b: {'filing': 'filed', 'turns_started': {'total': 1, 'by_vendor_trigger': {'openai:remote_ios': 1}, 'turns_unknown_origin': 0},
+                'turns_stopped': {'by_person': 1, 'other_stops': {}, 'turns_without_stop_signal': 0},
+                'agent_questions': {'client_tools': {'total': 0, 'by_vendor': {}, 'turns_without_question_signal': 0}, 'oa_receipts': 0},
                 'oa_runs': {**none, 'requested_delivered': 1, 'without_jo': 1,
                             'without_request': {'total': 1, 'by_workflow_kind': {'source-promotion': 1}}}},
-            None: {'filing': 'unfiled', 'turns_started': {'total': 0, 'by_vendor_trigger': {}},
-                   'turns_stopped': {'by_person': 0, 'other_stops': {}},
-                   'agent_questions': {'client_tools': {'total': 0, 'by_vendor': {}}, 'oa_receipts': 0},
+            None: {'filing': 'unfiled', 'turns_started': {'total': 0, 'by_vendor_trigger': {}, 'turns_unknown_origin': 0},
+                   'turns_stopped': {'by_person': 0, 'other_stops': {}, 'turns_without_stop_signal': 0},
+                   'agent_questions': {'client_tools': {'total': 0, 'by_vendor': {}, 'turns_without_question_signal': 0}, 'oa_receipts': 0},
                    'oa_runs': {**none, 'requested_delivered': 1, 'unknown': {'session_turns_unobserved': 1}}},
         })
         self.assertEqual(next(row for row in section['projects'] if row['project_id'] == b)['beside']['failed_checks'], 1)
         self.assertNotIn('seconds', section['cost'])  # repeat reads stay byte-identical
-        self.assertEqual(section['cost']['turn_rows_scanned'], 12)  # from run-a2's first receipt (12-09): the two 12-08 turns are outside
+        # The rows the turn statement visits: its window function numbers every stored turn, whatever the window (AT14 follow-up).
+        self.assertEqual(section['cost']['turn_rows_scanned'], 14)
         text = json.dumps(section)
         for private in (I_SENTINEL, SA, CB, REPO_A, 'project_alpha', 'run-a1'):
             self.assertNotIn(private, text)

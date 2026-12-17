@@ -594,9 +594,10 @@ def week(started=None, stopped=0, other_stops=None, client=None, oa_questions=0,
     client = client or {}
     runs = {"requested_delivered": 0, "without_jo": 0, "with_jo": 0, "without_jo_no_bound_session": 0, "unknown": {},
             "without_request": {"total": 0, "by_workflow_kind": {}}, **(runs or {})}
-    return {"turns_started": {"total": sum(started.values()), "by_vendor_trigger": started},
-            "turns_stopped": {"by_person": stopped, "other_stops": other_stops or {}},
-            "agent_questions": {"client_tools": {"total": sum(client.values()), "by_vendor": client}, "oa_receipts": oa_questions},
+    return {"turns_started": {"total": sum(started.values()), "by_vendor_trigger": started, "turns_unknown_origin": 0},
+            "turns_stopped": {"by_person": stopped, "other_stops": other_stops or {}, "turns_without_stop_signal": 0},
+            "agent_questions": {"client_tools": {"total": sum(client.values()), "by_vendor": client, "turns_without_question_signal": 0},
+                                "oa_receipts": oa_questions},
             "oa_runs": runs, "tokens": tokens, "cost": round(cost, 6), "verified_delivered": verified, "failed_checks": failed_checks}
 
 
@@ -644,7 +645,8 @@ class InteractionScopeTests(unittest.TestCase):
             b: {"2026-W50": week({"openai:composer": 1, "openai:queue": 1}, 1, client={"openai": 1},
                                  runs={"requested_delivered": 1, "without_jo": 1},
                                  tokens=4010 + 110 + 210, cost=claude_cost(4010) + codex_cost(100, 200), verified=1, failed_checks=1),
-                "2026-W51": week({"openai:remote_ios": 1}, 0, {"automated": 1},
+                # The app-tool turn the person stops in his interactive client is his stop, whatever started it.
+                "2026-W51": week({"openai:remote_ios": 1}, 1,
                                  runs={"without_request": {"total": 1, "by_workflow_kind": {"source-promotion": 1}}},
                                  tokens=3010 + 310 + 410 + 510, cost=claude_cost(3010) + codex_cost(300, 400, 500), verified=1)},
             None: {"2026-W50": week(),
@@ -721,6 +723,152 @@ class InteractionScopeTests(unittest.TestCase):
         self.assertEqual(sum(run["without_jo"] for run in totals), 0)
         self.assertEqual(sum(run["with_jo"] for run in totals), 1)  # the question receipt still shows the person
 
+
+
+def bare_interaction_store(base: Path) -> tuple[Path, Path, dict[str, object]]:
+    """An empty store layout with the interaction fixture's roots and registry; callers write sources and receipts."""
+    project = fixture.project_root(base)
+    state = base / "state"
+    state.mkdir(parents=True, mode=0o700)
+    (state / observatory.SALT_NAME).write_text(fixture.SALT + "\n", encoding="ascii")
+    roots = []
+    for root_id, vendor in (("wsl_claude", "anthropic"), ("wsl_codex", "openai")):
+        path = base / "sources" / root_id
+        path.mkdir(parents=True)
+        roots.append({"root_id": root_id, "vendor": vendor, "host_os": "wsl", "path": str(path), "backfill_timeout_seconds": 30, "incremental_timeout_seconds": 30})
+    (base / "receipts").mkdir()
+    config = {"schema_version": 2, "cache_root": str(state), "observatory": {
+        "enabled": True, "producer_id": "producer-fixture", "roots": roots,
+        "registry_paths": [{"path": REPO_A, "project_id": "fixture-repo-a"}, {"path": REPO_B, "project_id": "fixture-repo-b"}],
+        "receipt_roots": [{"root_id": "oa_outcomes", "producer": "obsidian-agent", "environment": "personal", "path": str(base / "receipts")}]}}
+    return project, state, config
+
+
+def collect_interaction(config: dict[str, object], project: Path, state: Path, now: dt.datetime) -> None:
+    with mock.patch.object(observatory, "utc_now", return_value=now), contextlib.redirect_stderr(io.StringIO()):
+        observatory.collect_observatory(config, project, {}, now)
+        observatory.finish_run(state, None, "success", "ok")
+
+
+def read_interaction(project: Path, state: Path, scope: dict[str, object], now: dt.datetime) -> dict[str, object]:
+    with contextlib.redirect_stderr(io.StringIO()):
+        return consumer.consumer_view(project, state, scope, now=now)
+
+
+class InteractionFollowUpTests(unittest.TestCase):
+    """AT14 follow-up on b5dbc447c7: an unknown is never a zero, and a closed span never changes after delivery."""
+
+    def test_turns_read_before_parser_4_leave_their_counts_unknown_and_their_runs_unknown(self) -> None:
+        from tests.test_signals import _codex_origin_v3
+
+        old_now, now = dt.datetime(2026, 12, 12, 12, tzinfo=dt.timezone.utc), dt.datetime(2026, 12, 17, 12, tzinfo=dt.timezone.utc)
+        sa, cb = "a0000000-0000-4000-8000-0000000000a9", "b0000000-0000-4000-8000-0000000000b9"
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            project, state, config = bare_interaction_store(base)
+            claude = base / "sources" / "wsl_claude" / "p" / f"{sa}.jsonl"
+            codex = base / "sources" / "wsl_codex" / "2026" / "12" / f"rollout-{cb}.jsonl"
+            fixture._write(claude, [
+                _c_prompt(sa, "a1", "2026-12-10T09:00:00Z", REPO_A), _c_answer(sa, "sa9-m1", "2026-12-10T09:00:05Z", REPO_A, 110, tool="AskUserQuestion"),
+                _c_stop(sa, "x1", "2026-12-10T09:01:00Z", REPO_A),
+                _c_prompt(sa, "a2", "2026-12-10T10:00:00Z", REPO_A), _c_answer(sa, "sa9-m2", "2026-12-10T10:00:05Z", REPO_A, 210)])
+            fixture._write(codex, _x_rollout(cb, REPO_B, [("b1", "2026-12-11T09:00:00Z", "composer", None, "request_user_input_async", True, 100),
+                                                          ("b2", "2026-12-11T10:00:00Z", "composer", None, None, False, 200)]))
+            fixture._write(base / "receipts" / "events.jsonl", [
+                receipt(1, "outcome.started", "run-x", "project_beta", session=cb, vendor="openai", at="2026-12-10T08:00:00Z", parent_intent_id="intent-x"),
+                receipt(2, "session.bound", "run-x", "project_beta", session=cb, vendor="openai", at="2026-12-10T08:00:00Z"),
+                owner_timing(3, "run-x", "2026-12-10T08:00:00Z", "2026-12-11T09:00:00Z")])
+            # Parser 3 as shipped: no trigger rule, stop records open turns, no question count and neither new column.
+            with mock.patch.object(signals, "PARSER_VERSION", 3), mock.patch.object(signals, "_codex_origin", _codex_origin_v3), \
+                    mock.patch.object(signals, "_claude_is_stop", lambda record: False), mock.patch.object(signals, "QUESTION_TOOLS", frozenset()):
+                collect_interaction(config, project, state, old_now)
+            connection = sqlite3.connect(state / observatory.STORE_NAME)
+            with connection:
+                connection.execute("ALTER TABLE signal_turns DROP COLUMN client_trigger")
+                connection.execute("ALTER TABLE signal_turns DROP COLUMN agent_questions")
+            connection.close()
+            claude.unlink()  # the provider deleted both transcripts: their rows keep the values parser 3 recorded
+            codex.unlink()
+            collect_interaction(config, project, state, now)
+            view = read_interaction(project, state, {"interaction": {"weeks": 1}, "weekly_account": True,
+                                                     "sessions": [["anthropic", sa], ["openai", cb]]}, now)
+        a, b = (row["project_id"] for row in view["sessions"])
+        cells = {row["project_id"]: next(cell for cell in row["weeks"] if cell["week"] == "2026-W50") for row in view["interaction"]["projects"]}
+        account = {row["project_id"]: row for row in view["economics"]["weekly_account"]["interaction"]["projects"]}
+        for source, rows in (("interaction", cells), ("weekly account", account)):
+            with self.subTest(read=source):
+                # Red on b5dbc447c7: each read 0, an observed zero, though no turn here could carry its signal.
+                self.assertEqual(rows[a]["agent_questions"]["client_tools"]["total"], None)
+                self.assertEqual(rows[a]["agent_questions"]["client_tools"]["turns_without_question_signal"], 3)
+                self.assertEqual((rows[a]["turns_stopped"]["by_person"], rows[a]["turns_stopped"]["turns_without_stop_signal"]), (None, 3))
+                self.assertEqual((rows[b]["turns_started"]["total"], rows[b]["turns_started"]["turns_unknown_origin"]), (None, 2))
+                # The bound thread was read only by parser 3: never without the person, unknown with its reason.
+                self.assertEqual({k: rows[b]["oa_runs"][k] for k in ("requested_delivered", "without_jo", "with_jo", "unknown")},
+                                 {"requested_delivered": 1, "without_jo": 0, "with_jo": 0, "unknown": {"session_not_read_in_full": 1}})
+
+    def test_the_persons_stop_in_his_own_session_that_a_run_names_is_his(self) -> None:
+        sj, xj = "a0000000-0000-4000-8000-0000000000d9", "b0000000-0000-4000-8000-0000000000d9"
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            project, state, config = bare_interaction_store(base)
+            fixture._write(base / "sources" / "wsl_claude" / "p" / f"{sj}.jsonl", [
+                _c_prompt(sj, "j1", "2026-12-15T09:00:00Z", REPO_A), _c_answer(sj, "sj9-m1", "2026-12-15T09:00:05Z", REPO_A, 110),
+                _c_stop(sj, "jx", "2026-12-15T09:01:00Z", REPO_A)])
+            fixture._write(base / "sources" / "wsl_codex" / "2026" / "12" / f"rollout-{xj}.jsonl",
+                           _x_rollout(xj, REPO_B, [("k1", "2026-12-15T10:00:00Z", "composer", None, None, True, 100)]))
+            rows = []
+            for seq, (run, session, vendor, project_id) in enumerate((("run-j", sj, "anthropic", "project_alpha"), ("run-k", xj, "openai", "project_beta"))):
+                rows += [receipt(3 * seq + 1, "outcome.started", run, project_id, session=session, vendor=vendor, at="2026-12-15T08:00:00Z",
+                                 parent_intent_id="intent-" + run),
+                         receipt(3 * seq + 2, "session.bound", run, project_id, session=session, vendor=vendor, at="2026-12-15T08:00:00Z"),
+                         owner_timing(3 * seq + 3, run, "2026-12-15T08:00:00Z", "2026-12-15T12:00:00Z")]
+            fixture._write(base / "receipts" / "events.jsonl", rows)
+            collect_interaction(config, project, state, I_NOW)
+            view = read_interaction(project, state, {"interaction": {"weeks": 0}, "sessions": [["anthropic", sj], ["openai", xj]]}, I_NOW)
+        cells = {row["project_id"]: row["weeks"][0] for row in view["interaction"]["projects"]}
+        for client, row in zip(("claude", "codex"), view["sessions"]):
+            cell = cells[row["project_id"]]
+            with self.subTest(client=client):
+                self.assertEqual((cell["turns_started"]["total"], cell["oa_runs"]["with_jo"]), (1, 1))
+                # Red on b5dbc447c7: oa_run, because an OA receipt names the session.
+                self.assertEqual((cell["turns_stopped"]["by_person"], cell["turns_stopped"]["other_stops"]), (1, {}))
+
+    def test_a_closed_week_run_does_not_change_after_its_delivery(self) -> None:
+        sj = "a0000000-0000-4000-8000-0000000000f9"
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            project, state, config = bare_interaction_store(base)
+            path = base / "sources" / "wsl_claude" / "p" / f"{sj}.jsonl"
+            fixture._write(path, [_c_prompt(sj, "j0", "2026-12-10T07:00:00Z", REPO_A), _c_answer(sj, "sj9-m0", "2026-12-10T07:00:05Z", REPO_A, 110)])
+            fixture._write(base / "receipts" / "events.jsonl", [
+                receipt(1, "outcome.started", "run-j", "project_alpha", session=sj, at="2026-12-10T08:00:00Z", parent_intent_id="intent-j"),
+                receipt(2, "session.bound", "run-j", "project_alpha", session=sj, at="2026-12-10T08:00:00Z"),
+                receipt(3, "question.opened", "run-j", "project_alpha", session=sj, at="2026-12-12T08:00:00Z", question_id="q-late"),
+                owner_timing(4, "run-j", "2026-12-10T08:00:00Z", "2026-12-10T09:00:00Z")])
+            first = dt.datetime(2026, 12, 15, 12, tzinfo=dt.timezone.utc)
+            collect_interaction(config, project, state, first)
+            runs = lambda view: next(cell["oa_runs"] for row in view["interaction"]["projects"] for cell in row["weeks"]  # noqa: E731
+                                     if cell["week"] == "2026-W50" and cell["oa_runs"]["requested_delivered"])
+            before = runs(read_interaction(project, state, {"interaction": {"weeks": 1}}, first))
+            with path.open("a", encoding="utf-8") as handle:  # the person keeps using his session after the delivery
+                for row in (_c_prompt(sj, "j1", "2026-12-16T10:00:00Z", REPO_A), _c_answer(sj, "sj9-m1", "2026-12-16T10:00:05Z", REPO_A, 120)):
+                    handle.write(json.dumps(row) + "\n")
+            later = dt.datetime(2026, 12, 17, 12, tzinfo=dt.timezone.utc)
+            collect_interaction(config, project, state, later)
+            after = runs(read_interaction(project, state, {"interaction": {"weeks": 1}}, later))
+        # A question opened after delivery never made it with_jo; red on b5dbc447c7: with_jo from the start.
+        self.assertEqual({k: before[k] for k in ("requested_delivered", "without_jo", "with_jo")}, {"requested_delivered": 1, "without_jo": 1, "with_jo": 0})
+        self.assertEqual(after, before)
+
+    def test_rows_scanned_counts_every_row_the_turn_statement_visits(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            project, state = interaction_store(Path(temporary))
+            view = read_interaction(project, state, {"interaction": {"weeks": 0}}, I_NOW)["interaction"]
+            connection = sqlite3.connect(state / observatory.STORE_NAME)
+            total = connection.execute("SELECT count(*) FROM signal_turns").fetchone()[0]
+            connection.close()
+        # Red on b5dbc447c7: only the rows after the window filter, while the window function numbers every stored turn.
+        self.assertEqual(view["cost"]["turn_rows_scanned"], total)
 
 if __name__ == "__main__":
     unittest.main()
