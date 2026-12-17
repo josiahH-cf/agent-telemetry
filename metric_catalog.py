@@ -1039,67 +1039,131 @@ RETIRED_METRICS: dict[str, tuple[str, str]] = {
     **dict.fromkeys(("scenario_attention_delta_hours", "scenario_attention_equivalent_hours", "scenario_opportunity_cost_usd"),
                     (_SCENARIO, _INTERACTION)),
 }
-# Rows that stay measured but are restated: (derivation sentence, caveat sentence). The last four are beyond the
-# feature's named list; their restricted values hold retired fields too.
+# Complete derivations for the remaining measures, with a caveat naming the retirement.
 RESTATED_METRICS: dict[str, tuple[str, str]] = {
     "weekly_attention_account": (
-        "Revision 2 of weekly-attention-account-v1: no project is grouped by investment_class; total_tokens sums the same "
-        "project rows, performance.total counts verified outcomes, rework.repairs counts recorded repairs and "
-        "interventions.by_origin counts operator commands by sender. classes, investment, delivery, performance.goal, "
-        "performance.maintenance, rework.needs_changes, rework.avoidable, effort.recorded_attention_seconds, "
-        "interventions.authenticated_human_intents and corrections read null and are listed under retired; effort.status is "
-        "retired. The interaction section carries the observed interaction. Adjustments are delivery-evidence then "
-        "pricing-coverage; rebalance-maintenance, classify-projects and producer-actor-origin are dropped.",
+        "Revision 2 of weekly-attention-account-v1 uses the latest seven closed UTC dates. Sum measured project tokens "
+        "including the Shared/Unassigned portion. Report verified outcome performance and recorded repair counts. "
+        "Count each intervention command by its recorded sender for outcomes in the last-receipt cohort. "
+        "The interaction section reports passive observations by project for the same dates. Suggest delivery-evidence "
+        "when delivery or repair evidence is missing, then pricing-coverage when there are unpriced tokens.",
         f"The investment classes, review verdicts, timer seconds and authenticated intents of revision 1 are retired; "
         f"{_INTERACTION}, {_BY_ORIGIN} and {_REPAIRS} replace them, and every key OA's weekly panel reads stays present."),
     "economics_investment_results": (
-        "In restricted reads recorded attention, mode seconds, human acceptance, review counts, human interventions and the "
-        "operator investment class read null and are listed under retired; the public page payload keeps its fields.",
+        "Use the latest closed inclusive UTC 7-, 30- or 90-day window, or all retained closed dates. Join usage by "
+        "projects.project_id and sum exact API-equivalent cost, with unpriced tokens reported separately. Count outcomes "
+        "once in the performance.date cohort for verified performance and in the last_at cohort for compatibility results. "
+        "An explicit registered mapping or full receipt revision matched to Git metadata gives exact project association. "
+        "One observed native-session project gives correlated association. Conflicting projects are shared and missing "
+        "association is unattributed. Count code changes once by change_id. The page ranks six projects by cost then stable "
+        "code, with exact Other and Shared/Unassigned totals.",
         f"Recorded attention ({_TIMER}), human acceptance ({_VERDICT}) and investment classes are retired; {_INTERACTION} "
         "replaces them. The page no longer shows recorded attention."),
     "economics_period_change": (
-        "In restricted reads the recorded_attention_hours and human_accepted changes read null and are listed under retired.",
+        "Subtract the immediately preceding equal-length closed UTC window from the selected closed UTC window for each "
+        "reported investment or result field. Both values must be observed and both windows must fall within that evidence "
+        "family's coverage. Healthy capture qualifies values. When covered dates have partial capture, values is null and "
+        "observed_values shows the change in retained observations. All-time has no previous window. Context and goals do "
+        "not change the measurements.",
         f"Changes in recorded attention ({_TIMER}) and human acceptance ({_VERDICT}) are retired; {_INTERACTION} replaces them."),
+    "economics_project_context": (
+        "Select each registered project's latest eligible context from the latest revision of each entry. Eligibility "
+        "requires effective_at on or before the period end and recorded_at on or before as_of. Retain the revision and "
+        "evaluate explicit targets where the named outcome metric is observed. If verified deliveries fall short of the "
+        "target and some deliveries are unknown, the assessment is unresolved. Later context cannot replace the first archived "
+        "report for a closed date.",
+        f"Investment class and human-acceptance goal results ({_VERDICT}) are retired; {_INTERACTION} reports passive involvement."),
     "feedback_result_stages": (
-        "In restricted reads the accepted, needs_changes and benefit facts, the reviewed, unanswered, accepted, needs_changes, "
-        "explicit_benefit, delivered_unanswered, feedback and corrections totals, verdict history and the project-scope review "
-        "counts read null and are listed under retired; produced, delivered, verified and used stay.",
+        "Use the request_lineage population at the same cutoff, bounds and filters. Production comes from result.produced "
+        "receipts, with failed-only production identified separately. Identify the version by result_version or full "
+        "commit. Delivery uses linked owner task timing or exact single-attempt OA Run proof. Report each outcome as "
+        "verified, repaired, failed, stopped or unknown with its reason. Use the strongest outcome state for the request. "
+        "A verified repair preserves evidence of the original failure. Verification uses the latest check.result for "
+        "each outcome and is passed when one outcome's latest check passes. Use takes the latest observed_use per use_id "
+        "or event and counts known use separately. Each stage partitions eligible requests by state, including unknowns.",
         f"Acceptance and needs-changes ({_VERDICT}), benefit ({_BENEFIT}) and corrections ({_COMMAND}) are retired; "
         f"{_INTERACTION} and {_REPAIRS} replace them."),
     "feedback_cross_project_links": (
-        "In restricted reads attested benefit reads null and is listed under retired; links and enablement stay.",
+        "Use eligible AT02 receiving requests at the same bounds, filters and as_of. An upstream result may come from an "
+        "earlier request. Deduplicate valid references by producer, upstream outcome, version and receiving request. "
+        "Verify when both outcomes resolve to distinct exact or correlated projects, the referenced version was produced "
+        "by the use and receiving delivery and remains current at use, the reference carries a use_id with observed use, "
+        "and the receiving request is delivered or repaired by as_of. Use evidence on other receipts stays with the "
+        "request's own result. The first failure gives one reason. Rejected reasons are self_link, downstream_failed, "
+        "declared_not_used, unsupported_attribution, same_project, upstream_failed, reversed_order, stale_version and "
+        "cyclic_link. Detect cycles over all claims visible by as_of across windows and filters. Possible reasons are "
+        "unresolved_upstream, missing_upstream_version, upstream_version_not_produced, missing_use_id, use_unknown and "
+        "receiving_not_verified. Report references after as_of separately and exclude them from joins. Until an eligible "
+        "producer emits upstream_outcome_id by as_of, link and enablement counts are null with reference_fields_not_emitted.",
         f"Attested benefit ({_BENEFIT}) is retired; {_INTERACTION} replaces it."),
     "feedback_matched_comparison": (
-        "The accepted, needs_changes, review_coverage, attention_coverage, manual_touches, corrections and rework metrics, the "
-        "review coverage gate and the attention coverage read null and are listed under retired; repairs replaces rework, and "
-        "no finding is derived from a retired metric or gate.",
+        "Comparison rules version 4. Match AT02 requests across the same number of complete local dates before and after "
+        "the transition day (default 28 each), with one cutoff, time zone and set of filters. Exclude partial current-day "
+        "requests and requests whose horizon extends beyond as_of. Requests with no kept outcome first seen by their "
+        "horizon are excluded as no_outcome_by_horizon before classification. Classify the changed and held-constant "
+        "dimensions at anchor plus the follow-up horizon (default 72 hours). Exclude unknown, multiple, other-side or "
+        "other values of the changed dimension. Hold project, workflow family, originating system, provider, client, "
+        "workload class, requested model and effort, and workflow definition constant except the changed dimension. "
+        "A dimension with a declared value in the eligible pool is supported. Unknown or multiple values in a supported "
+        "dimension and strata without both sides are unmatched. A request's outcomes follow AT02 lineage as of as_of, "
+        "so a later contradictory start can change membership in an unpinned read. Use outcomes first seen by the horizon. "
+        "An outcome first seen after it never decides delivery or any other fact. Classify delivery from link, attempt "
+        "and boundary receipts timed by the horizon. One-way rule: an absent link, boundary or delivery receipt becomes "
+        "not_by_horizon only if the outcome has a terminal report by as_of. Qualifying reports use the outcome's exact "
+        "OA Run proof or a clean task group with a start, end and terminal state naming that outcome alone. A report "
+        "survives later conflicting receipts. A group that never had a clean single-outcome terminal state supplies no "
+        "report, so a task group naming two outcomes is a report for neither. A conflicting_link, ambiguous_attempts or "
+        "invalid_boundary timed by the horizon stays unknown. For the delivery evidence of a request's own outcomes, "
+        "the only change a receipt timed after the horizon can make is unknown to not_by_horizon, never back. "
+        "Receipts timed after as_of never change a pinned read. Report verified results, verified given delivery evidence, "
+        "repairs, known use, verified downstream use and coverage alongside the elapsed distributions. Each stratum is weighted by its share of "
+        "both sides' matched requests. Per metric renormalize over strata with positive denominators on both sides. "
+        "Report rate changes in percentage points with normal intervals (z 1.96, Agresti-Coull variance at the boundary). "
+        "An established change requires a comparable claim, an interval excluding zero and at least two requests per "
+        "side in every contributing stratum. A zero-variance count stratum prevents an established claim. Withhold claims "
+        "for insufficient comparisons, empty denominators, required evidence absent on both sides or a coverage change "
+        "over ten percentage points. Fewer than ten matched requests on a side is descriptive. The comparison key binds "
+        "the request, definitions, metric versions and windows.",
         f"Review verdicts, {_TIMER} and human-authenticated commands are retired; {_REPAIRS}, {_BY_ORIGIN} and {_INTERACTION} "
         "replace them. A comparison_key from an earlier version does not match."),
     "successor_effort_and_repairs": (
-        "In restricted reads human_interventions, authenticated_human_intents, human acceptance and review counts read null and "
-        "are listed under retired; interventions_by_origin carries the same commands by sender.",
+        "Group restricted outcomes by kind and workflow identity. Count exact exclusively linked native-session cost "
+        "once. Shared or missing attribution is null. Count distinct repair references and tool-call digests. "
+        "Count recorded operator commands by sender in interventions_by_origin. Elapsed time is first to last receipt "
+        "and waiting is the union of closed wait intervals.",
         f"human_interventions called every command human and is retired with human acceptance ({_VERDICT}); {_BY_ORIGIN} and "
         f"{_INTERACTION} replace them."),
     "economics_effort_results": (
-        "In restricted reads human interventions read null and are listed under retired; public outcome rows keep them.",
+        "Within the last-receipt cohort count distinct attempt_id values per outcome, falling back to distinct session.bound "
+        "events. Count recorded repair references once. Report zero only where complete refinement capture establishes "
+        "observation and keep unavailable counts null. Sum known measurements with their observed and complete "
+        "denominators. Sum recorded passed and failed checks. Sum outcome elapsed spans from first to last receipt "
+        "and use the union of closed wait intervals for each outcome's waiting seconds.",
         f"human_interventions called every command human and is retired; {_BY_ORIGIN} replaces it."),
     "feature_attempt_history": (
-        "In restricted reads each result's acceptance, review verdict, acceptance basis and authenticated human intents read "
-        "null and are listed under retired; interventions_by_origin stays.",
+        "Select outcomes by producer feature_id and milestone_outcome_id lineage. Group receipts by explicit attempt_id "
+        "and order by first receipt. Receipts without an attempt id form an unidentified attempt. Compare model, effort, "
+        "workflow, policy revision and scope revision on consecutive identified attempts. An exclusive native session "
+        "counts for its feature. Sessions spanning features or milestone orchestration are shared_across_features. "
+        "Sessions also owned outside the milestone are shared_outside_milestone with unsplit dollars. Milestone tokens "
+        "combine feature_exclusive and shared_across_features. Report results, repairs, checks and commands by sender.",
         f"Acceptance ({_VERDICT}) and authenticated intents ({_COMMAND}) are retired; {_INTERACTION} and {_BY_ORIGIN} replace them."),
     "effort_experiment_comparison": (
-        "In restricted reads review verdicts and their basis read null and are listed under retired; the decision rule never "
-        "used them.",
+        "Use feature history to assign a feature to the arm matched by all of its settings-bearing attempts. Mixed and "
+        "unassigned features are excluded. Within each arm report delivered features, exclusive tokens and API-equivalent "
+        "dollars per delivered feature, attempts, repairs and failed checks. The decision rule requires both arms to "
+        "reach min_delivered_per_arm. It favors the candidate if its exclusive tokens per delivered feature drop by at "
+        "least min_token_drop and its attempts plus repairs per feature do not increase.",
         f"Review verdicts ({_VERDICT}) are retired; {_INTERACTION} replaces them."),
 }
 
 
-def _raised_version(derivation: str) -> str:
-    """Raise a leading 'Version N.' by one; a derivation without one was version 1 and becomes 'Version 2.'."""
+def _raised_version(derivation: str, restatement: str | None = None) -> str:
+    """Advance the derivation version, retaining its text unless a restatement replaces it."""
     match = re.match(r"Version (\d+)\. ", derivation)
-    if match is None:
-        return f"Version 2. {derivation}"
-    return f"Version {int(match.group(1)) + 1}. {derivation[match.end():]}"
+    previous = int(match.group(1)) if match else 1
+    text = derivation[match.end():] if match else derivation
+    return f"Version {previous + 1}. {restatement if restatement is not None else text}"
 
 
 def _retire_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -1114,7 +1178,7 @@ def _retire_row(row: dict[str, Any]) -> dict[str, Any]:
                 "surface": "machine-only"}
     if metric_id in RESTATED_METRICS:
         derivation, caveat = RESTATED_METRICS[metric_id]
-        return {**row, "derivation": f"{_raised_version(row['derivation'])} {derivation}",
+        return {**row, "derivation": _raised_version(row["derivation"], derivation),
                 "caveats": f"{row['caveats']} Restated {RETIRED_ON} ({RETIRED_REASON}): {caveat}"}
     return row
 

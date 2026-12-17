@@ -1538,12 +1538,13 @@ Quality groups and every accounting measure block add `requests`:
 ```
 
 The split uses the AT02 lineage at the read's `as_of`. `with_request` counts
-outcomes that belong to a recorded original request; `without_request` counts
-those that reach none. Neither is ever read as automated, scheduled or manual.
+outcomes that belong to a recorded original request. `without_request` counts
+outcomes with reason `no_request_link` or `linked_outcome_without_request`.
 `by_workflow_kind` is the `workflow_kind` OA declared on the outcome's receipts:
-one value, `multiple` or `not_declared`. `unresolved` counts an outcome id that
-more than one producer holds. `request_split_basis` states the rule. The split
-reuses the memoized receipt pass, so it adds no store query.
+one value, `multiple` or `not_declared`. `unresolved` counts contradictory,
+unresolved or cyclic links, an outcome id more than one producer holds, and
+outcomes with no receipt by the cutoff. `request_split_basis` states the rule.
+The split reuses the read's memoized receipts.
 
 ### Versions
 

@@ -488,16 +488,17 @@ def _quality(items, split=None):
 
 # AT15: OA outcomes split by recorded request (AT02 lineage), with the workflow kind OA declared. Never inferred.
 REQUEST_SPLIT_BASIS = ('requests: each outcome by AT02 request lineage at the read\'s as_of. with_request: it belongs to a recorded '
-                       'original request; without_request: it reaches none, which is never read as automated, scheduled or manual. '
+                       'original request; without_request: AT02 reports no_request_link or linked_outcome_without_request. '
                        'by_workflow_kind is the workflow_kind OA declared on the outcome\'s receipts (one value), multiple, or not_declared. '
-                       'unresolved: the outcome id is held by more than one producer or has no receipt at as_of.')
+                       'unresolved: AT02 reports contradictory_request, unresolved_link or cyclic_link, the outcome id is held by more '
+                       'than one producer, or no receipt exists at as_of.')
 
 
 def _request_split(connection, as_of):
     """AT15: outcome id -> (with_request or without_request, declared workflow kind) from this read's AT02 lineage at ``as_of``.
 
-    Memoized per cutoff over the shared receipt pass, so it adds no store query. An outcome id that several producers hold is left
-    out (unresolved): the outcome items merge producers by id, and the split never picks one.
+    Memoized per cutoff over the shared receipt pass, so it adds no store query.
+    Missing associations caused by a lineage gap or overlapping producers count as unresolved.
     """
     def build():
         found, decided = lineage(connection, as_of)
@@ -508,9 +509,12 @@ def _request_split(connection, as_of):
         for oid, keys in owners.items():
             if len(keys) != 1:
                 continue
+            request, reason = decided[keys[0]]
+            if request is None and reason not in ('no_request_link', 'linked_outcome_without_request'):
+                continue
             kinds = found[keys[0]]['workflow_kinds']
             kind = next(iter(kinds)) if len(kinds) == 1 else WORKFLOW_MULTIPLE if kinds else 'not_declared'
-            split[oid] = ('with_request' if decided.get(keys[0], (None, None))[0] is not None else 'without_request', kind)
+            split[oid] = ('with_request' if request is not None else 'without_request', kind)
         return split
     return read_memo(connection, ('request_split', as_of), build)
 

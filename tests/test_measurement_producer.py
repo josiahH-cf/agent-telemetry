@@ -824,11 +824,13 @@ class FeedbackRequestTests(FeedbackCase):
 
         catalog = {row["metric_id"]: row for row in metric_catalog.catalog_rows()}
         view = self.read()
+        versions = dict.fromkeys(view["metric_ids"].values(), 1)
+        versions["feedback_linked_original_requests"] = 2
         for metric_id in view["metric_ids"].values():
             row = catalog[metric_id]
             self.assertEqual(row["surface"], "machine-only")
-            self.assertTrue(row["unit"] and row["sources"] and row["derivation"].startswith("Version 1.") and row["caveats"])
-        self.assertEqual(view["metric_versions"], {metric_id: 1 for metric_id in view["metric_ids"].values()})
+            self.assertTrue(row["unit"] and row["sources"] and row["derivation"].startswith(f"Version {versions[metric_id]}.") and row["caveats"])
+        self.assertEqual(view["metric_versions"], versions)
 
     def test_a_filter_value_first_seen_after_as_of_is_refused_before_and_after_it_arrives(self) -> None:
         as_of = self.window_end - dt.timedelta(hours=1)
@@ -4490,9 +4492,9 @@ def at15_rows() -> list[dict]:
     ]
 
 
-def at15_store(base: Path) -> Path:
+def at15_store(base: Path, extra_rows: tuple[dict, ...] = ()) -> Path:
     """Collected through the real paths into isolated state, plus one stopped timer interval and one investment class."""
-    config = at06_store(base, research_rows() + implementation_rows() + at07_rows() + at15_rows(),
+    config = at06_store(base, research_rows() + implementation_rows() + at07_rows() + at15_rows() + list(extra_rows),
                         sessions={**AT06_SESSIONS, **AT07_SESSIONS, AT15_SESSION: [(AT15_DAY + "06:20:00Z", 50)]})
     state = state_of(config)
     start = dt.datetime(2026, 9, 15, 6, 10, tzinfo=UTC)
@@ -4627,6 +4629,30 @@ class ManualInputRetirementTests(unittest.TestCase):
         self.assertEqual(sum(g["requests"]["with_request"]["total"] + g["requests"]["without_request"]["total"]
                              + g["requests"]["unresolved"] for g in groups), self.view["quality"]["outcomes_total"])
         self.assertNotIn("automat", json.dumps({"q": groups, "a": period}))
+
+    def test_request_split_counts_contradictory_and_unresolved_links_separately(self) -> None:
+        links = (
+            ("contradictory-run", {"parent_intent_id": "intent-one"}),
+            ("contradictory-run", {"parent_intent_id": "intent-two"}),
+            ("unresolved-run", {"repair_of": "absent-run"}),
+        )
+        receipts = tuple(
+            accounting_receipt(seq, "outcome.started", outcome, "project_impl", session=None,
+                               at=AT15_DAY + f"03:{seq - 60:02d}:00Z", workflow_kind="implementation", **evidence)
+            for seq, (outcome, evidence) in enumerate(links, 60)
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            state = at15_store(Path(temporary), receipts)
+            view = consumer.consumer_view(PROJECT_ROOT, state, AT15_SCOPE, now=AT15_NOW)
+        reasons = view["feedback"]["request_lineage"]["outcomes_without_request"]["by_reason"]
+        self.assertEqual((reasons["contradictory_request"], reasons["unresolved_link"]), (1, 1))
+        before = self.view["accounting"]["totals"]["outcomes"]["lifetime"]["requests"]
+        split = view["accounting"]["totals"]["outcomes"]["lifetime"]["requests"]
+        self.assertEqual(split, {**before, "unresolved": before["unresolved"] + 2})
+        for bucket in ("with_request", "without_request", "unresolved"):
+            def count(groups: list[dict]) -> int:
+                return sum(group["requests"][bucket] if bucket == "unresolved" else group["requests"][bucket]["total"] for group in groups)
+            self.assertEqual(count(view["quality"]["groups"]), count(self.view["quality"]["groups"]) + (2 if bucket == "unresolved" else 0))
 
     def test_economics_retires_attention_acceptance_and_classification(self) -> None:
         economics_view = self.view["economics"]

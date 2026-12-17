@@ -978,10 +978,10 @@ and scenario rows the page no longer renders are `machine-only`.
 `weekly_attention_account`, `economics_investment_results`,
 `economics_period_change`, `feedback_result_stages`,
 `feedback_cross_project_links` and `feedback_matched_comparison` are restated at
-raised versions. So are `successor_effort_and_repairs`,
-`economics_effort_results`, `feature_attempt_history` and
-`effort_experiment_comparison`, because their restricted values hold retired
-fields too.
+raised versions. `successor_effort_and_repairs`, `economics_effort_results`,
+`economics_project_context`, `feature_attempt_history` and
+`effort_experiment_comparison` also have raised versions for the retired fields
+in their restricted reads.
 
 ### Preservation, gaps and rollback
 
