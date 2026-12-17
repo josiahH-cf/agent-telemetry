@@ -95,7 +95,12 @@ project as AT13 files it (unfiled sessions in their own row) and per UTC ISO wee
   the week (AT05), split `with_jo` (a question, or a human turn in a bound
   session, between the run's first receipt and its verified delivery, so a closed
   week never changes later) and `without_jo`, which needs every bound session
-  read in full by parser 4 and no turn of unknown origin in that interval.
+  read in full by parser 4 and no turn of unknown origin in that interval. A
+  file is read in full only by the collector's own backlog test: it is not a
+  signal candidate (it has a signal row, the current parser read it, and its
+  size and mtime equal the usage scan's), its status is ok and its cursor reached
+  its size; a file the provider deleted only when the cursor reached the size the
+  usage scan last recorded. A grown file waiting in the backlog is not.
   Otherwise the run is `unknown` with its reason (`session_turns_unobserved`,
   `session_not_read_in_full` or `turn_origin_unknown`). Outcomes without a
   request are counted apart by declared workflow kind.

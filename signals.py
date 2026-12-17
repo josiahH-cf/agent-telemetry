@@ -1182,11 +1182,21 @@ def _blank_cell() -> dict[str, Any]:
             "unknown_origin_roots": 0, "no_stop_signal": 0, "no_question_signal": 0}
 
 
-# Rows of signal_files whose turns parser 4 read in full: a deleted file keeps the version that read it.
-def _read_in_full(parser_version: Any, status: Any, cursor: Any, size: Any) -> bool:
-    if int(parser_version or 0) < TRIGGER_PARSER_VERSION:
+def _read_in_full(parser_version: Any, status: Any, cursor: Any, size: Any, mtime: Any,
+                  usage_present: Any, usage_size: Any, usage_mtime: Any) -> bool:
+    """Whether the signal pass has read one transcript in full, by the collector's own backlog test (``collect``).
+
+    A present file is read in full only when it is not a signal candidate there (it has a signal row, the current parser
+    read it, and its size and mtime equal the usage scan's source_files row), its status is ok and its cursor reached its
+    size. A file the provider deleted (source_missing) is read in full only when the current parser's cursor reached the
+    size the usage scan last recorded for it. A grown file waiting in the backlog is never read in full.
+    """
+    if not usage_present or int(parser_version or 0) < TRIGGER_PARSER_VERSION:
         return False
-    return status == "source_missing" or (status == "ok" and int(cursor or 0) >= int(size or 0))
+    if status == "source_missing":
+        return int(cursor or 0) >= int(usage_size or 0)
+    candidate = int(parser_version or 0) != PARSER_VERSION or size != usage_size or mtime != usage_mtime
+    return not candidate and status == "ok" and int(cursor or 0) >= int(size or 0)
 
 
 def _known(count: int, unknown: int, available: bool = True) -> int | None:
@@ -1293,12 +1303,13 @@ def interaction_view(connection: sqlite3.Connection, request: Any, now: dt.datet
             if questions_recorded and turn.get("agent_questions"):
                 cell["client_questions"][vendor] += int(turn["agent_questions"])
         scanned = visited if visited is not None else connection.execute("SELECT count(*) FROM signal_turns").fetchone()[0]
-    # A bound session's turns: never read, read but not in full by parser 4 (an older parser, a backlog or a partial read),
-    # or read in full. One keyed search per bound session.
+    # A bound session's turns: never read, read but not in full by parser 4 (an older parser, a file waiting in the signal
+    # backlog or a partial read), or read in full. One keyed search per bound session.
     session_reads: dict[tuple[str, str], str] = {}
     for session in needed:
         files = connection.execute(
-            "SELECT f.parser_version, f.status, f.cursor_offset, f.size_bytes FROM signal_sessions s JOIN signal_files f ON f.file_id=s.file_id "
+            "SELECT f.parser_version, f.status, f.cursor_offset, f.size_bytes, f.mtime_ns, u.file_id IS NOT NULL, u.size_bytes, u.mtime_ns "
+            "FROM signal_sessions s JOIN signal_files f ON f.file_id=s.file_id LEFT JOIN source_files u ON u.file_id=f.file_id "
             "WHERE s.session_id=? AND s.vendor=?", (session[1], session[0])).fetchall() if has("signal_sessions") and turns_collected else []
         session_reads[session] = ("unobserved" if not files else "full" if all(_read_in_full(*row) for row in files) else "not_in_full")
 

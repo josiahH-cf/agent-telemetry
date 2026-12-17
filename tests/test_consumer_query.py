@@ -870,5 +870,29 @@ class InteractionFollowUpTests(unittest.TestCase):
         # Red on b5dbc447c7: only the rows after the window filter, while the window function numbers every stored turn.
         self.assertEqual(view["cost"]["turn_rows_scanned"], total)
 
+    def test_a_bound_session_waiting_in_the_signal_backlog_is_not_read_in_full(self) -> None:
+        sj = "a0000000-0000-4000-8000-0000000000b9"
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            project, state, config = bare_interaction_store(base)
+            path = base / "sources" / "wsl_claude" / "p" / f"{sj}.jsonl"
+            fixture._write(path, [_c_prompt(sj, "j0", "2026-12-15T07:00:00Z", REPO_A), _c_answer(sj, "sj9-b0", "2026-12-15T07:00:05Z", REPO_A, 110)])
+            fixture._write(base / "receipts" / "events.jsonl", [
+                receipt(1, "outcome.started", "run-j", "project_alpha", session=sj, at="2026-12-15T08:00:00Z", parent_intent_id="intent-j"),
+                receipt(2, "session.bound", "run-j", "project_alpha", session=sj, at="2026-12-15T08:00:00Z"),
+                owner_timing(3, "run-j", "2026-12-15T08:00:00Z", "2026-12-15T11:00:00Z")])
+            collect_interaction(config, project, state, dt.datetime(2026, 12, 15, 8, 30, tzinfo=dt.timezone.utc))  # read in full
+            with path.open("a", encoding="utf-8") as handle:  # the person's prompt inside the run, in a tail not yet read
+                for row in (_c_prompt(sj, "j1", "2026-12-15T09:00:00Z", REPO_A), _c_answer(sj, "sj9-b1", "2026-12-15T09:00:05Z", REPO_A, 120)):
+                    handle.write(json.dumps(row) + "\n")
+            config["observatory"]["signals"] = {"budget_seconds": 1e-9}  # type: ignore[index]  # the signal pass defers every file
+            now = dt.datetime(2026, 12, 15, 12, tzinfo=dt.timezone.utc)
+            collect_interaction(config, project, state, now)
+            view = read_interaction(project, state, {"interaction": {"weeks": 0}}, now)["interaction"]
+        runs = [cell["oa_runs"] for row in view["projects"] for cell in row["weeks"] if cell["oa_runs"]["requested_delivered"]]
+        # Red on 8b844c8231: the grown file still read as read in full, so the run read without_jo.
+        self.assertEqual([{k: run[k] for k in ("without_jo", "with_jo", "unknown")} for run in runs],
+                         [{"without_jo": 0, "with_jo": 0, "unknown": {"session_not_read_in_full": 1}}])
+
 if __name__ == "__main__":
     unittest.main()
