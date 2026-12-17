@@ -289,6 +289,7 @@ CREATE TABLE IF NOT EXISTS registered_origins (
   canonical_path TEXT NOT NULL,
   origin_digest TEXT NOT NULL,
   first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT,
   PRIMARY KEY (canonical_path, origin_digest)
 );
 CREATE TABLE IF NOT EXISTS automatic_projects (
@@ -328,6 +329,9 @@ def ensure_schema_statements(connection: sqlite3.Connection, script: str) -> Non
 
 def ensure_filing_schema(connection: sqlite3.Connection) -> None:
     ensure_schema_statements(connection, FILING_SCHEMA)
+    columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(registered_origins)")}
+    if "last_seen_at" not in columns:  # additive: a store made before current origins were tracked
+        connection.execute("ALTER TABLE registered_origins ADD COLUMN last_seen_at TEXT")
 
 
 def normalize_origin(url: Any) -> str | None:
@@ -444,14 +448,37 @@ def _pointer_target(folder: Path, dotgit: Path) -> tuple[Path, Path | None] | No
         return None
 
 
+def _git_directory_state(dotgit: Path) -> str:
+    """``repository``, ``not_a_repository`` (readable, but without git's valid HEAD, objects and refs) or ``unreadable``."""
+    try:
+        head = os.stat(dotgit / "HEAD")
+        objects = os.stat(dotgit / "objects")
+        refs = os.stat(dotgit / "refs")
+    except (FileNotFoundError, NotADirectoryError):
+        return "not_a_repository"
+    except OSError:
+        return "unreadable"
+    if not (stat.S_ISREG(head.st_mode) and stat.S_ISDIR(objects.st_mode) and stat.S_ISDIR(refs.st_mode)):
+        return "not_a_repository"
+    text = _read_small_text(dotgit / "HEAD", 4096)
+    if text is None:
+        return "unreadable"
+    value = text.strip()
+    if value.startswith("ref:") and value[4:].strip().startswith("refs/") or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value):
+        return "repository"
+    return "not_a_repository"
+
+
 def probe_repository(canonical: str, salt: str) -> tuple[dict[str, Any] | None, str | None]:
     """Find a folder's repository during collection only, by reading git's own pointer files.
 
     Returns (link, issue). A link names the repository's main folder, its salted origin digest
-    and whether a worktree pointer was followed. The search stops at the first ``.git`` entry, as
-    git's does: an entry that cannot be read means no repository (reported), never an enclosing
-    one. An unreadable origin is skipped and reported; no folder name, scratch folder or hash ever
-    names a repository.
+    and whether a worktree pointer was followed. Walking up from the folder, a readable ``.git``
+    folder that is not a repository (no valid HEAD, objects and refs) is skipped, as git skips it.
+    The search stops at an invalid or unreadable ``.git`` file and at a ``.git`` folder that cannot
+    be read: the folder then has no repository and reports worktree_unreadable, never an enclosing
+    repository. An unreadable origin is skipped and reported; no folder name, scratch folder or hash
+    ever names a repository.
     """
     try:
         folder = Path(canonical)
@@ -469,16 +496,16 @@ def probe_repository(canonical: str, salt: str) -> tuple[dict[str, Any] | None, 
             continue
         except OSError:
             return None, LINK_ISSUE  # whether this folder has a .git entry cannot be known
-        # Like git, the search stops at the first .git entry: if that entry cannot be read the folder has no
-        # repository, never an enclosing one.
         try:
             is_dir, is_file = dotgit.is_dir(), dotgit.is_file()
-            has_head = is_dir and (dotgit / "HEAD").is_file()
         except OSError:
             return None, LINK_ISSUE
         if is_dir:
-            if not has_head:
-                return None, LINK_ISSUE
+            state = _git_directory_state(dotgit)
+            if state == "not_a_repository":
+                continue  # as git does: a readable .git folder that is not a repository is skipped
+            if state == "unreadable":
+                return None, LINK_ISSUE  # cannot be read: reported, never an enclosing repository guessed
             origin, unreadable = _origin_of(dotgit, salt)
             repository = canonicalize_path(str(directory))
             return ({"repository_path": repository, "origin_digest": origin, "via": "repository"} if repository else None), \
@@ -542,6 +569,8 @@ def repository_project(link: dict[str, Any], registry: dict[str, Any]) -> dict[s
     hit = _rule_match(repository, registry)
     if hit:
         return {**hit, "resolution": "worktree" if worktree else "automatic"}
+    # Match order: each registry entry's current origin, then automatic registrations, and only then an entry's
+    # earlier origins, so an origin a registered checkout no longer has never outranks a current match.
     origin = link.get("origin_digest")
     registered = (registry.get("origins") or {}).get(origin) if origin else None
     if registered:
@@ -551,6 +580,9 @@ def repository_project(link: dict[str, Any], registry: dict[str, Any]) -> dict[s
     if code:
         return {"project_id": code, "public_label": None, "category": "project",
                 "resolution": "worktree" if worktree else "automatic"}
+    earlier = (registry.get("earlier_origins") or {}).get(origin) if origin else None
+    if earlier:
+        return {**earlier, "resolution": "worktree" if worktree else "clone_origin"}
     return None
 
 
@@ -625,53 +657,78 @@ def _filing_store(connection: sqlite3.Connection) -> dict[str, Any]:
     links: dict[str, dict[str, Any]] = {}
     automatic: dict[str, str] = {}
     origins: dict[str, dict[str, Any]] = {}
+    earlier: dict[str, dict[str, Any]] = {}
     if has_table(connection, "folder_links"):
         for row in connection.execute("SELECT canonical_path, repository_path, origin_digest, via FROM folder_links"):
             links[str(row[0]).casefold()] = {"repository_path": row[1], "origin_digest": row[2], "via": row[3]}
     if has_table(connection, "automatic_project_keys"):
         automatic = {str(row[0]): str(row[1]) for row in connection.execute("SELECT match_key, project_code FROM automatic_project_keys")}
-    row = connection.execute("SELECT value FROM meta WHERE key='filing_registered_origins'").fetchone() if has_table(connection, "meta") else None
-    if row:
+    def stored_origins(key: str) -> dict[str, dict[str, Any]]:
+        row = connection.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone() if has_table(connection, "meta") else None
         with contextlib.suppress(TypeError, ValueError):
-            stored = json.loads(row[0])
-            origins = {str(k): dict(v) for k, v in stored.items() if isinstance(v, dict)} if isinstance(stored, dict) else {}
-    return {"links": links, "automatic": automatic, "origins": origins}
+            stored = json.loads(row[0]) if row else None
+            return {str(k): dict(v) for k, v in stored.items() if isinstance(v, dict)} if isinstance(stored, dict) else {}
+        return {}
+
+    origins = stored_origins("filing_registered_origins")  # each registry entry's current origin
+    earlier = stored_origins("filing_earlier_origins")
+    return {"links": links, "automatic": automatic, "origins": origins, "earlier_origins": earlier}
 
 
 def _registered_origins(connection: sqlite3.Connection, registry: dict[str, Any], links: dict[str, dict[str, Any]],
-                        salt: str, observed_at: str) -> dict[str, dict[str, Any]]:
-    """Origin digest -> registered project, from each registry path that is itself a repository.
+                        salt: str, observed_at: str) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """(current, earlier): origin digest -> registered project, from each registry path that is itself a repository.
 
-    A registry folder's link is recorded when first observed, like a session folder's, and every origin
-    the folder is read with is added beside it (``registered_origins``), never replacing an earlier one.
-    A clone matches any origin recorded for the entry, so it keeps filing after the registered checkout
-    gains or changes its origin, moves, is deleted or cannot be read.
+    A registry folder's link is recorded when first observed, like a session folder's, and every origin the folder
+    is read with is kept (``registered_origins``, copied through --rebuild) with when it was last read. Its current
+    origin is the one read this run, or the most recently read one when the folder cannot be read now; the others
+    are earlier origins, which match only after automatic registrations, so a clone stays filed after an origin
+    changes while an origin the checkout no longer has never outranks a current match. Entries keep registry order.
     """
-    recorded: dict[str, list[str]] = {}
-    for path, digest in connection.execute("SELECT canonical_path, origin_digest FROM registered_origins ORDER BY first_seen_at, origin_digest"):
-        recorded.setdefault(str(path).casefold(), []).append(str(digest))
-    origins: dict[str, dict[str, Any]] = {}
+    recorded: dict[str, list[tuple[str, str]]] = {}
+    for path, digest, first, last in connection.execute(
+            "SELECT canonical_path, origin_digest, first_seen_at, last_seen_at FROM registered_origins"):
+        recorded.setdefault(str(path).casefold(), []).append((str(last or first or ""), str(digest)))
+    current_of: dict[str, str | None] = {}
     for mapping in registry.get("mappings", []):
         path = mapping["canonical_path"]
         folded = path.casefold()
         link = links.get(folded)
         found, issue = probe_repository(path, salt)
+        current = None
         if found and not issue and found["repository_path"].casefold() == folded:
             if link is None:
                 connection.execute("INSERT OR IGNORE INTO folder_links VALUES(?,?,?,?,?)",
                                    (path, found["repository_path"], found["origin_digest"], found["via"], observed_at))
                 links[folded] = link = found
             current = found.get("origin_digest")
-            if current and current not in recorded.get(folded, []):
-                connection.execute("INSERT OR IGNORE INTO registered_origins VALUES(?,?,?)", (path, current, observed_at))
-                recorded.setdefault(folded, []).append(current)
-        digests = list(recorded.get(folded, []))
+            if current:
+                connection.execute("INSERT INTO registered_origins(canonical_path, origin_digest, first_seen_at, last_seen_at) "
+                                   "VALUES(?,?,?,?) ON CONFLICT(canonical_path, origin_digest) DO UPDATE SET last_seen_at=excluded.last_seen_at",
+                                   (path, current, observed_at, observed_at))
+                recorded.setdefault(folded, []).append((observed_at, current))
+        elif recorded.get(folded):
+            current = max(recorded[folded])[1]  # the most recently read origin
+        elif link and link.get("origin_digest") and str(link["repository_path"]).casefold() == folded:
+            current = link["origin_digest"]  # recorded with the folder's first link
+        current_of[folded] = current
+    origins: dict[str, dict[str, Any]] = {}
+    earlier: dict[str, dict[str, Any]] = {}
+    entries = [(mapping, mapping["canonical_path"].casefold()) for mapping in registry.get("mappings", [])]
+    project = lambda mapping: {"project_id": mapping["project_id"], "public_label": mapping.get("public_label"),  # noqa: E731
+                               "category": mapping.get("category") or "project"}
+    for mapping, folded in entries:
+        if current_of.get(folded):
+            origins.setdefault(current_of[folded], project(mapping))
+    for mapping, folded in entries:
+        link = links.get(folded)
+        digests = [digest for _seen, digest in sorted(recorded.get(folded, []), reverse=True)]
         if link and link.get("origin_digest") and str(link["repository_path"]).casefold() == folded:
-            digests.insert(0, link["origin_digest"])
+            digests.append(link["origin_digest"])
         for digest in digests:
-            origins.setdefault(digest, {"project_id": mapping["project_id"], "public_label": mapping.get("public_label"),
-                                        "category": mapping.get("category") or "project"})
-    return origins
+            if digest not in origins:
+                earlier.setdefault(digest, project(mapping))
+    return origins, earlier
 
 
 def prepare_filing(
@@ -694,9 +751,10 @@ def prepare_filing(
     filing = filing_registry(connection, registry)
     links = filing["links"]
     observed_at = iso(now) or ""
-    origins = _registered_origins(connection, registry, links, salt, observed_at)
+    origins, earlier = _registered_origins(connection, registry, links, salt, observed_at)
     connection.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('filing_registered_origins',?)", (json_text(origins),))
-    filing["origins"] = origins
+    connection.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('filing_earlier_origins',?)", (json_text(earlier),))
+    filing["origins"], filing["earlier_origins"] = origins, earlier
     run_links: dict[str, dict[str, Any]] = {}
     issue_folders: set[str] = set()
     filing["run_links"] = run_links

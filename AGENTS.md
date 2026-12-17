@@ -336,11 +336,17 @@ recorded when first observed, kept once made and copied through `--rebuild`, so
 a session stays filed after its worktree is deleted. Only a folder's own
 recorded link files it, never an enclosing folder's, so a worktree deleted
 before it was first seen keeps its bucket. A registry folder's own link is
-recorded too, and every origin it is later read with is added beside the
-earlier ones, so a clone of any of them keeps its project after that checkout
-gains or changes its origin or moves. Like git, the search stops at the first
-`.git` entry: an entry that cannot be read means no repository, never an
-enclosing one. An unreadable or unprobeable pointer, folder or origin with no
+recorded too, with every origin it is read with and when it was last read. A
+clone matches each registry entry's current origin first (the one read this
+run, or the most recently read one when the folder cannot be read), in
+registry order, then automatic registrations, and only then an entry's earlier
+origins; so a clone keeps its project after that checkout changes its origin or
+moves, while an origin the checkout had only briefly never captures another
+repository. Walking up from a folder, a readable `.git` folder that is not a
+repository (no valid HEAD, objects and refs) is skipped, as git skips it. The
+search stops at an invalid or unreadable `.git` file, and at a `.git` folder
+the collector cannot read: that folder then has no repository and reports
+`worktree_unreadable`, never an enclosing repository. An unreadable or unprobeable pointer, folder or origin with no
 recorded link never stops a collection: the session is filed for that run by
 whatever repository was still found without it (a repository whose origin
 alone is unreadable), the same decision that registers it, and is reported as

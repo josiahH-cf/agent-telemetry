@@ -1269,6 +1269,76 @@ class FilingRepairTests(unittest.TestCase):
         self.collect(FILING_NOW + dt.timedelta(minutes=15), rebuild=True)
         self.assertEqual(self.filed()["late"][:2], ("ad-hoc", "unregistered_cwd"))
 
+    # AT13 follow-up 2 on 1bf2bc5c63: current origins first, and a .git folder that is not a repository is skipped.
+
+    def test_an_origin_a_registered_checkout_had_briefly_never_captures_an_automatic_repository(self) -> None:
+        fork, other = "https://" + "git.example.test/Me/Fork.git", "https://" + "git.example.test/Me/Other.git"
+        alpha = make_repository(self.work / "alpha", fork)
+        beta = make_repository(self.work / "beta", other)  # unregistered and recent: registered automatically
+        self.register(alpha, "fixture-alpha")
+        claude_session(self.claude, "p/beta.jsonl", "beta", str(beta))
+        self.collect()
+        first = self.filed()["beta"][:2]
+        self.assertEqual(first[1], "automatic")
+        git(alpha, "remote", "set-url", "origin", other)  # pointed elsewhere for one collection
+        self.collect(FILING_NOW + dt.timedelta(minutes=15))
+        git(alpha, "remote", "set-url", "origin", fork)
+        self.collect(FILING_NOW + dt.timedelta(minutes=30))
+        # Red on 1bf2bc5c63: the accumulated origin kept full priority and re-filed beta for good.
+        self.assertEqual(self.filed()["beta"][:2], first)
+        self.collect(FILING_NOW + dt.timedelta(minutes=45), rebuild=True)
+        self.assertEqual(self.filed()["beta"][:2], first)
+
+    def test_one_entrys_earlier_origin_never_outranks_another_entrys_current_origin(self) -> None:
+        upstream_url, fork_url = "https://" + "git.example.test/Org/Upstream.git", "https://" + "git.example.test/Me/Fork.git"
+        upstream = make_repository(self.work / "b", upstream_url)
+        fork = make_repository(self.work / "alpha-longer-path", fork_url)  # the longer path comes first in registry order
+        self.config["observatory"]["registry_paths"] = [  # type: ignore[index]
+            {"path": str(upstream), "project_id": "fixture-upstream"}, {"path": str(fork), "project_id": "fixture-fork"}]
+        clone = make_repository(self.work / "upstream-clone", upstream_url)
+        claude_session(self.claude, "p/clone.jsonl", "clone", str(clone))
+        self.collect()
+        self.assertEqual(self.filed()["clone"][:2], ("fixture-upstream", "clone_origin"))
+        git(fork, "remote", "set-url", "origin", upstream_url)  # the fork briefly tracks upstream
+        self.collect(FILING_NOW + dt.timedelta(minutes=15))
+        git(fork, "remote", "set-url", "origin", fork_url)
+        self.collect(FILING_NOW + dt.timedelta(minutes=30))
+        # Red on 1bf2bc5c63: the fork's stale digest outranked the upstream entry's current origin.
+        self.assertEqual(self.filed()["clone"][:2], ("fixture-upstream", "clone_origin"))
+
+    def test_an_earlier_origin_still_files_a_clone_when_nothing_current_matches(self) -> None:
+        import shutil
+
+        old, new = "https://" + "git.example.test/Owner/Old.git", "https://" + "git.example.test/Owner/New.git"
+        alpha = make_repository(self.work / "alpha", old)
+        self.register(alpha, "fixture-alpha")
+        claude_session(self.claude, "p/main.jsonl", "main", str(alpha))
+        self.collect()
+        git(alpha, "remote", "set-url", "origin", new)  # renamed upstream
+        stale = make_repository(self.work / "stale-clone", old)
+        claude_session(self.claude, "p/stale.jsonl", "stale", str(stale))
+        self.collect(FILING_NOW + dt.timedelta(minutes=15))
+        self.assertEqual(self.filed()["stale"][:2], ("fixture-alpha", "clone_origin"))
+        # When the registered folder cannot be read, its most recently read origin stays current.
+        shutil.move(str(alpha), str(self.work / "moved"))
+        fresh = make_repository(self.work / "fresh-clone", new)
+        claude_session(self.claude, "p/fresh.jsonl", "fresh", str(fresh))
+        self.collect(FILING_NOW + dt.timedelta(minutes=30), rebuild=True)
+        filed = self.filed()
+        self.assertEqual((filed["stale"][:2], filed["fresh"][:2]), (("fixture-alpha", "clone_origin"),) * 2)
+        self.assertEqual(self.rows("SELECT count(*) FROM automatic_projects"), [(0,)])
+
+    def test_a_dot_git_folder_that_is_not_a_repository_is_skipped_like_git_skips_it(self) -> None:
+        alpha = make_repository(self.work / "alpha")
+        case = alpha / "fixtures" / "case"
+        (case / ".git").mkdir(parents=True)  # readable, but no HEAD, objects or refs
+        self.register(alpha, "fixture-alpha")  # exact: subfolders do not roll up
+        claude_session(self.claude, "p/case.jsonl", "case", str(case))
+        self.collect()
+        # Red on 1bf2bc5c63: the empty .git folder stopped the search and the session read ad-hoc.
+        self.assertEqual(self.filed()["case"][:2], ("fixture-alpha", "automatic"))
+        self.assertEqual(self.rows("SELECT count(*) FROM session_link_issues"), [(0,)])
+
 class OriginTests(unittest.TestCase):
     def test_origin_forms_normalize_to_one_value_and_store_only_a_digest(self) -> None:
         forms = [FIXTURE_ORIGIN, FIXTURE_ORIGIN_SCP, "ssh://" + "git" + "@" + "GIT.example.test:22/Owner/Registered/", "git.example.test:Owner/Registered.git"]
