@@ -956,10 +956,13 @@ account keeps every key OA's weekly panel reads:
 - `interventions.by_origin`: operator commands by sender
 - `interaction`, `next_adjustment`, `other_adjustments` and `unavailable`
 
-These read `null` and are listed under `retired`: `classes`, `investment`,
-`delivery`, `performance.goal`, `performance.maintenance`,
+The `retired` list names fields that read `null`. It includes `classes`,
+`investment`, `performance.goal`, `performance.maintenance`,
 `rework.needs_changes`, `rework.avoidable`, `effort.recorded_attention_seconds`,
 `interventions.authenticated_human_intents` and `corrections`.
+The `delivery` object keeps four retired keys with null values.
+`goal_delivered`, `goal_human_accepted`, `maintenance_delivered` and
+`maintenance_human_accepted` each have their own retirement entry.
 `effort.status` is `retired`. `qualification` and the `rework`, `effort` and
 `interventions` bases point to the interaction section. The adjustments are
 `delivery-evidence` then `pricing-coverage`. `classify-projects`,

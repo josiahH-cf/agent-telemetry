@@ -739,10 +739,14 @@ def weekly_account(connection, state_root, now, snapshot):
     if total.get('unpriced_tokens'):
         adjustments.append(_adjustment('pricing-coverage',
             'Some measured tokens have no exact official rate; API-equivalent dollars exclude them.', unpriced_tokens=total['unpriced_tokens']))
+    delivery = {
+        'goal_delivered': None, 'goal_human_accepted': None,
+        'maintenance_delivered': None, 'maintenance_human_accepted': None,
+    }
     entry = outcome_quality.retired_entry
     return {
         'contract': WEEKLY_CONTRACT, 'revision': WEEKLY_REVISION, 'period': bounds, 'as_of': iso(now), 'classes': None, 'total_tokens': total_tokens,
-        'investment': None, 'delivery': None,
+        'investment': None, 'delivery': delivery,
         'performance': {'total': performance, 'goal': None, 'maintenance': None},
         'rework': {'repairs': results_total.get('repairs'), 'needs_changes': None, 'avoidable': None,
                    'basis': 'Recorded repairs (repair_of links) only. Needs-changes verdicts and the necessary-versus-avoidable split needed '
@@ -768,7 +772,9 @@ def weekly_account(connection, state_root, now, snapshot):
         'retired': [
             entry('classes', ['classes'], ['operator_classification'], 'interaction'),
             entry('investment', ['investment'], ['operator_classification'], 'interaction'),
-            entry('delivery', ['delivery'], ['operator_classification', 'review_verdict'], 'interaction'),
+            *(entry(field, [f'delivery.{field}'],
+                    ['operator_classification', 'review_verdict'] if field.endswith('_human_accepted') else ['operator_classification'],
+                    'interaction') for field in delivery),
             entry('goal', ['performance.goal'], ['operator_classification'], 'interaction'),
             entry('maintenance', ['performance.maintenance'], ['operator_classification'], 'interaction'),
             entry('needs_changes', ['rework.needs_changes'], ['review_verdict'], 'repairs'),

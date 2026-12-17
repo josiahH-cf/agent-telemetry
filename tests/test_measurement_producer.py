@@ -4673,7 +4673,10 @@ class ManualInputRetirementTests(unittest.TestCase):
     def test_the_weekly_account_is_revision_2_without_classes_or_timer(self) -> None:
         account = self.view["economics"]["weekly_account"]
         self.assertEqual((account["contract"], account.get("revision")), ("weekly-attention-account-v1", 2))
-        self.assertRetired(account, {"classes": "interaction", "investment": "interaction", "delivery": "interaction",
+        delivery_fields = ("goal_delivered", "goal_human_accepted", "maintenance_delivered", "maintenance_human_accepted")
+        self.assertEqual(account["delivery"], dict.fromkeys(delivery_fields))
+        self.assertRetired(account, {"classes": "interaction", "investment": "interaction",
+                                     **dict.fromkeys(delivery_fields, "interaction"),
                                      "goal": "interaction", "maintenance": "interaction", "needs_changes": "repairs",
                                      "avoidable": "repairs", "recorded_attention_seconds": "interaction",
                                      "authenticated_human_intents": "interventions_by_origin", "corrections": "interaction"})
