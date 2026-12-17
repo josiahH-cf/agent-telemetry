@@ -744,5 +744,52 @@ class RetiredLoopHistoryTests(unittest.TestCase):
         self.assertIsInstance(healthy["collection"]["observed_at"], str)
 
 
+
+class FilingHistoryTests(unittest.TestCase):
+    """AT13: re-filing changes only current-date history files and the regenerated machine rows."""
+
+    def test_refiling_keeps_closed_day_history_bytes_and_files_the_session_under_its_repository(self) -> None:
+        from tests.test_observatory import claude_rows, make_repository
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = root / "state"
+            out = output_project(root)
+            config = loop_config(root, suite=root / "no-suite", repo=root / "no-repo", corpus=root / "no-corpus", state=state)
+            config["sources"] = {name: {"enabled": False, "root": "<DISABLED>"} for name in collect.SOURCE_NAMES}
+            config_path = root / "config.json"
+            write_json(config_path, config)
+            folder = root / "work" / "privaterepo"
+            folder.mkdir(parents=True)
+            rows = claude_rows("refiled", "message-refiled", str(folder))
+            rows[0]["timestamp"] = (dt.datetime.now(UTC) - dt.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            transcript = root / "transcripts" / "wsl_claude" / "p" / "refiled.jsonl"
+            transcript.parent.mkdir(parents=True, exist_ok=True)
+            transcript.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            self.assertEqual(collect.main(["--config", str(config_path), "--project-root", str(out)]), 0)
+            history = out / "data" / "history"
+            today = {path.name for path in history.iterdir()}
+            # Closed days: one of each written family, frozen under an earlier date.
+            for path in sorted(history.iterdir()):
+                closed = history / re.sub(r"\d{4}-\d{2}-\d{2}", "2026-08-01", path.name)
+                closed.write_bytes(path.read_bytes())
+            (history / "daily-2026-08-01.json").write_text('{"date": "2026-08-01"}\n', encoding="utf-8")
+            closed_bytes = {path.name: path.read_bytes() for path in history.iterdir() if path.name not in today}
+            before = [json.loads(line) for line in (out / "data" / "machine" / "sessions.jsonl").read_text(encoding="utf-8").splitlines()]
+            make_repository(folder)  # the folder is now a repository with a recent session
+            self.assertEqual(collect.main(["--config", str(config_path), "--project-root", str(out)]), 0)
+            after = [json.loads(line) for line in (out / "data" / "machine" / "sessions.jsonl").read_text(encoding="utf-8").splitlines()]
+            projects = (out / "data" / "machine" / "projects.jsonl").read_text(encoding="utf-8")
+            public = "".join(path.read_text(encoding="utf-8") for path in (out / "data").rglob("*") if path.is_file() and path.suffix in (".json", ".jsonl", ".js"))
+            self.assertEqual({path.name: path.read_bytes() for path in history.iterdir() if path.name not in today}, closed_bytes)
+        self.assertEqual([(row["project_id"], row["attribution"]) for row in before], [("ad-hoc", "unregistered_cwd")])
+        self.assertRegex(after[0]["project_id"], r"^proj-[0-9a-f]{8}$")
+        self.assertEqual(after[0]["attribution"], "automatic")
+        self.assertEqual((after[0]["tokens"], after[0]["api_equivalent_cost_usd"]), (before[0]["tokens"], before[0]["api_equivalent_cost_usd"]))
+        self.assertIn(after[0]["project_id"], projects)
+        self.assertNotIn("privaterepo", public)
+        self.assertNotIn(temporary, public)
+
+
 if __name__ == "__main__":
     unittest.main()

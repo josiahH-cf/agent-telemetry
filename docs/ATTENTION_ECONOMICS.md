@@ -113,6 +113,20 @@ unavailable roots, identity changes, rewritten ancestry and disabled roots have
 named coverage states. Retained metadata survives outages and rebuilds; no source
 history is erased. A duplicate source cannot duplicate public change rows.
 
+Derived roots (AT13, 2026-12-17) need no configuration. Every registered or
+automatically registered repository with a readable local checkout and no
+configured root gets a derived root during collection: a salted `drv-` id that
+names no path, read with the same bounded first-parent rules (200 commits per
+collection from 1970-01-01) and without the `projects.json` check. Derived roots
+and their commit counts stay in the restricted tier (`derived_code_roots` and
+`derived_code_observations`) and appear only as `derived_roots` on restricted
+project rows. They never enter public `code_changes` rows, `source_coverage`,
+the manifest text or an outcome's revision association, which keep coming only
+from explicitly configured roots. A derived root that cannot be read reads
+`unavailable`, or `retained-last-good` once it has history, with its reason.
+Configured and derived roots whose project had no session in 90 days carry the
+restricted `activity` `inactive` with the last session date; nothing is deleted.
+
 When a checkout's history no longer contains a source's cursor (an amended or
 rebased tip, a branch switch or a detached checkout), that collection reports
 `partial` with `code_history_rewritten` and resumes from the common ancestor, or

@@ -317,7 +317,30 @@ only local placeholders, and enable only explicitly approved roots. Never put a
 real root in a tracked example or document. The four canonical provider root ids
 remain `wsl_claude`, `wsl_codex`, `windows_claude`, and `windows_codex`.
 
-**Project registry and public names.** Put a private path only in
+**Project registry and public names.** Sessions file under their project
+without a registry edit. Each session gets one `resolution`: the folder rules
+(`public_tail`, `registry_exact`, `registry_rollup`) first; otherwise the
+folder's repository, found during collection only by reading git's own `.git`
+pointer (`gitdir`, `commondir`) or repository root, files it under the
+registered project whose folder rules or salted origin digest match (`worktree`
+when a worktree pointer was followed, else `clone_origin`), or under the
+repository's automatic registration (`automatic`). SSH sources follow the same
+order on their recorded folder. Only a folder outside any repository, a
+repository never registered or no usable folder keeps a bucket (`remote_source`
+for SSH, else `unregistered_cwd` or `cwd_unavailable`). A repository that no
+entry covers is registered automatically, in the restricted store only, once it
+has a session in the last 90 days, under the salted `project_code` of its origin
+digest or main repository path; it publishes only as an anonymous `proj-` code
+and counts as registered for outcome linkage. Folder links and registrations are
+recorded when first observed, kept once made and copied through `--rebuild`, so
+a session stays filed after its worktree is deleted. An unreadable pointer with
+no recorded link is decided without it and reported as `worktree_unreadable`.
+Reads never run git. Origins are compared and stored only as salted digests,
+never as URLs, and no repository is ever taken from a folder name, scratch
+folder or hash. Registry entries and registrations with no session in 90 days
+read restricted `activity` `inactive` with their last session date; nothing is
+deleted. A manual registry entry is needed only to approve a public label or to
+override a folder. For that, put a private path only in
 `sources.local.json` under `observatory.registry_paths`, then derive its salted
 public values locally:
 

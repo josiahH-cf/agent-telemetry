@@ -179,6 +179,40 @@ class WorkspaceAccountingTests(unittest.TestCase):
         self.assertEqual(self.group(view, "repository:fixture-repo-c")["period"]["tokens"], 30)
         self.assertEqual(repositories["fixture-repo-a"]["resolutions"], [{"checkout": "/fixture/repo-a", "resolution": "registry_exact"}, {"checkout": "/fixture/repo-a/", "resolution": "registry_exact"}])
 
+    # AT13 -------------------------------------------------------------------------------------
+    def test_worktree_session_links_its_outcome_and_reads_resolve_without_git(self) -> None:
+        from unittest import mock
+
+        import economics
+        from tests.test_observatory import git, make_repository
+
+        repository = make_repository(self.base / "repos" / "alpha")
+        (self.base / "workspaces").mkdir()
+        worktree = self.base / "workspaces" / "run-wt"
+        git(repository, "worktree", "add", "-q", str(worktree), "-b", "run-wt")
+        self.config["observatory"]["registry_paths"] = [{"path": str(repository), "project_id": "fixture-repo-a"}]  # type: ignore[index]
+        self.claude(S1, str(worktree), [("2026-09-15T10:00:00Z", 60)])
+        write_lines(self.receipts / "a.jsonl", [
+            receipt(1, "outcome.started", "run-wt", "project_alpha"), receipt(2, "session.bound", "run-wt", "project_alpha", adopted=False)])
+        collect(self.config)
+        connection = observatory.connect_store(state_of(self.config) / observatory.STORE_NAME)
+        try:
+            session = connection.execute("SELECT project_id, resolution FROM sessions WHERE session_id=?", (S1,)).fetchone()
+            fields = economics.outcome_fields(connection, as_of=NOW)["run-wt"]
+        finally:
+            connection.close()
+        # Red on the base: the worktree outside its repository's folder read ad-hoc and the outcome unattributed.
+        self.assertEqual(tuple(session), ("fixture-repo-a", "worktree"))
+        self.assertEqual((fields["project_id"], fields["project_attribution"]), ("fixture-repo-a", "correlated"))
+        shutil.rmtree(worktree)
+        reporting = self.reporting(repositories=[{"key": "repository:a", "groups": ["workspace:alpha"], "checkouts": [str(worktree)]}])
+        with mock.patch("subprocess.run", side_effect=AssertionError("a read ran git")), \
+                mock.patch.object(observatory, "probe_repository", side_effect=AssertionError("a read probed a folder")):
+            view = self.accounting(reporting)
+        repositories = {r["repository"]: r for r in view["repositories"]}  # type: ignore[index, union-attr]
+        self.assertEqual(repositories["fixture-repo-a"]["resolutions"], [{"checkout": str(worktree), "resolution": "worktree"}])
+        self.assertEqual(self.group(view, "workspace:alpha")["period"]["tokens"], 60)
+
     # B4 ---------------------------------------------------------------------------------------
     def test_attempts_retries_repairs_periods_and_replays(self) -> None:
         self.claude(S1, "/fixture/repo-a", [("2026-09-01T09:00:00Z", 40)])  # failed first attempt, outside 7 days

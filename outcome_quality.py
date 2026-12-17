@@ -1054,9 +1054,11 @@ def accounting_view(connection, *, reporting=None, days=None, now=None, registry
     public = lambda registry_id: (projects_rows[registry_id]['public_label'] or projects_rows[registry_id]['project_code']) if registry_id in projects_rows else registry_id
     keys_by_measured, resolutions = defaultdict(set), defaultdict(list)
     groups_by_key = {entry['key']: entry['groups'] for entry in (reporting or {}).get('repositories', [])}
+    # Inside a read: the registry plus the store's recorded folder links and automatic registrations; never git.
+    filing = observatory.filing_registry(connection, registry or {'public': {}, 'mappings': [], 'tail_rules': []}) if reporting else None
     for entry in (reporting or {}).get('repositories', []):
         for path in entry['checkouts']:
-            resolved = observatory.resolve_project(path, '', registry or {'public': {}, 'mappings': [], 'tail_rules': []}, '')
+            resolved = observatory.resolve_project(path, '', filing, '')
             if resolved['registered'] and resolved['project_id'] not in observatory.BUCKET_IDS:
                 keys_by_measured[resolved['project_id']].add(entry['key'])
                 resolutions[resolved['project_id']].append({'checkout': path, 'resolution': resolved['resolution']})

@@ -801,5 +801,255 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(set(observatory.validate_attention_row(row)), {"attention_mode_sum", "attention_private_field"})
 
 
+
+# AT13 fixtures: temporary git repositories, worktrees and clones; nothing outside a temporary directory.
+FILING_NOW = dt.datetime(2026, 8, 21, 12, tzinfo=UTC)
+FIXTURE_ORIGIN = "https://" + "fixture-user" + "@" + "Git.Example.test:8443/Owner/Registered.git"
+FIXTURE_ORIGIN_SCP = "git" + "@" + "git.example.test:Owner/Registered"
+
+
+def git(cwd: Path, *args: str) -> None:
+    import os
+    import subprocess
+
+    environment = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+                   "GIT_AUTHOR_EMAIL": "fixture" + "@" + "example.invalid", "GIT_COMMITTER_EMAIL": "fixture" + "@" + "example.invalid"}
+    subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main", *args],
+                   cwd=cwd, check=True, capture_output=True, env=environment)
+
+
+def make_repository(path: Path, origin: str | None = None, commits: int = 1) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, "init", "-q")
+    for index in range(commits):
+        (path / "file.txt").write_text(f"{index}\n", encoding="utf-8")
+        git(path, "add", "file.txt")
+        git(path, "commit", "-q", "-m", f"fixture {index}")
+    if origin:
+        git(path, "remote", "add", "origin", origin)
+    return path
+
+
+def claude_session(source: Path, relative: str, session: str, cwd: str | None, timestamp: str = "2026-08-20T01:02:03Z") -> None:
+    rows = claude_rows(session, "message-" + session, cwd or "")
+    rows[0]["timestamp"] = timestamp
+    if cwd is None:
+        rows[0].pop("cwd")
+    write_lines(source / relative, rows)
+
+
+class FilingTests(unittest.TestCase):
+    """AT13: every session files under its repository's project; buckets only outside any repository."""
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.base = Path(self.temporary.name)
+        self.config = fixture_config(self.base)
+        self.roots = {row["root_id"]: Path(str(row["path"])) for row in self.config["observatory"]["roots"]}  # type: ignore[index]
+        work = self.base / "work"
+        self.registered = make_repository(work / "repos" / "privatealpha", FIXTURE_ORIGIN, commits=3)
+        self.unregistered = make_repository(work / "repos" / "privatebeta", commits=2)
+        self.clone = make_repository(work / "clones" / "privategamma", FIXTURE_ORIGIN_SCP)
+        (work / "workspaces").mkdir(parents=True)
+        self.worktree = work / "workspaces" / "run-1"
+        git(self.registered, "worktree", "add", "-q", str(self.worktree), "-b", "run-1")
+        self.automatic_worktree = work / "workspaces" / "run-2"
+        git(self.unregistered, "worktree", "add", "-q", str(self.automatic_worktree), "-b", "run-2")
+        self.home = work / "home-folder"
+        self.scratch = work / "scratch"
+        self.home.mkdir()
+        self.scratch.mkdir()
+        self.config["observatory"]["registry_paths"] = [  # type: ignore[index]
+            {"path": str(self.registered), "project_id": "fixture-registered", "match": "prefix"}]
+        (self.registered / "sub").mkdir()
+        claude = self.roots["wsl_claude"]
+        windows = self.roots["windows_claude"]
+        claude_session(windows, "ssh-fixture-host/ssh-registered.jsonl", "ssh-registered", str(self.registered / "sub"))
+        claude_session(windows, "ssh-fixture-host/ssh-worktree.jsonl", "ssh-worktree", str(self.automatic_worktree))
+        claude_session(windows, "ssh-fixture-host/ssh-none.jsonl", "ssh-none", None)
+        claude_session(windows, "ssh-fixture-host/ssh-scratch.jsonl", "ssh-scratch", str(self.scratch))
+        claude_session(claude, "p/local-worktree.jsonl", "local-worktree", str(self.worktree))
+        claude_session(claude, "p/local-clone.jsonl", "local-clone", str(self.clone))
+        claude_session(claude, "p/local-unregistered.jsonl", "local-unregistered", str(self.unregistered))
+        claude_session(claude, "p/local-home.jsonl", "local-home", str(self.home))
+        claude_session(claude, "p/local-scratch.jsonl", "local-scratch", str(self.scratch))
+        claude_session(claude, "p/local-none.jsonl", "local-none", None)
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def collect(self, now: dt.datetime = FILING_NOW, *, rebuild: bool = False) -> dict[str, object]:
+        summary, _roots = observatory.collect_observatory(self.config, PROJECT_ROOT, loop_snapshot(), now, rebuild=rebuild)
+        return summary
+
+    def store(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(Path(str(self.config["cache_root"])) / observatory.STORE_NAME)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    def filed(self) -> dict[str, tuple[str, str]]:
+        connection = self.store()
+        try:
+            # Keyed by transcript name: the collector derives a non-UUID file's session id.
+            return {Path(str(row["relative_path"])).stem: (str(row["project_id"]), str(row["resolution"]))
+                    for row in connection.execute("SELECT f.relative_path, s.project_id, s.resolution FROM sessions s "
+                                                  "JOIN source_files f ON f.vendor=s.vendor AND f.session_id=s.session_id")}
+        finally:
+            connection.close()
+
+    def test_sessions_file_under_their_repository_project(self) -> None:
+        summary = self.collect()
+        filed = self.filed()
+        # Red on the base: remote, ad-hoc, ad-hoc, ad-hoc and an unregistered repository.
+        self.assertEqual(filed["ssh-registered"], ("fixture-registered", "registry_rollup"))
+        self.assertEqual(filed["local-worktree"], ("fixture-registered", "worktree"))
+        self.assertEqual(filed["local-clone"], ("fixture-registered", "clone_origin"))
+        automatic, resolution = filed["local-unregistered"]
+        self.assertRegex(automatic, r"^proj-[0-9a-f]{8}$")
+        self.assertEqual(resolution, "automatic")
+        # An SSH session inside a worktree of an automatic repository follows the worktree.
+        self.assertEqual(filed["ssh-worktree"], (automatic, "worktree"))
+        # Limits: no usable folder and folders outside any repository keep their bucket.
+        self.assertEqual(filed["ssh-none"], ("remote", "remote_source"))
+        self.assertEqual(filed["ssh-scratch"], ("remote", "remote_source"))
+        self.assertEqual(filed["local-none"], ("ad-hoc", "cwd_unavailable"))
+        self.assertEqual(filed["local-home"], ("ad-hoc", "unregistered_cwd"))
+        self.assertEqual(filed["local-scratch"], ("ad-hoc", "unregistered_cwd"))
+        # Totals do not depend on filing: ten sessions of 25 tokens each.
+        totals = summary["totals"]  # type: ignore[index]
+        self.assertEqual((totals["sessions"], totals["tokens"]), (10, 250))  # type: ignore[index]
+        connection = self.store()
+        try:
+            project_tokens = connection.execute("SELECT sum(tokens), sum(cost_usd) FROM projects").fetchone()
+            session_cost = connection.execute("SELECT sum(cost_usd) FROM sessions").fetchone()[0]
+            registered = {str(row[0]): row[1] for row in connection.execute("SELECT project_id, registered FROM projects")}
+        finally:
+            connection.close()
+        self.assertEqual(project_tokens[0], 250)
+        self.assertAlmostEqual(project_tokens[1], session_cost)
+        self.assertAlmostEqual(totals["cost_usd"], session_cost, places=6)  # type: ignore[index]
+        self.assertEqual(registered[automatic], 1)
+
+    def test_recent_unregistered_repository_registers_automatically_and_anonymously(self) -> None:
+        self.collect()
+        connection = self.store()
+        try:
+            tables = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertIn("automatic_projects", tables)  # red on the base: nothing registers a repository
+            codes = [str(row[0]) for row in connection.execute("SELECT project_code FROM automatic_projects")]
+            candidates = [row[0] for row in connection.execute("SELECT canonical_path FROM unregistered_candidates")]
+            public, _local = observatory.machine_datasets(connection)
+        finally:
+            connection.close()
+        self.assertEqual(len(codes), 1)
+        # Only folders outside any repository remain unregistered candidates (beside the existing no-folder candidate).
+        self.assertEqual(sorted(path for path in candidates if path), sorted([str(self.home), str(self.scratch)]))
+        row = next(item for item in public["projects"] if item["project_code"] == codes[0])
+        self.assertEqual((row["project_id"], row["public_label"]), (codes[0], None))
+        text = json.dumps(public)
+        for private in (str(self.base), "privatealpha", "privatebeta", "privategamma", "workspaces", "example.test", "Owner", "fixture-host"):
+            self.assertNotIn(private, text)
+        self.assertEqual(public["code_changes"], [])
+
+    def test_followed_link_survives_a_deleted_worktree_and_a_rebuild(self) -> None:
+        import shutil
+
+        self.collect()
+        before = self.filed()
+        shutil.rmtree(self.automatic_worktree)
+        shutil.rmtree(self.worktree)
+        # A worktree deleted before it was first seen keeps its bucket.
+        late = self.base / "work" / "workspaces" / "run-3"
+        git(self.registered, "worktree", "add", "-q", str(late), "-b", "run-3")
+        shutil.rmtree(late)
+        claude_session(self.roots["wsl_claude"], "p/local-late.jsonl", "local-late", str(late))
+        self.collect(FILING_NOW + dt.timedelta(minutes=15))
+        after = self.filed()
+        self.assertEqual(after["local-worktree"], before["local-worktree"])
+        self.assertEqual(after["ssh-worktree"], before["ssh-worktree"])
+        self.assertEqual(after["local-late"], ("ad-hoc", "unregistered_cwd"))
+        self.collect(FILING_NOW + dt.timedelta(minutes=30), rebuild=True)
+        rebuilt = self.filed()
+        self.assertEqual(rebuilt["local-worktree"], before["local-worktree"])
+        self.assertEqual(rebuilt["ssh-worktree"], before["ssh-worktree"])
+        self.assertEqual(rebuilt["local-unregistered"], before["local-unregistered"])
+        # A registration is kept once made, even after its sessions age out of the window.
+        self.collect(FILING_NOW + dt.timedelta(days=200))
+        self.assertEqual(self.filed()["local-unregistered"], before["local-unregistered"])
+
+    def test_a_collection_that_cannot_finish_filing_keeps_the_last_good_store(self) -> None:
+        from unittest import mock
+
+        self.collect()
+        before = self.filed()
+        claude_session(self.roots["wsl_claude"], "p/local-later.jsonl", "local-later", str(self.unregistered))
+        with mock.patch.object(observatory, "record_activity", side_effect=RuntimeError("injected filing failure")):
+            with self.assertRaises(RuntimeError):
+                self.collect(FILING_NOW + dt.timedelta(minutes=15))
+        self.assertEqual(self.filed(), before)
+
+    def test_unreadable_worktree_pointer_is_reported_not_guessed(self) -> None:
+        broken = self.base / "work" / "workspaces" / "broken"
+        broken.mkdir()
+        (broken / ".git").write_text("gitdir: " + str(self.base / "missing" / ".git" / "worktrees" / "broken") + "\n", encoding="utf-8")
+        claude_session(self.roots["wsl_claude"], "p/local-broken.jsonl", "local-broken", str(broken))
+        self.collect()
+        self.assertEqual(self.filed()["local-broken"], ("ad-hoc", "unregistered_cwd"))
+        connection = self.store()
+        try:
+            issues = {str(row[0]): str(row[1]) for row in connection.execute(
+                "SELECT f.relative_path, i.detail_code FROM session_link_issues i JOIN sessions s ON s.session_key=i.session_key "
+                "JOIN source_files f ON f.vendor=s.vendor AND f.session_id=s.session_id")}
+            links = [str(row[0]) for row in connection.execute("SELECT canonical_path FROM folder_links")]
+        finally:
+            connection.close()
+        self.assertEqual(issues, {"p/local-broken.jsonl": "worktree_unreadable"})
+        self.assertNotIn(str(broken), links)
+
+    def test_old_repository_is_not_registered_and_keeps_its_bucket(self) -> None:
+        old = make_repository(self.base / "work" / "repos" / "old")
+        claude_session(self.roots["wsl_claude"], "p/local-old.jsonl", "local-old", str(old), "2026-01-01T00:00:00Z")
+        self.collect()
+        self.assertEqual(self.filed()["local-old"], ("ad-hoc", "unregistered_cwd"))
+
+    def test_registry_entries_and_registrations_carry_activity_without_deletion(self) -> None:
+        self.collect()
+        self.collect(FILING_NOW + dt.timedelta(days=120))
+        connection = self.store()
+        try:
+            rows = {str(row["subject"]): (row["activity"], row["last_session_at"])
+                    for row in connection.execute("SELECT subject, activity, last_session_at FROM filing_activity")}
+            automatic = connection.execute("SELECT count(*) FROM automatic_projects").fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual(rows["registry:fixture-registered"], ("inactive", "2026-08-20T01:02:03+00:00"))
+        self.assertTrue(any(key.startswith("automatic:") and value[0] == "inactive" for key, value in rows.items()))
+        self.assertTrue(any(key.startswith("derived_root:") and value[0] == "inactive" for key, value in rows.items()))
+        self.assertEqual(automatic, 1)
+        self.assertEqual(self.filed()["local-worktree"], ("fixture-registered", "worktree"))
+
+
+class OriginTests(unittest.TestCase):
+    def test_origin_forms_normalize_to_one_value_and_store_only_a_digest(self) -> None:
+        forms = [FIXTURE_ORIGIN, FIXTURE_ORIGIN_SCP, "ssh://" + "git" + "@" + "GIT.example.test:22/Owner/Registered/", "git.example.test:Owner/Registered.git"]
+        self.assertEqual({observatory.normalize_origin(form) for form in forms}, {"git.example.test/Owner/Registered"})
+        digest = observatory.origin_digest("git.example.test/Owner/Registered", "a" * 64)
+        self.assertTrue(digest.startswith("orig-"))
+        self.assertNotIn("example", digest)
+        self.assertIsNone(observatory.normalize_origin(""))
+
+    def test_reads_resolve_from_stored_links_without_git(self) -> None:
+        from unittest import mock
+
+        registry = {"public": {}, "tail_rules": [], "mappings": [
+            {"canonical_path": "/fixture/registered", "project_id": "fixture-registered", "match": "exact", "public_label": None, "category": "project"}],
+            "links": {"/fixture/workspaces/run-1": {"repository_path": "/fixture/registered", "origin_digest": None, "via": "worktree"}},
+            "automatic": {}, "origins": {}}
+        with mock.patch("subprocess.run", side_effect=AssertionError("a read ran git")), \
+                mock.patch.object(observatory, "probe_repository", side_effect=AssertionError("a read probed the filesystem")):
+            resolved = observatory.resolve_project("/fixture/workspaces/run-1/sub", "", registry, "")
+        self.assertEqual((resolved["project_id"], resolved["resolution"]), ("fixture-registered", "worktree"))
+
+
 if __name__ == "__main__":
     unittest.main()

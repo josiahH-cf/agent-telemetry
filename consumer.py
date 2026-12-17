@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any
 
 import outcome_quality
+import code_evidence
 import forecasting
 import economics
 import execution_timing
@@ -163,6 +164,7 @@ def projects_view(connection: sqlite3.Connection, *, days: Any, project_id: str 
     if isinstance(days, int) and not isinstance(days, bool) and days > 0:
         since = _iso(now - dt.timedelta(days=days))
     windows: dict[Any, dict[str, Any]] | None = None
+    filing: dict[str, Any] | None = None
     for row in observatory.projects_by_cost(connection):
         public_id = row["public_label"] or row["project_code"]
         if project_id and project_id not in (public_id, row["project_id"], row["project_code"]):
@@ -181,6 +183,9 @@ def projects_view(connection: sqlite3.Connection, *, days: Any, project_id: str 
             "attribution": "correlated" if row["registered"] and row["project_id"] not in observatory.BUCKET_IDS else "unattributed",
             "basis": "lifetime deduplicated provider usage; API-equivalent dollars price known token classes only",
         }
+        if filing is None:
+            filing = _filing_facts(connection)
+        item.update(_project_filing(filing, str(row["project_id"]), row["last_seen_at"]))
         if periods:
             item["period"] = periods.get(str(row["project_id"])) or {**next(iter(periods.values())), **{key: 0 for key in ("tokens", "unpriced_tokens", "sessions", "session_days")}, "api_equivalent_cost_usd": 0.0}
         if since:
@@ -192,7 +197,58 @@ def projects_view(connection: sqlite3.Connection, *, days: Any, project_id: str 
     return rows
 
 
-SESSION_SCAN = ("host_os", "raw_cwd", "last_ts", "project_id", "vendor", "session_id", "cost_usd", "unpriced_tokens", "tokens_json")
+def _link_issues(connection: sqlite3.Connection) -> dict[str, str]:
+    """Session key -> recorded link issue (worktree_unreadable), from one pass over the small restricted table."""
+
+    def read() -> dict[str, str]:
+        if not observatory.has_table(connection, "session_link_issues"):
+            return {}
+        return {str(key): str(code) for key, code in connection.execute("SELECT session_key, detail_code FROM session_link_issues")}
+
+    return observatory.read_memo(connection, "link_issues", read)
+
+
+def _filing_facts(connection: sqlite3.Connection) -> dict[str, Any]:
+    """Restricted filing facts for every project row: the read's one session pass plus one pass per filing table."""
+
+    def read() -> dict[str, Any]:
+        issues_by_session = _link_issues(connection)
+        resolutions: dict[str, dict[str, int]] = {}
+        issues: dict[str, int] = {}
+        for row in _session_scan(connection):
+            project, resolution = str(row[3]), str(row[9])
+            counts = resolutions.setdefault(project, {})
+            counts[resolution] = counts.get(resolution, 0) + 1
+            if issues_by_session.get(observatory.session_key(str(row[4]), str(row[5]))) == observatory.LINK_ISSUE:
+                issues[project] = issues.get(project, 0) + 1
+        activity: dict[str, tuple[Any, Any]] = {}
+        roots: dict[str, tuple[Any, Any]] = {}
+        if observatory.has_table(connection, "filing_activity"):
+            for subject, kind, project, state, last in connection.execute(
+                    "SELECT subject, kind, project_id, activity, last_session_at FROM filing_activity"):
+                if kind in ("registry", "automatic") and (kind == "registry" or str(project) not in activity):
+                    activity[str(project)] = (state, last)
+                elif kind == "derived_root":
+                    roots[str(subject).split(":", 1)[1]] = (state, last)
+        return {"resolutions": resolutions, "issues": issues, "activity": activity,
+                "derived": code_evidence.derived_roots(connection, roots)}
+
+    return observatory.read_memo(connection, "project_filing", read)
+
+
+def _project_filing(facts: dict[str, Any], project: str, last_seen_at: Any) -> dict[str, Any]:
+    """AT13's additive keys on a restricted project row: sessions per resolution, link issues, activity, derived roots."""
+    state, last = facts["activity"].get(project, (None, last_seen_at))
+    return {
+        "resolutions": dict(sorted(facts["resolutions"].get(project, {}).items())),
+        observatory.LINK_ISSUE: facts["issues"].get(project, 0),
+        "activity": state,
+        "last_session_at": last,
+        "derived_roots": facts["derived"].get(project, []),
+    }
+
+
+SESSION_SCAN = ("host_os", "raw_cwd", "last_ts", "project_id", "vendor", "session_id", "cost_usd", "unpriced_tokens", "tokens_json", "resolution")
 
 
 def _session_scan(connection: sqlite3.Connection) -> list[tuple[Any, ...]]:
@@ -213,7 +269,7 @@ def _project_windows(connection: sqlite3.Connection, since: str) -> dict[Any, di
     distinct ``vendor:session_id`` keys, the dollars in that order, unpriced tokens and session tokens.
     """
     windows: dict[Any, dict[str, Any]] = {}
-    for _host_os, _raw_cwd, last_ts, project, vendor, session_id, cost, unpriced, tokens_json in _session_scan(connection):
+    for _host_os, _raw_cwd, last_ts, project, vendor, session_id, cost, unpriced, tokens_json, _resolution in _session_scan(connection):
         if last_ts is None or not last_ts >= since:
             continue
         window = windows.setdefault(project, {"sessions": set(), "cost": [], "unpriced": 0, "tokens": 0})
@@ -345,6 +401,7 @@ def sessions_view(connection: sqlite3.Connection, pairs: list[tuple[str, str]]) 
     out = []
     receipts = _oa_session_projects(connection)
     links, public = _oa_project_codes(connection)
+    link_issues = _link_issues(connection)
     for vendor, session_id in list(dict.fromkeys(pairs))[:MAX_SESSIONS]:
         row = observatory.session_row(connection, vendor, session_id)
         if row is None:
@@ -374,6 +431,9 @@ def sessions_view(connection: sqlite3.Connection, pairs: list[tuple[str, str]]) 
         )
         if (vendor, session_id) in receipts:
             out[-1]["oa_attribution"] = _oa_attribution(receipts[(vendor, session_id)], links, public)
+        issue = link_issues.get(observatory.session_key(vendor, session_id))
+        if issue:
+            out[-1]["link_issue"] = issue
     return out
 
 

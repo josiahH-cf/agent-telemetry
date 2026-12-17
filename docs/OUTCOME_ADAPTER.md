@@ -146,6 +146,18 @@ limit up to 100) over the complete history. Definitions are the catalog rows
 `review_acceptance_rate` and `cohort_tokens_per_delivered_outcome`. No public
 row, closed record or collection behavior changes.
 
+Since AT13 (2026-12-17) a declared checkout resolves through the registry plus
+the store's recorded folder links and automatic registrations, so an OA run
+workspace, a Claude or Codex worktree or an OA-managed clone outside its
+repository's folder resolves to that repository's project, with resolution
+`worktree`, `clone_origin` or `automatic`, even after the workspace is deleted.
+The read never runs git or probes a folder: links are recorded only during
+collection, the first time a session's folder is seen. A checkout with no
+recorded link and no registry rule stays unresolved. Outcomes whose bound
+sessions now file under one registered or automatic project read `correlated`
+by the existing association rule; explicit links, the OA attribution overlay
+and the other association strengths are unchanged.
+
 ## Shared Usage inputs (2026-09-16)
 
 Three additive parts serve one first-party Usage experience across the Console's

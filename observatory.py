@@ -263,14 +263,305 @@ def normalize_registry(config: dict[str, Any], project_root: Path, salt: str) ->
     return {"public": public_by_id, "mappings": mappings, "tail_rules": sorted(tail_rules)}
 
 
+FILING_WINDOW_DAYS = 90
+LINK_RESOLUTIONS = ("worktree", "clone_origin", "automatic")
+BUCKET_RESOLUTIONS = ("remote_source", "unregistered_cwd", "cwd_unavailable")
+RESOLUTIONS = ("public_tail", "registry_exact", "registry_rollup") + LINK_RESOLUTIONS + BUCKET_RESOLUTIONS
+LINK_ISSUE = "worktree_unreadable"
+_SCP_ORIGIN = re.compile(r"^(?:[^@/\s]+@)?(?P<host>[^:/\s]{2,}):(?P<path>[^/].*)$")
+_URL_ORIGIN = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://(?P<authority>[^/]*)(?P<path>/.*)?$")
+_ORIGIN_SECTION = re.compile(r'^\s*\[\s*remote\s+"origin"\s*\]\s*$')
+_ANY_SECTION = re.compile(r"^\s*\[")
+_URL_KEY = re.compile(r"^\s*url\s*=\s*(?P<value>.*?)\s*$", re.IGNORECASE)
+# Folders that never name a repository, even if one sits there: the filesystem root,
+# scratch roots and home folders. Nothing is ever taken from a folder name or a hash.
+_NOT_A_REPOSITORY = re.compile(r"^(?:/|/tmp|/var/tmp|/dev/shm|/home|/home/[^/]+|/root|/mnt/[a-z]|/mnt/[a-z]/users|/mnt/[a-z]/users/[^/]+)$", re.IGNORECASE)
+
+FILING_SCHEMA = """
+CREATE TABLE IF NOT EXISTS folder_links (
+  canonical_path TEXT PRIMARY KEY,
+  repository_path TEXT NOT NULL,
+  origin_digest TEXT,
+  via TEXT NOT NULL CHECK (via IN ('worktree','repository')),
+  first_seen_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS automatic_projects (
+  project_code TEXT PRIMARY KEY,
+  key_kind TEXT NOT NULL CHECK (key_kind IN ('origin','path')),
+  repository_path TEXT NOT NULL,
+  origin_digest TEXT,
+  registered_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS automatic_project_keys (
+  match_key TEXT PRIMARY KEY,
+  project_code TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_link_issues (
+  session_key TEXT PRIMARY KEY,
+  detail_code TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS filing_activity (
+  subject TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  last_session_at TEXT,
+  activity TEXT NOT NULL CHECK (activity IN ('active','inactive')),
+  observed_at TEXT NOT NULL
+);
+"""
+# Lasting, restricted filing evidence that --rebuild copies; the rest is regenerated.
+FILING_PRESERVED_TABLES = ("folder_links", "automatic_projects", "automatic_project_keys")
+
+
+def ensure_schema_statements(connection: sqlite3.Connection, script: str) -> None:
+    """Create tables one statement at a time: unlike executescript, this never commits an open transaction."""
+    for statement in script.split(";"):
+        if statement.strip():
+            connection.execute(statement)
+
+
+def ensure_filing_schema(connection: sqlite3.Connection) -> None:
+    ensure_schema_statements(connection, FILING_SCHEMA)
+
+
+def normalize_origin(url: Any) -> str | None:
+    """Normalize an origin remote: lowercase host; drop scheme, user info and port; scp form to a path; no .git."""
+    if not isinstance(url, str) or not url.strip():
+        return None
+    text = url.strip()
+    match = _URL_ORIGIN.match(text)
+    if match and not text.lower().startswith("file://"):
+        authority = match.group("authority").rsplit("@", 1)[-1]
+        host = re.sub(r":\d*$", "", authority).lower()
+        path = match.group("path") or ""
+    elif match:
+        host, path = "", match.group("path") or ""
+    elif (scp := _SCP_ORIGIN.match(text)) and not re.fullmatch(r"[A-Za-z]", scp.group("host")):
+        host, path = scp.group("host").lower(), "/" + scp.group("path")
+    else:
+        host, path = "", text
+    if not host:
+        local = canonicalize_path(path)
+        if not local:
+            return None
+        value = local
+    else:
+        value = host + "/" + path.strip("/")
+    value = value.rstrip("/")
+    if value.endswith(".git"):
+        value = value[:-4]
+    value = value.rstrip("/")
+    return value or None
+
+
+def origin_digest(normalized: str, salt: str) -> str:
+    """The only stored or compared form of an origin: never the URL."""
+    return "orig-" + salted_digest("origin\x00" + normalized, salt, 32)
+
+
+def _read_small_text(path: Path, limit: int = 262144) -> str | None:
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(limit + 1)
+    except OSError:
+        return None
+    if len(data) > limit:
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _origin_of(git_dir: Path, salt: str) -> tuple[str | None, bool]:
+    """(salted origin digest or None, unreadable) from a git directory's config file; git is never run."""
+    text = _read_small_text(git_dir / "config")
+    if text is None:
+        return None, (git_dir / "config").exists()
+    inside = False
+    for line in text.splitlines():
+        if _ORIGIN_SECTION.match(line):
+            inside = True
+            continue
+        if _ANY_SECTION.match(line):
+            inside = False
+            continue
+        if inside and (key := _URL_KEY.match(line)):
+            normalized = normalize_origin(key.group("value").strip('"'))
+            return (origin_digest(normalized, salt) if normalized else None), False
+    return None, False
+
+
+def _pointer_target(folder: Path, dotgit: Path) -> tuple[Path, Path | None] | None:
+    """A ``.git`` file's gitdir and the common directory its commondir names; None when unreadable."""
+    text = _read_small_text(dotgit, 4096)
+    if text is None:
+        return None
+    line = next((item for item in text.splitlines() if item.strip()), "")
+    if not line.startswith("gitdir:"):
+        return None
+    raw = line[len("gitdir:"):].strip()
+    if not raw:
+        return None
+    git_dir = Path(os.path.normpath(raw if os.path.isabs(raw) else folder / raw))
+    if not git_dir.is_dir() or not (git_dir / "HEAD").is_file():
+        return None
+    common_file = git_dir / "commondir"
+    if not common_file.exists():
+        return git_dir, None
+    common_text = _read_small_text(common_file, 4096)
+    if common_text is None or not common_text.strip():
+        return None
+    common_raw = common_text.strip().splitlines()[0].strip()
+    common = Path(os.path.normpath(common_raw if os.path.isabs(common_raw) else git_dir / common_raw))
+    if not common.is_dir():
+        return None
+    return git_dir, common
+
+
+def probe_repository(canonical: str, salt: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Find a folder's repository during collection only, by reading git's own pointer files.
+
+    Returns (link, issue). A link names the repository's main folder, its salted origin digest
+    and whether a worktree pointer was followed. An unreadable pointer or origin is skipped and
+    reported; no folder name, scratch folder or hash ever names a repository.
+    """
+    try:
+        folder = Path(canonical)
+        if not folder.is_dir():
+            return None, None
+    except OSError:
+        return None, None
+    issue = None
+    for directory in (folder, *folder.parents):
+        if _NOT_A_REPOSITORY.match(str(directory)):
+            break
+        dotgit = directory / ".git"
+        try:
+            is_dir, is_file = dotgit.is_dir(), dotgit.is_file()
+        except OSError:
+            continue
+        if is_dir:
+            if not (dotgit / "HEAD").is_file():
+                continue
+            origin, unreadable = _origin_of(dotgit, salt)
+            if unreadable:
+                issue = LINK_ISSUE
+            repository = canonicalize_path(str(directory))
+            return ({"repository_path": repository, "origin_digest": origin, "via": "repository"} if repository else None), issue
+        if is_file:
+            target = _pointer_target(directory, dotgit)
+            if target is None:
+                issue = LINK_ISSUE
+                continue
+            git_dir, common = target
+            if common is None:
+                # A separate git directory (submodule or --separate-git-dir): this folder is the repository.
+                main, via, config_dir = directory, "repository", git_dir
+            else:
+                main = common.parent if common.name == ".git" else common
+                via, config_dir = "worktree", common
+            repository = canonicalize_path(str(main))
+            if not repository or _NOT_A_REPOSITORY.match(repository):
+                return None, issue
+            origin, unreadable = _origin_of(config_dir, salt)
+            if unreadable:
+                issue = LINK_ISSUE
+            return {"repository_path": repository, "origin_digest": origin, "via": via}, issue
+    return None, issue
+
+
+def _rule_match(canonical: str, registry: dict[str, Any]) -> dict[str, Any] | None:
+    """The existing folder rules, in their order: public tail, then registered paths exact or prefix."""
+    tail = Path(canonical).name.casefold()
+    for expected_tail, project_id in registry.get("tail_rules", []):
+        if tail == expected_tail:
+            row = registry["public"][project_id]
+            return {"project_id": project_id, "public_label": row.get("public_label"),
+                    "category": row.get("category") or "project", "resolution": "public_tail"}
+    folded = canonical.casefold()
+    for mapping in registry.get("mappings", []):
+        base = mapping["canonical_path"].casefold()
+        exact = folded == base
+        prefix = folded.startswith(base.rstrip("/") + "/")
+        if exact or (mapping["match"] == "prefix" and prefix):
+            return {"project_id": mapping["project_id"], "public_label": mapping.get("public_label"),
+                    "category": mapping.get("category") or "project",
+                    "resolution": "registry_exact" if exact else "registry_rollup"}
+    return None
+
+
+def stored_link(canonical: str, links: dict[str, dict[str, Any]] | None) -> dict[str, Any] | None:
+    """A folder's recorded link, or its nearest recorded ancestor's; reads never run git."""
+    if not links:
+        return None
+    current = canonical
+    while True:
+        link = links.get(current.casefold())
+        if link is not None:
+            return link
+        parent = os.path.dirname(current)
+        if parent == current or not parent:
+            return None
+        current = parent
+
+
+def automatic_key(kind: str, value: str) -> str:
+    return f"{kind}:{value.casefold() if kind == 'path' else value}"
+
+
+def repository_project(link: dict[str, Any], registry: dict[str, Any]) -> dict[str, Any] | None:
+    """File a repository: registered by its folder's rules or its origin, else its automatic registration."""
+    worktree = link.get("via") == "worktree"
+    repository = str(link["repository_path"])
+    hit = _rule_match(repository, registry)
+    if hit:
+        return {**hit, "resolution": "worktree" if worktree else "automatic"}
+    origin = link.get("origin_digest")
+    registered = (registry.get("origins") or {}).get(origin) if origin else None
+    if registered:
+        return {**registered, "resolution": "worktree" if worktree else "clone_origin"}
+    keys = registry.get("automatic") or {}
+    code = keys.get(automatic_key("path", repository)) or (keys.get(automatic_key("origin", origin)) if origin else None)
+    if code:
+        return {"project_id": code, "public_label": None, "category": "project",
+                "resolution": "worktree" if worktree else "automatic"}
+    return None
+
+
 def resolve_project(
     raw_cwd: str | None,
     relative_path: str,
     registry: dict[str, Any],
     salt: str,
 ) -> dict[str, Any]:
+    """One resolution per session, in order: folder rules, the folder's repository, then a bucket.
+
+    ``registry`` may carry ``links`` (recorded folder links), ``origins`` (registered origin
+    digests) and ``automatic`` (automatic registration keys); nothing here runs git. An SSH
+    source follows the same order on its recorded folder.
+    """
     top = relative_top(relative_path)
-    if top.casefold().startswith("ssh-"):
+    remote = top.casefold().startswith("ssh-")
+    canonical = canonicalize_path(raw_cwd)
+    link = None
+    if canonical:
+        filed = _rule_match(canonical, registry)
+        if filed is None:
+            link = stored_link(canonical, registry.get("links"))
+            filed = repository_project(link, registry) if link else None
+        if filed is not None:
+            return {
+                "project_id": filed["project_id"],
+                "project_code": filed["project_id"],
+                "public_label": filed.get("public_label"),
+                "category": filed.get("category") or "project",
+                "canonical_path": canonical,
+                "resolution": filed["resolution"],
+                "candidate_code": None,
+                "registered": True,
+            }
+    if remote:
         return {
             "project_id": "remote",
             "project_code": "remote",
@@ -281,39 +572,7 @@ def resolve_project(
             "candidate_code": None,
             "registered": True,
         }
-    canonical = canonicalize_path(raw_cwd)
-    if canonical:
-        tail = Path(canonical).name.casefold()
-        for expected_tail, project_id in registry["tail_rules"]:
-            if tail == expected_tail:
-                row = registry["public"][project_id]
-                return {
-                    "project_id": project_id,
-                    "project_code": project_id,
-                    "public_label": row.get("public_label"),
-                    "category": row.get("category") or "project",
-                    "canonical_path": canonical,
-                    "resolution": "public_tail",
-                    "candidate_code": None,
-                    "registered": True,
-                }
-        for mapping in registry["mappings"]:
-            base = mapping["canonical_path"]
-            exact = canonical.casefold() == base.casefold()
-            prefix = canonical.casefold().startswith(base.casefold().rstrip("/") + "/")
-            if exact or (mapping["match"] == "prefix" and prefix):
-                return {
-                    "project_id": mapping["project_id"],
-                    "project_code": mapping["project_id"],
-                    "public_label": mapping.get("public_label"),
-                    "category": mapping.get("category") or "project",
-                    "canonical_path": canonical,
-                    "resolution": "registry_exact" if exact else "registry_rollup",
-                    "candidate_code": None,
-                    "registered": True,
-                }
     candidate_key = canonical or f"source:{top.casefold()}"
-    candidate = project_code(candidate_key, salt)
     return {
         "project_id": "ad-hoc",
         "project_code": "ad-hoc",
@@ -321,9 +580,164 @@ def resolve_project(
         "category": "ad-hoc",
         "canonical_path": canonical,
         "resolution": "unregistered_cwd" if canonical else "cwd_unavailable",
-        "candidate_code": candidate,
+        # Only a folder outside any repository stays an unregistered candidate.
+        "candidate_code": None if link is not None else project_code(candidate_key, salt),
         "registered": False,
     }
+
+
+def filing_registry(connection: sqlite3.Connection, registry: dict[str, Any]) -> dict[str, Any]:
+    """The registry plus the store's recorded links, registered origins and automatic registrations.
+
+    Used inside reads: only stored evidence, never git or the filesystem.
+    """
+    return {**registry, **read_memo(connection, "filing_store", lambda: _filing_store(connection))}
+
+
+def _filing_store(connection: sqlite3.Connection) -> dict[str, Any]:
+    links: dict[str, dict[str, Any]] = {}
+    automatic: dict[str, str] = {}
+    origins: dict[str, dict[str, Any]] = {}
+    if has_table(connection, "folder_links"):
+        for row in connection.execute("SELECT canonical_path, repository_path, origin_digest, via FROM folder_links"):
+            links[str(row[0]).casefold()] = {"repository_path": row[1], "origin_digest": row[2], "via": row[3]}
+    if has_table(connection, "automatic_project_keys"):
+        automatic = {str(row[0]): str(row[1]) for row in connection.execute("SELECT match_key, project_code FROM automatic_project_keys")}
+    row = connection.execute("SELECT value FROM meta WHERE key='filing_registered_origins'").fetchone() if has_table(connection, "meta") else None
+    if row:
+        with contextlib.suppress(TypeError, ValueError):
+            stored = json.loads(row[0])
+            origins = {str(k): dict(v) for k, v in stored.items() if isinstance(v, dict)} if isinstance(stored, dict) else {}
+    return {"links": links, "automatic": automatic, "origins": origins}
+
+
+def _registered_origins(registry: dict[str, Any], salt: str) -> dict[str, dict[str, Any]]:
+    """Origin digest -> registered project, from each registry path that is itself a repository."""
+    origins: dict[str, dict[str, Any]] = {}
+    for mapping in registry.get("mappings", []):
+        link, _issue = probe_repository(mapping["canonical_path"], salt)
+        if not link or not link.get("origin_digest") or link["repository_path"].casefold() != mapping["canonical_path"].casefold():
+            continue
+        origins.setdefault(link["origin_digest"], {"project_id": mapping["project_id"], "public_label": mapping.get("public_label"),
+                                                   "category": mapping.get("category") or "project"})
+    return origins
+
+
+def prepare_filing(
+    connection: sqlite3.Connection,
+    registry: dict[str, Any],
+    salt: str,
+    sessions: list[tuple[str, str | None, str | None]],
+    now: dt.datetime,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Collection only: record new folder links, register recent repositories, return the filing registry.
+
+    ``sessions`` holds (session_key, canonical folder, last observation). Links are recorded once,
+    when first observed, so a session stays filed after its worktree is deleted. A repository no
+    registry entry covers is registered when it has a session in the last FILING_WINDOW_DAYS, and
+    a registration is kept once made. Returns the registry and each session's link issue.
+    """
+    ensure_filing_schema(connection)
+    origins = _registered_origins(registry, salt)
+    connection.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('filing_registered_origins',?)", (json_text(origins),))
+    filing = filing_registry(connection, registry)
+    filing["origins"] = origins
+    links = filing["links"]
+    observed_at = iso(now) or ""
+    probed: dict[str, tuple[dict[str, Any] | None, str | None]] = {}
+    issues: dict[str, str] = {}
+    session_links: list[tuple[dict[str, Any], str | None]] = []
+    for key, canonical, last in sessions:
+        if not canonical or _rule_match(canonical, registry) is not None:
+            continue
+        link = links.get(canonical.casefold())
+        if link is None:
+            if canonical not in probed:
+                probed[canonical] = probe_repository(canonical, salt)
+            found, issue = probed[canonical]
+            if issue:
+                issues[key] = issue
+            if found and not issue:
+                connection.execute("INSERT OR IGNORE INTO folder_links VALUES(?,?,?,?,?)",
+                                   (canonical, found["repository_path"], found["origin_digest"], found["via"], observed_at))
+                links[canonical.casefold()] = link = found
+            elif found:
+                link = found  # decided without the unreadable pointer, and never recorded
+        if link is None:
+            link = stored_link(canonical, links)
+        if link is not None:
+            session_links.append((link, last))
+    cutoff = iso(now - dt.timedelta(days=FILING_WINDOW_DAYS)) or ""
+    automatic = filing["automatic"]
+    for link, last in sorted(session_links, key=lambda item: (str(item[0]["repository_path"]), str(item[1] or ""))):
+        if not last or last < cutoff or repository_project(link, filing) is not None:
+            continue
+        repository = str(link["repository_path"])
+        origin = link.get("origin_digest")
+        kind, value = ("origin", origin) if origin else ("path", repository.casefold())
+        code = project_code(value, salt)
+        if code in registry["public"] or code in BUCKET_IDS:
+            continue
+        connection.execute("INSERT OR IGNORE INTO automatic_projects VALUES(?,?,?,?,?)", (code, kind, repository, origin, observed_at))
+        for match_key in [automatic_key("path", repository)] + ([automatic_key("origin", origin)] if origin else []):
+            connection.execute("INSERT OR IGNORE INTO automatic_project_keys VALUES(?,?)", (match_key, code))
+            automatic.setdefault(match_key, code)
+    return filing, issues
+
+
+def record_activity(connection: sqlite3.Connection, now: dt.datetime) -> None:
+    """Flag registry entries and automatic registrations with no session in FILING_WINDOW_DAYS as inactive.
+
+    Restricted and regenerated each collection; nothing is deleted and an inactive entry still files sessions.
+    """
+    ensure_filing_schema(connection)
+    cutoff = iso(now - dt.timedelta(days=FILING_WINDOW_DAYS)) or ""
+    observed_at = iso(now) or ""
+    last = {str(row[0]): row[1] for row in connection.execute("SELECT project_id, max(last_ts) FROM sessions GROUP BY project_id")}
+    connection.execute("DELETE FROM filing_activity WHERE kind IN ('registry','automatic')")
+    subjects: list[tuple[str, str, str]] = []
+    registry_ids = set(json.loads(row[0]) if (row := connection.execute("SELECT value FROM meta WHERE key='filing_registry_ids'").fetchone()) else [])
+    subjects += [("registry:" + pid, "registry", pid) for pid in sorted(registry_ids)]
+    subjects += [("automatic:" + str(row[0]), "automatic", str(row[0])) for row in connection.execute("SELECT project_code FROM automatic_projects ORDER BY project_code")]
+    for subject, kind, pid in subjects:
+        seen = last.get(pid)
+        connection.execute("INSERT OR REPLACE INTO filing_activity VALUES(?,?,?,?,?,?)",
+                           (subject, kind, pid, seen, "active" if seen and seen >= cutoff else "inactive", observed_at))
+
+
+def record_root_activity(connection: sqlite3.Connection, kind: str, roots: list[tuple[str, str]], now: dt.datetime) -> None:
+    """Activity of code roots (configured or derived): their project's last session date."""
+    ensure_filing_schema(connection)
+    cutoff = iso(now - dt.timedelta(days=FILING_WINDOW_DAYS)) or ""
+    observed_at = iso(now) or ""
+    connection.execute("DELETE FROM filing_activity WHERE kind=?", (kind,))
+    for root_id, pid in roots:
+        seen = connection.execute("SELECT max(last_ts) FROM sessions WHERE project_id=?", (pid,)).fetchone()[0]
+        connection.execute("INSERT OR REPLACE INTO filing_activity VALUES(?,?,?,?,?,?)",
+                           (f"{kind}:{root_id}", kind, pid, seen, "active" if seen and seen >= cutoff else "inactive", observed_at))
+
+
+def preserve_filing_history(canonical: Path, target: sqlite3.Connection) -> int:
+    """Copy recorded folder links and automatic registrations through --rebuild."""
+    ensure_filing_schema(target)
+    if not canonical.is_file():
+        return 0
+    source = sqlite3.connect(f"file:{canonical}?mode=ro", uri=True)
+    copied = 0
+    try:
+        tables = {str(row[0]) for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        with target:
+            for table in FILING_PRESERVED_TABLES:
+                if table not in tables:
+                    continue
+                columns = [str(row[1]) for row in source.execute(f"PRAGMA table_info({table})")]
+                names = ",".join(columns)
+                rows = source.execute(f"SELECT {names} FROM {table}").fetchall()
+                target.executemany(f"INSERT OR IGNORE INTO {table}({names}) VALUES({','.join('?' for _ in columns)})", rows)
+                copied += len(rows)
+    finally:
+        source.close()
+    return copied
 
 
 def configured_state_root(config: dict[str, Any]) -> Path:
@@ -1230,19 +1644,30 @@ def regenerate_derived(
     for row in rows:
         groups[(str(row["vendor"]), str(row["session_id"]))].append(row)
     observed_at = iso(now) or ""
+    spans: dict[tuple[str, str], tuple[str | None, str, str | None, str | None]] = {}
+    for (vendor, sid), items in groups.items():
+        raw_cwd = next((str(item["raw_cwd"]) for item in items if item["raw_cwd"]), None)
+        relative = next((str(item["relative_path"]) for item in items if item["relative_path"]), "")
+        first = min_text([str(item["timestamp_utc"]) if item["timestamp_utc"] else None for item in items] + [str(item["file_first_ts"]) if item["file_first_ts"] else None for item in items])
+        last = max_text([str(item["timestamp_utc"]) if item["timestamp_utc"] else None for item in items] + [str(item["file_last_ts"]) if item["file_last_ts"] else None for item in items])
+        spans[(vendor, sid)] = (raw_cwd, relative, first, last)
     with connection:
         connection.execute("DELETE FROM sessions")
         connection.execute("DELETE FROM projects")
         connection.execute("DELETE FROM unregistered_candidates")
         connection.execute("DELETE FROM daily_rollups")
+        filing, link_issues = prepare_filing(
+            connection, registry, salt,
+            [(session_key(vendor, sid), canonicalize_path(span[0]), span[3]) for (vendor, sid), span in sorted(spans.items())], now)
+        connection.execute("DELETE FROM session_link_issues")
+        connection.executemany("INSERT INTO session_link_issues VALUES(?,?)", sorted(link_issues.items()))
+        connection.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('filing_registry_ids',?)", (json_text(sorted(
+            {str(mapping["project_id"]) for mapping in registry.get("mappings", [])} | set(registry.get("public", {})))),))
         session_resolutions: dict[tuple[str, str], dict[str, Any]] = {}
         for (vendor, sid), items in sorted(groups.items()):
-            raw_cwd = next((str(item["raw_cwd"]) for item in items if item["raw_cwd"]), None)
-            relative = next((str(item["relative_path"]) for item in items if item["relative_path"]), "")
-            resolution = resolve_project(raw_cwd, relative, registry, salt)
+            raw_cwd, relative, first, last = spans[(vendor, sid)]
+            resolution = resolve_project(raw_cwd, relative, filing, salt)
             cost, unpriced, classes, models = price_observations(vendor, items, prices)
-            first = min_text([str(item["timestamp_utc"]) if item["timestamp_utc"] else None for item in items] + [str(item["file_first_ts"]) if item["file_first_ts"] else None for item in items])
-            last = max_text([str(item["timestamp_utc"]) if item["timestamp_utc"] else None for item in items] + [str(item["file_last_ts"]) if item["file_last_ts"] else None for item in items])
             host_os = str(items[0]["host_os"])
             skey = session_key(vendor, sid)
             source_count = len({str(item["file_id"]) for item in items})
@@ -1314,6 +1739,7 @@ def regenerate_derived(
                     *[classes[key] for key in TOKEN_COLUMNS], cost, unpriced,
                 ),
             )
+        record_activity(connection, now)
         refresh_managed_rollup(connection)
     return rows, session_resolutions
 
@@ -2075,6 +2501,7 @@ def _collect_into(
         import execution_timing
 
         code_evidence.preserve_rebuild_history(state_root / STORE_NAME, connection)
+        preserve_filing_history(state_root / STORE_NAME, connection)
         preserve_pruned_sources(state_root / STORE_NAME, connection, configured_roots(config))
         execution_timing.ensure_schema(connection)
         execution_timing.preserve_rebuild_history(state_root / STORE_NAME, connection)

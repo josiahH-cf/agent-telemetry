@@ -103,6 +103,38 @@ def _parse(payload):
     return records
 
 
+def _advance(connection, path, cursor, head, limit, since, insert):
+    """Advance one root's bounded first-parent cursor to ``head``; ``insert`` maps a commit to its SQL row."""
+    status, reason = 'current', None
+    rewritten = any(prior and not _contains(path, prior, head) for prior in (cursor.get('head'), cursor.get('pending_head')))
+    if rewritten:
+        cursor = _resume_after_rewrite(path, cursor, head, since)
+    cursor.setdefault('since', since)
+    if not cursor.get('pending_head') and head != cursor.get('head'):
+        cursor.update(pending_head=head, pending_ref=head)
+    if cursor.get('pending_head'):
+        revs = [cursor['pending_ref']]
+        if cursor.get('head'):
+            revs.append('^' + cursor['head'])
+        rows = _parse(_git(path, 'log', '--first-parent', '--no-renames', '--no-ext-diff', '--no-textconv',
+                           '--format=%H %ct %P', '--shortstat', f'--max-count={limit+1}', f'--since={since}T00:00:00Z', *revs, '--'))
+        chosen = rows[:limit]
+        with connection:
+            for row in chosen:
+                connection.execute(*insert(row))
+            if len(rows) > limit:
+                cursor['pending_ref'] = chosen[-1]['parent']
+                status, reason = 'partial', 'bounded_backfill_pending'
+            else:
+                cursor['head'] = cursor.pop('pending_head')
+                cursor.pop('pending_ref', None)
+                cursor['since'] = since
+    if rewritten:
+        # The run that resumes names the rewrite; the next caught-up run is current again.
+        status, reason = 'partial', 'code_history_rewritten'
+    return cursor, status, reason
+
+
 def collect(connection, config, registry, salt, now):
     """Advance one bounded reconstructable cursor per explicitly configured root."""
     import observatory
@@ -148,34 +180,10 @@ def collect(connection, config, registry, salt, now):
             dt.date.fromisoformat(since)
             if cursor.get('since') and cursor['since'] != since:
                 raise CodeError('code_coverage_configuration_changed')
-            rewritten = any(prior and not _contains(path, prior, head) for prior in (cursor.get('head'), cursor.get('pending_head')))
-            if rewritten:
-                cursor = _resume_after_rewrite(path, cursor, head, since)
-            cursor.setdefault('since', since)
-            if not cursor.get('pending_head') and head != cursor.get('head'):
-                cursor.update(pending_head=head, pending_ref=head)
-            if cursor.get('pending_head'):
-                revs = [cursor['pending_ref']]
-                if cursor.get('head'):
-                    revs.append('^' + cursor['head'])
-                rows = _parse(_git(path, 'log', '--first-parent', '--no-renames', '--no-ext-diff', '--no-textconv',
-                                   '--format=%H %ct %P', '--shortstat', f'--max-count={limit+1}', f'--since={since}T00:00:00Z', *revs, '--'))
-                chosen = rows[:limit]
-                with connection:
-                    for row in chosen:
-                        key = 'chg-' + hashlib.sha256(f"{pid}\0{row['revision']}".encode()).hexdigest()[:24]
-                        connection.execute('INSERT OR IGNORE INTO code_observations VALUES(?,?,?,?,?,?,?)',
-                                           (key, pid, row['revision'], row['at'], row['files_changed'], row['insertions'], row['deletions']))
-                    if len(rows) > limit:
-                        cursor['pending_ref'] = chosen[-1]['parent']
-                        status, reason = 'partial', 'bounded_backfill_pending'
-                    else:
-                        cursor['head'] = cursor.pop('pending_head')
-                        cursor.pop('pending_ref', None)
-                        cursor['since'] = since
-            if rewritten:
-                # The run that resumes names the rewrite; the next caught-up run is current again.
-                status, reason = 'partial', 'code_history_rewritten'
+            cursor, status, reason = _advance(connection, path, cursor, head, limit, since, lambda row: (
+                'INSERT OR IGNORE INTO code_observations VALUES(?,?,?,?,?,?,?)',
+                ('chg-' + hashlib.sha256(f"{pid}\0{row['revision']}".encode()).hexdigest()[:24], pid, row['revision'],
+                 row['at'], row['files_changed'], row['insertions'], row['deletions'])))
             with connection:
                 connection.execute('INSERT INTO code_roots VALUES(?,?,?,?,?,?,?) ON CONFLICT(root_id) DO UPDATE SET status=excluded.status,detail_code=excluded.detail_code,last_scan_at=excluded.last_scan_at,cursor_json=excluded.cursor_json',
                                    (rid, pid, str(path), status, reason, stamp, json.dumps(cursor, sort_keys=True)))
@@ -191,7 +199,140 @@ def collect(connection, config, registry, salt, now):
             if row['root_id'] not in active_ids:
                 connection.execute("UPDATE code_roots SET status='disabled',detail_code='source_disabled' WHERE root_id=?", (row['root_id'],))
         connection.execute('INSERT OR REPLACE INTO meta VALUES(?,?)', ('code_adapter_rejections', json.dumps(sorted(set(rejections)))))
+        observatory.record_root_activity(connection, 'code_root', [(r['root_id'], r['project_id']) for r in connection.execute(
+            "SELECT root_id, project_id FROM code_roots WHERE status<>'disabled' ORDER BY root_id")], now)
+    collect_derived(connection, config, registry, salt, now)
     return results
+
+
+DERIVED_SCHEMA = """
+CREATE TABLE IF NOT EXISTS derived_code_roots (
+ root_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, root_path TEXT NOT NULL,
+ status TEXT NOT NULL, detail_code TEXT, last_scan_at TEXT, cursor_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS derived_code_observations (
+ change_id TEXT PRIMARY KEY, root_id TEXT NOT NULL, project_id TEXT NOT NULL, native_revision TEXT NOT NULL,
+ at TEXT NOT NULL, files_changed INTEGER, insertions INTEGER, deletions INTEGER,
+ UNIQUE(root_id,native_revision)
+);
+"""
+DERIVED_LIMIT = 200
+DERIVED_SINCE = '1970-01-01'
+
+
+def derived_root_id(repository_path, salt):
+    """A stable derived-root id that names no path."""
+    import observatory
+
+    return 'drv-' + observatory.salted_digest('derived-root\x00' + repository_path.casefold(), salt, 16)
+
+
+def derived_candidates(connection, config, registry, salt):
+    """(project, repository path) for every registered or automatic repository without a configured root."""
+    import observatory
+
+    configured, configured_origins = set(), set()
+    for entry in (config.get('observatory') or {}).get('code_roots') or []:
+        if isinstance(entry, dict) and entry.get('path'):
+            canonical = observatory.canonicalize_path(str(Path(str(entry['path'])).expanduser()))
+            if canonical:
+                configured.add(canonical.casefold())
+                link, _issue = observatory.probe_repository(canonical, salt)
+                if link and link.get('origin_digest'):
+                    configured_origins.add(link['origin_digest'])
+    filing = observatory.filing_registry(connection, registry)
+    candidates = {}
+    for mapping in registry.get('mappings', []):
+        if mapping['project_id'] in observatory.BUCKET_IDS:
+            continue
+        candidates.setdefault(mapping['canonical_path'].casefold(), (mapping['project_id'], mapping['canonical_path']))
+    repositories = {str(link['repository_path']): link for link in filing['links'].values()}
+    for repository, link in sorted(repositories.items()):
+        filed = observatory.repository_project(link, filing)
+        if filed and filed['project_id'] not in observatory.BUCKET_IDS:
+            candidates.setdefault(repository.casefold(), (filed['project_id'], repository))
+    if observatory.has_table(connection, 'automatic_projects'):
+        for row in connection.execute('SELECT project_code, repository_path FROM automatic_projects ORDER BY project_code'):
+            candidates.setdefault(str(row[1]).casefold(), (str(row[0]), str(row[1])))
+    origins = {str(link['repository_path']).casefold(): link.get('origin_digest') for link in filing['links'].values()}
+
+    def origin(key, path):
+        if key not in origins:
+            link, _issue = observatory.probe_repository(path, salt)
+            origins[key] = link.get('origin_digest') if link else None
+        return origins[key]
+
+    # A checkout of a repository a configured root already reads (same folder or same origin) gets no derived root.
+    return [(pid, path) for key, (pid, path) in sorted(candidates.items())
+            if key not in configured and not (configured_origins and origin(key, path) in configured_origins)]
+
+
+def collect_derived(connection, config, registry, salt, now):
+    """Restricted commit counts under derived roots; they never enter public code_changes rows."""
+    import observatory
+
+    observatory.ensure_schema_statements(connection, DERIVED_SCHEMA)
+    stamp = now.astimezone(dt.timezone.utc).isoformat().replace('+00:00', 'Z')
+    active = []
+    for pid, repository in derived_candidates(connection, config, registry, salt):
+        path = Path(repository)
+        rid = derived_root_id(repository, salt)
+        old = connection.execute('SELECT * FROM derived_code_roots WHERE root_id=?', (rid,)).fetchone()
+        # Only a local checkout is counted: a path never seen as a repository is skipped, one that was reads unavailable.
+        if old is None and not (path / '.git').exists():
+            continue
+        active.append((rid, pid))
+        stored = json.loads(old['cursor_json']) if old else {}
+        try:
+            if not path.is_dir():
+                raise CodeError('code_root_unavailable')
+            head = _git(path, 'rev-parse', '--verify', 'HEAD').strip()
+            if not HEX.fullmatch(head):
+                raise CodeError('git_metadata_invalid')
+            cursor, status, reason = _advance(connection, path, dict(stored), head, DERIVED_LIMIT, DERIVED_SINCE, lambda row: (
+                'INSERT OR IGNORE INTO derived_code_observations VALUES(?,?,?,?,?,?,?,?)',
+                ('dchg-' + hashlib.sha256(f"{rid}\0{row['revision']}".encode()).hexdigest()[:24], rid, pid, row['revision'],
+                 row['at'], row['files_changed'], row['insertions'], row['deletions'])))
+            with connection:
+                connection.execute('INSERT INTO derived_code_roots VALUES(?,?,?,?,?,?,?) ON CONFLICT(root_id) DO UPDATE SET project_id=excluded.project_id,status=excluded.status,detail_code=excluded.detail_code,last_scan_at=excluded.last_scan_at,cursor_json=excluded.cursor_json',
+                                   (rid, pid, repository, status, reason, stamp, json.dumps(cursor, sort_keys=True)))
+        except (CodeError, ValueError, OverflowError) as error:
+            reason = str(error) if isinstance(error, CodeError) else 'code_configuration_invalid'
+            status = 'retained-last-good' if old and (stored.get('head') or old['status'] == 'partial') else 'unavailable'
+            with connection:
+                connection.execute('INSERT INTO derived_code_roots VALUES(?,?,?,?,?,?,?) ON CONFLICT(root_id) DO UPDATE SET status=excluded.status,detail_code=excluded.detail_code,last_scan_at=excluded.last_scan_at',
+                                   (rid, pid, repository, status, reason, stamp, json.dumps(stored, sort_keys=True)))
+    with connection:
+        ids = {rid for rid, _pid in active}
+        for row in connection.execute('SELECT root_id FROM derived_code_roots').fetchall():
+            if row['root_id'] not in ids:
+                connection.execute("UPDATE derived_code_roots SET status='disabled',detail_code='source_disabled' WHERE root_id=?", (row['root_id'],))
+        observatory.record_root_activity(connection, 'derived_root', sorted(active), now)
+    return active
+
+
+def derived_roots(connection, activity=None):
+    """Restricted: each project's derived roots by id, status, commit count and activity; no path.
+
+    ``activity`` maps a derived root id to (activity, last session date), as the filing read already holds it.
+    """
+    import observatory
+
+    if not observatory.has_table(connection, 'derived_code_roots'):
+        return {}
+    counts = {str(r[0]): int(r[1]) for r in connection.execute('SELECT root_id, count(*) FROM derived_code_observations GROUP BY root_id')}
+    if activity is None:
+        activity = {}
+        if observatory.has_table(connection, 'filing_activity'):
+            activity = {str(r[0]).split(':', 1)[1]: (r[1], r[2]) for r in connection.execute(
+                "SELECT subject, activity, last_session_at FROM filing_activity WHERE kind='derived_root'")}
+    out = {}
+    for r in connection.execute('SELECT root_id, project_id, status, detail_code, last_scan_at FROM derived_code_roots ORDER BY root_id'):
+        state, last = activity.get(str(r['root_id']), (None, None))
+        out.setdefault(str(r['project_id']), []).append({
+            'root_id': r['root_id'], 'status': r['status'], 'detail_code': r['detail_code'], 'commits': counts.get(str(r['root_id']), 0),
+            'last_scan_at': r['last_scan_at'], 'activity': state, 'last_session_at': last})
+    return out
 
 
 def public_rows(connection):
@@ -252,5 +393,12 @@ def preserve_rebuild_history(canonical, target):
             with target:
                 target.executemany('INSERT OR IGNORE INTO code_observations VALUES(?,?,?,?,?,?,?)', source.execute('SELECT * FROM code_observations'))
                 target.executemany('INSERT OR IGNORE INTO code_roots VALUES(?,?,?,?,?,?,?)', source.execute('SELECT * FROM code_roots'))
+        if source.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='derived_code_observations'").fetchone()[0]:
+            import observatory
+
+            observatory.ensure_schema_statements(target, DERIVED_SCHEMA)
+            with target:
+                target.executemany('INSERT OR IGNORE INTO derived_code_observations VALUES(?,?,?,?,?,?,?,?)', source.execute('SELECT * FROM derived_code_observations'))
+                target.executemany('INSERT OR IGNORE INTO derived_code_roots VALUES(?,?,?,?,?,?,?)', source.execute('SELECT * FROM derived_code_roots'))
     finally:
         source.close()

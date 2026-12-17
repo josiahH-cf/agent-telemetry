@@ -288,6 +288,32 @@ class GitEvidenceTests(unittest.TestCase):
         self.assertEqual(result['status'], 'retained-last-good')
         self.assertEqual(code_evidence.public_rows(self.con), rows)
 
+    def test_registered_repository_without_a_configured_root_counts_under_a_private_derived_root(self):
+        # AT13: red on the base, a registered repository without a configured root had no commit count.
+        self.config['observatory']['code_roots'] = []
+        code_evidence.collect(self.con, self.config, self.registry, 'a' * 64, NOW)
+        self.assertEqual(code_evidence.public_rows(self.con), [])
+        self.assertEqual(code_evidence.coverage(self.con)['status'], 'not-configured')
+        roots = code_evidence.derived_roots(self.con)['fixture-project']
+        self.assertEqual(len(roots), 1)
+        self.assertRegex(roots[0]['root_id'], r'^drv-[0-9a-f]{16}$')
+        self.assertEqual((roots[0]['status'], roots[0]['commits']), ('current', 5))
+        self.assertEqual(roots[0]['activity'], 'inactive')  # no session in the window
+        payload = json.dumps(roots)
+        for sentinel in (str(self.repo), 'PRIVATE_FILENAME_SENTINEL', 'PRIVATE_MESSAGE_SENTINEL', 'native_revision'):
+            self.assertNotIn(sentinel, payload)
+        stable = roots[0]['root_id']
+        self.repo.rename(self.root/'offline')
+        code_evidence.collect(self.con, self.config, self.registry, 'a' * 64, NOW)
+        root = code_evidence.derived_roots(self.con)['fixture-project'][0]
+        self.assertEqual((root['root_id'], root['status'], root['detail_code'], root['commits']),
+                         (stable, 'retained-last-good', 'code_root_unavailable', 5))
+
+    def test_a_configured_root_keeps_its_public_rows_and_suppresses_the_derived_root(self):
+        code_evidence.collect(self.con, self.config, self.registry, 'a' * 64, NOW)
+        self.assertEqual(len(code_evidence.public_rows(self.con)), 2)
+        self.assertEqual(code_evidence.derived_roots(self.con), {})
+
     def test_new_commit_once_and_identity_conflict_retains_evidence(self):
         for _ in range(3):
             code_evidence.collect(self.con, self.config, self.registry, '', NOW)
