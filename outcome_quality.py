@@ -3985,9 +3985,10 @@ def downstream_use_view(connection, parsed, *, managed=None, portfolio=None):
 MATCHED_COMPARISON_VERSION = 1
 MATCHED_COMPARISON_DEFINITION = 'docs/ATTENTION_ECONOMICS.md#matched-period-comparison-2026-12-16-at07'
 MATCHED_COMPARISON_METRICS = {'comparison': 'feedback_matched_comparison', 'tokens': 'feedback_matched_token_efficiency'}
-# feedback_matched_comparison version 2 (AT12): its delivery values follow COMPARISON_RULES version 3. The request shape
-# (MATCHED_COMPARISON_VERSION) and the token efficiency metric are unchanged.
-MATCHED_COMPARISON_METRIC_VERSIONS = {'feedback_matched_comparison': 2, 'feedback_matched_token_efficiency': 1}
+# feedback_matched_comparison version 2 (AT12): its delivery values follow COMPARISON_RULES version 3. Version 3 (AT16): a
+# request with no outcome first seen by its horizon is excluded as no_outcome_by_horizon (COMPARISON_RULES version 4). The
+# request shape (MATCHED_COMPARISON_VERSION) and the token efficiency metric are unchanged.
+MATCHED_COMPARISON_METRIC_VERSIONS = {'feedback_matched_comparison': 3, 'feedback_matched_token_efficiency': 1}
 COMPARISON_FIELDS = frozenset({'version', 'change_at', 'changed_dimension', 'before', 'after', 'dates', 'horizon_hours'})
 COMPARISON_DEFAULT_DATES = 28
 COMPARISON_MAX_DATES = 91
@@ -4004,8 +4005,9 @@ COMPARISON_MATCH = ('project', 'workflow_family', 'originating_system', 'provide
                     'requested_model', 'requested_effort', 'workflow_definition')
 COMPARISON_RULES = {
     # Version 2 (AT11): delivery is judged at each request's horizon. Version 3 (AT12): the one-way rule, over only the
-    # request's own outcomes. An earlier comparison key reads as a different comparison and is never re-judged.
-    'version': 3, 'min_matched_per_side': 10, 'max_coverage_change_pp': 10.0, 'interval_z': 1.96,
+    # request's own outcomes. Version 4 (AT16): a request with no outcome first seen by its horizon is excluded by name.
+    # An earlier comparison key reads as a different comparison and is never re-judged.
+    'version': 4, 'min_matched_per_side': 10, 'max_coverage_change_pp': 10.0, 'interval_z': 1.96,
     'delivery': 'judged at anchor + horizon over only the request\'s own outcomes, those first seen by the horizon, from only the '
                 'link, attempt and boundary receipts timed by it: verified, failed or stopped when that evidence is terminal by the '
                 'horizon. When it shows only an absence (a missing link, a missing boundary or no delivery receipt), the outcome is '
@@ -4020,6 +4022,9 @@ COMPARISON_RULES = {
                 'after the horizon can make is unknown to not_by_horizon, and an outcome first seen after the horizon never decides '
                 'delivery. The request\'s outcomes follow AT02 lineage as of as_of, so a later receipt that moves an outcome to '
                 'another request changes which outcomes it has, and with them its delivery',
+    'exclusion': 'a request none of whose outcomes (after the read\'s filters) was first seen by anchor + horizon is excluded as '
+                 'no_outcome_by_horizon, after partial_current_day and follow_up_unobserved and before classification: it is never '
+                 'classified, judged for delivery or counted in coverage',
     'standardization': 'direct: each stratum matched on both sides is weighted by its share of both sides\' matched requests; '
                        'a metric uses the strata whose denominator is positive on both sides and renormalizes their weights',
     'interval': 'normal approximation of the standardized difference (binary p(1-p)/n, or the Agresti-Coull p~(1-p~)/(n+z^2) with '
@@ -4028,7 +4033,7 @@ COMPARISON_RULES = {
                 'stratum used has at least two requests on each side and no count stratum has zero variance',
 }
 COMPARISON_EXCLUSIONS = ('project_filter', 'project_filter_ambiguous', 'workflow_filter', 'partial_current_day', 'follow_up_unobserved',
-                         'changed_dimension_unknown', 'mixed_versions', 'other_version')
+                         'no_outcome_by_horizon', 'changed_dimension_unknown', 'mixed_versions', 'other_version')
 DELIVERY_HORIZON_STATES = ('verified', 'failed', 'stopped', 'not_by_horizon', 'unknown')
 # name: (kind, numerator, denominator, coverage gates, basis). Outcome metrics can carry a claim; coverage metrics never do.
 # A gate withholds the claim when its coverage changes beyond the tolerance; without '~' it also needs evidence on some side.
@@ -4511,6 +4516,11 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
             # Classification reads only receipts timed by the horizon: a later receipt never moves the request between versions,
             # definitions, classes or strata. Outcomes first seen after the horizon are not part of it.
             pool_keys = [key for key in keys if found[key]['first_at'] <= cutoff]
+            if not pool_keys:
+                # AT16: a filter can keep only outcomes first seen after the horizon. Nothing is judged by the horizon, so the
+                # request is excluded by name before classification: never classified, judged or counted in coverage.
+                reasons['no_outcome_by_horizon'] += 1
+                continue
             classified = ChainMap({key: _classified_by(found[key], cutoff) for key in pool_keys}, found)
             values, info = _request_values(connection, pool_keys, classified, decided, performance, fields, links, public, cache, request,
                                            read_sessions=False)

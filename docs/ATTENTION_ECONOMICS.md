@@ -711,7 +711,12 @@ request has comes from AT02 lineage as of `as_of`, not from the horizon. So a
 later receipt that moves an outcome to another request, such as a contradictory
 start naming another intent, changes which outcomes the request has, and with
 them its delivery: an unpinned read can then read a request `unknown` that an
-earlier read showed `verified`.
+earlier read showed `verified`. On December 17, 2026 Jo chose to keep this
+(option A in the M8 follow-ups): membership stays AT02 lineage as of `as_of` and
+is not frozen at the horizon. The case has not been observed in real data, and
+AT02's request read counts such an outcome under `outcomes_without_request` as
+`contradictory_request`, so it is visible if it starts. Pinned reads stay
+reproducible.
 A slow delivery still counts against its side, so a slowdown shows as fewer
 verified results by the horizon. Outside the comparison, the AT05 projection
 keeps judging delivery as of `as_of`, so two task links still read
@@ -725,6 +730,7 @@ applies:
 | `project_filter`, `project_filter_ambiguous`, `workflow_filter` | the read's filters, as in AT02 |
 | `partial_current_day` | anchored on the local date that contains `as_of` |
 | `follow_up_unobserved` | anchor + horizon is after `as_of` |
+| `no_outcome_by_horizon` | none of the request's outcomes kept by the read's filters was first seen by anchor + horizon (rules version 4, AT16); the request is never classified, judged for delivery or counted in coverage |
 | `changed_dimension_unknown` | the request declares no value for the changed dimension |
 | `mixed_versions` | more than one value, or the other side's value |
 | `other_version` | a value that is neither declared value |
@@ -850,10 +856,14 @@ the population digests. A rule change raises a definition version, so an earlier
 re-judged: rules version 2 (AT11) replaced version 1, which took unknown
 delivery states as of `as_of`, and rules version 3 (AT12) replaced version 2,
 whose `not_by_horizon` used the AT05 projection as of `as_of` and counted
-outcomes first seen after the horizon. With version 3, `metric_versions` reads
+outcomes first seen after the horizon. With version 3, `metric_versions` read
 `feedback_matched_comparison: 2` (its delivery values follow the new rule) and
 `feedback_matched_token_efficiency: 1`, and `comparison_key` also hashes those
-metric versions. The request shape (`version: 1`) is unchanged. A pinned read
+metric versions. Rules version 4 (AT16, December 17, 2026) replaced version 3,
+under which a filtered read failed outright when a request kept no outcome first
+seen by its horizon; version 4 excludes that request as `no_outcome_by_horizon`
+and every other request reads as before. With version 4, `metric_versions` reads
+`feedback_matched_comparison: 3` and `feedback_matched_token_efficiency: 1`. The request shape (`version: 1`) is unchanged. A pinned read
 never changes after receipts timed after its `as_of`. An unpinned read taken
 later says the same about each request, except the one-way change above and a
 change of request membership: a later receipt that moves an outcome into or out

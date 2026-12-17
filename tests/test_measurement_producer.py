@@ -3361,11 +3361,11 @@ class MatchedComparisonSeamTests(MatchedComparisonCase):
         rows, _anchor = self.delivery_pair()
         self.emit(rows)
         view = self.compare()
-        self.assertEqual((view["pinned"]["rules"]["version"], view["pinned"]["definitions"]["rules"]), (3, 3))
+        self.assertEqual((view["pinned"]["rules"]["version"], view["pinned"]["definitions"]["rules"]), (4, 4))
         self.assertEqual(view["pinned"]["definitions"]["matched_comparison"], 1)  # the request shape is unchanged
         self.assertIn("horizon", view["pinned"]["rules"]["delivery"])
-        # An earlier (rules version 2) key for the same request and as_of reads as a different comparison, never the same one.
-        with mock.patch.dict(outcome_quality.COMPARISON_RULES, {"version": 2}):
+        # An earlier (rules version 3) key for the same request and as_of reads as a different comparison, never the same one.
+        with mock.patch.dict(outcome_quality.COMPARISON_RULES, {"version": 3}):
             earlier = self.compare()
         self.assertNotEqual(earlier["comparison_key"], view["comparison_key"])
 
@@ -3373,17 +3373,17 @@ class MatchedComparisonSeamTests(MatchedComparisonCase):
         rows, _anchor = self.delivery_pair()
         self.emit(rows)
         view = self.compare()
-        self.assertEqual(view["metric_versions"], {"feedback_matched_comparison": 2, "feedback_matched_token_efficiency": 1})
+        self.assertEqual(view["metric_versions"], {"feedback_matched_comparison": 3, "feedback_matched_token_efficiency": 1})
         self.assertEqual(view["version"], 1)  # MATCHED_COMPARISON_VERSION, the request shape
         self.assertIn("One-way", view["pinned"]["rules"]["delivery"])
         self.assertIn("lineage as of as_of", view["pinned"]["rules"]["delivery"])  # membership is not frozen at the horizon
         self.assertIn("a task group naming it and no other outcome", view["pinned"]["rules"]["delivery"])
         # A consumer keyed by metric version sees a different comparison under the earlier metric version.
-        with mock.patch.dict(outcome_quality.MATCHED_COMPARISON_METRIC_VERSIONS, {"feedback_matched_comparison": 1}):
+        with mock.patch.dict(outcome_quality.MATCHED_COMPARISON_METRIC_VERSIONS, {"feedback_matched_comparison": 2}):
             self.assertNotEqual(self.compare()["comparison_key"], view["comparison_key"])
         catalog = {row["metric_id"]: row for row in metric_catalog.catalog_rows()}
         comparison = catalog["feedback_matched_comparison"]["derivation"]
-        self.assertTrue(comparison.startswith("Version 2. Comparison rules version 3."), comparison[:60])
+        self.assertTrue(comparison.startswith("Version 3. Comparison rules version 4."), comparison[:60])
         for phrase in ("One-way rule", "unknown to not_by_horizon, never back", "first seen after it never decides delivery",
                        "conflicting_link, ambiguous_attempts or invalid_boundary timed by the horizon stays unknown",
                        "For the delivery evidence", "follow AT02 lineage as of as_of", "Receipts timed after as_of never change a pinned read",
@@ -3412,6 +3412,82 @@ class MatchedComparisonSeamTests(MatchedComparisonCase):
                 facts = outcome_quality._classification(item["timed_rows"])
                 self.assertEqual(facts, {name: item[name] for name in facts})
                 self.assertIs(outcome_quality._classified_by(item, item["last_at"]), item)
+
+    def membership_state(self, view: dict, request: str = "intent-a0") -> tuple:
+        row = next((r for r in view["detail"] if r["request_id"] == request), None)
+        return (row and row["delivery"]), view["coverage"]["missing"]["after"]["delivery_unknown_by_reason"]
+
+    def test_a_filtered_request_with_no_outcome_by_its_horizon_is_an_exclusion_not_a_crash(self) -> None:
+        # AT16, the M8 empty-pool probe. intent-x starts with a def-other outcome; its only def-new outcome is first seen five
+        # days later, after the 72-hour horizon. Filtered by workflow_identity def-new, the request keeps only that late outcome,
+        # so it has nothing to judge by its horizon. Before AT16 this raised StopIteration and failed the whole read.
+        rows = []
+        for n in range(12):
+            rows += self.work(f"b{n}", "before", n) + self.work(f"a{n}", "after", n)
+        self.emit(rows)
+        filtered = {"workflow_identity": "def-new"}
+        baseline = self.compare(request=filtered)
+        t0 = self.anchor("after", 13)
+        self.emit([self.ev("outcome.started", "out-x-first", t0, parent_intent_id="intent-x", attempt_id="att-1", actor_origin="agent",
+                           workflow_identity="def-other", workflow_kind="implementation"),
+                   self.ev("outcome.started", "out-x-late", t0 + dt.timedelta(days=5), parent_intent_id="intent-x", attempt_id="att-2",
+                           actor_origin="agent", workflow_identity="def-new", workflow_kind="implementation")])
+        view = self.compare(request=filtered)
+        self.assertNotEqual(view["status"], "error", view.get("error"))
+        after = view["counts"]["after"]
+        # Counted once, under its own reason, on its side; never classified, matched or listed.
+        self.assertEqual(after["excluded_by_reason"]["no_outcome_by_horizon"], 1)
+        self.assertEqual(view["counts"]["before"]["excluded_by_reason"]["no_outcome_by_horizon"], 0)
+        self.assertEqual(after["population"], baseline["counts"]["after"]["population"] + 1)
+        self.assertEqual(after["excluded"], baseline["counts"]["after"]["excluded"] + 1)
+        self.assertEqual(after["population"], after["raw"] + after["excluded"])
+        self.assertEqual(sum(after["excluded_by_reason"].values()), after["excluded"])
+        self.assertNotIn("intent-x", {row["request_id"] for row in view["detail"]})
+        # Every request with an outcome by its horizon reads exactly as before: delivery, coverage, metrics, tokens and claims.
+        for name in ("status", "reasons", "maturity", "detail", "strata", "metrics", "tokens", "claims", "matching",
+                     "composition", "exposure", "elapsed", "change"):
+            with self.subTest(section=name):
+                self.assertEqual(view[name], baseline[name])
+        # coverage.sources describes the read (receipts ingested), not the evidence; every other coverage value is unchanged.
+        self.assertEqual({k: v for k, v in view["coverage"].items() if k != "sources"},
+                         {k: v for k, v in baseline["coverage"].items() if k != "sources"})
+        for side in ("before", "after"):
+            self.assertEqual({k: v for k, v in view["counts"][side].items() if k not in ("population", "excluded", "excluded_by_reason")},
+                             {k: v for k, v in baseline["counts"][side].items() if k not in ("population", "excluded", "excluded_by_reason")})
+            self.assertEqual(view["pinned"]["populations"][side], baseline["pinned"]["populations"][side])
+        # Unfiltered, the request keeps its def-other outcome by the horizon and is classified as before (other_version).
+        unfiltered = self.compare()
+        self.assertEqual(unfiltered["counts"]["after"]["excluded_by_reason"]["no_outcome_by_horizon"], 0)
+        # The rules text and the catalogue name the exclusion under the raised versions.
+        self.assertEqual((view["pinned"]["rules"]["version"], view["metric_versions"]["feedback_matched_comparison"]), (4, 3))
+        self.assertIn("no_outcome_by_horizon", view["pinned"]["rules"]["exclusion"])
+        catalog = {row["metric_id"]: row for row in metric_catalog.catalog_rows()}
+        self.assertIn("excluded as no_outcome_by_horizon", catalog["feedback_matched_comparison"]["derivation"])
+        self.assertEqual(unfiltered["counts"]["after"]["excluded_by_reason"]["other_version"], 1)
+
+    def test_request_membership_follows_lineage_as_of_as_of_the_documented_exception(self) -> None:
+        # AT16, the M8 membership probe, kept as the exception Jo chose on December 17, 2026 (option A): a request's outcomes are
+        # AT02 lineage as of as_of. intent-a0 has out-a0 (no link) and out-a0b (delivered 2 h after the anchor) by its horizon, so
+        # it reads verified. Weeks later a second outcome.started for out-a0b names another intent: the unpinned read loses that
+        # outcome and reads unknown (missing_link); the pinned read never changes.
+        rows = []
+        for n in range(12):
+            rows += self.work(f"b{n}", "before", n, delivered=True)
+            rows += self.work(f"a{n}", "after", n, delivered=None if n == 0 else True)
+        t0 = self.anchor("after", 0)
+        rows += [self.ev("outcome.started", "out-a0b", t0 + dt.timedelta(minutes=10), parent_intent_id="intent-a0", attempt_id="att-2",
+                         actor_origin="agent", workflow_identity="def-new", workflow_kind="implementation"),
+                 timing(self.next_seq(), "out-a0b", t0 + dt.timedelta(minutes=10), t0 + dt.timedelta(hours=2), "verified")]
+        self.emit(rows)
+        pinned_at = zulu(self.now - dt.timedelta(hours=2))
+        pinned = self.membership_state(self.compare(request={"as_of": pinned_at}))
+        self.emit([self.ev("outcome.started", "out-a0b", self.now - dt.timedelta(hours=1), parent_intent_id="intent-other", attempt_id="att-3",
+                           actor_origin="agent", workflow_identity="def-new", workflow_kind="implementation")])
+        current = self.membership_state(self.compare())
+        again = self.membership_state(self.compare(request={"as_of": pinned_at}))
+        self.assertEqual(pinned, ("verified", {}))
+        self.assertEqual(again, pinned)
+        self.assertEqual(current, ("unknown", {"missing_link": 1}))
 
 
 # --------------------------------------------------------------------------- AT08 actionable findings
