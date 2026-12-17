@@ -341,8 +341,8 @@ clone matches each registry entry's current origin first (the one read this
 run, or the most recently read one when the folder cannot be read), in
 registry order, then automatic registrations, and only then an entry's earlier
 origins; so a clone keeps its project after that checkout changes its origin or
-moves, while an origin the checkout had only briefly never captures another
-repository. Walking up from a folder, a readable `.git` folder that is not a
+moves, while an origin the checkout had only briefly never captures a
+repository that already has its own registration. Walking up from a folder, a readable `.git` folder that is not a
 repository (no valid HEAD, objects and refs) is skipped, as git skips it. The
 search stops at an invalid or unreadable `.git` file, and at a `.git` folder
 the collector cannot read: that folder then has no repository and reports
