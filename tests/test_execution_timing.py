@@ -443,8 +443,14 @@ class OwnerAtCutoffTests(unittest.TestCase):
             self.linked(9, "task-g", "out-disagree", 1, 5, 7),
             self.linked(10, "task-h", "out-reversed", 9, 4, 9),
             self.linked(11, "task-i", "out-future", 0, 700, 50),
+            # One task group naming two outcomes from the receipt that completes it: a report for neither.
+            self.linked(12, "task-j", "out-shared-a", 0, 10, 10),
+            self.linked(13, "task-j", "out-shared-b", 0, 10, 10),
+            # A clean report for one outcome alone stays a report when the group later names another outcome too.
+            self.linked(14, "task-k", "out-alone-first", 0, 10, 10),
+            self.linked(15, "task-k", "out-joined-later", 0, 10, 45),
         ]
-        reported = {"out-done-then-stale", "out-stale-then-done", "out-conflicted-later"}
+        reported = {"out-done-then-stale", "out-stale-then-done", "out-conflicted-later", "out-alone-first"}
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = {"root_id": "fixture_receipts", "producer": SOURCE, "environment": "work", "path": root / "receipts"}
@@ -466,6 +472,8 @@ class OwnerAtCutoffTests(unittest.TestCase):
                     self.assertEqual(full[SOURCE, "out-done-then-stale"]["issue"], "conflicting_delivery_link")
                     self.assertEqual(full[SOURCE, "out-stale-then-done"]["issue"], "conflicting_delivery_link")
                     self.assertEqual(full[SOURCE, "out-conflicted-later"]["issue"], "conflicting_boundary")
+                    for outcome in ("out-shared-a", "out-shared-b", "out-alone-first", "out-joined-later"):
+                        self.assertEqual(full[SOURCE, outcome]["issue"], "conflicting_delivery_link")
                 # A report is held only from the receipt that completes it: an earlier as_of has none.
                 with observatory.read_scope(connection):
                     self.assertFalse(timing.terminal_report(connection, (SOURCE, "out-stale-then-done"), timestamp(29)))

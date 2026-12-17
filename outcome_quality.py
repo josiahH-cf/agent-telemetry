@@ -3945,11 +3945,16 @@ COMPARISON_RULES = {
                 'link, attempt and boundary receipts timed by it: verified, failed or stopped when that evidence is terminal by the '
                 'horizon. When it shows only an absence (a missing link, a missing boundary or no delivery receipt), the outcome is '
                 'not_by_horizon if the read holds a terminal delivery report for it as of as_of, otherwise unknown with that '
-                'reason. A report is one of the outcome\'s own delivery sources judged on its own: a task group naming it that had '
-                'a start, an end and a terminal state without a disagreement, or its exact OA Run proof, whatever other task '
-                'groups, conflicting reports or attempts exist, in any order. A conflicting link, ambiguous attempts or an '
-                'invalid boundary timed by the horizon stays unknown with its reason. One-way: the only change a receipt timed after '
-                'the horizon can make is unknown to not_by_horizon, and an outcome first seen after the horizon never decides delivery',
+                'reason. A report is one of the outcome\'s own delivery sources judged on its own: a task group naming it and no '
+                'other outcome that had a start, an end and a terminal state without a disagreement, or its exact OA Run proof, '
+                'whatever other task groups or attempts exist and in whatever order they arrive. A report stays one when its group '
+                'later gains a conflicting report or another outcome; a disagreement or another outcome before the group was ever '
+                'clean establishes none. A conflicting link, ambiguous attempts or an '
+                'invalid boundary timed by the horizon stays unknown with its reason. One-way: for the delivery evidence (link, '
+                'attempt, boundary and terminal-report receipts) of the request\'s own outcomes, the only change a receipt timed '
+                'after the horizon can make is unknown to not_by_horizon, and an outcome first seen after the horizon never decides '
+                'delivery. The request\'s outcomes follow AT02 lineage as of as_of, so a later receipt that moves an outcome to '
+                'another request changes which outcomes it has, and with them its delivery',
     'standardization': 'direct: each stratum matched on both sides is weighted by its share of both sides\' matched requests; '
                        'a metric uses the strata whose denominator is positive on both sides and renormalizes their weights',
     'interval': 'normal approximation of the standardized difference (binary p(1-p)/n, or the Agresti-Coull p~(1-p~)/(n+z^2) with '
@@ -4117,7 +4122,8 @@ def _horizon_delivery(keys, cutoff, horizon, reported):
     not_by_horizon only when the horizon's evidence shows an absence and ``reported(key)`` holds a terminal delivery report
     for it as of as_of (``execution_timing.terminal_report``, each delivery source on its own); otherwise it is unknown for
     the reason the horizon's evidence gives. A defect timed by the horizon stays unknown with its reason whatever arrives
-    later. So the only change a receipt timed after the horizon can make is unknown -> not_by_horizon, never undone.
+    later. So for the delivery evidence of these outcomes, the only change a receipt timed after the horizon can make is
+    unknown -> not_by_horizon, never undone. Which outcomes they are follows AT02 lineage as of as_of, not the horizon.
     """
     timed_performance, timed_owners, items = horizon
     states, delivered, unknown = [], [], []
@@ -4461,8 +4467,9 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
                 reasons['other_version'] += 1
                 continue
             # Delivery and its unknown reason from the link, attempt and boundary evidence timed by the horizon (AT11), over only
-            # the request's own outcomes, first seen by the horizon, as every horizon helper below (AT12). The one late change
-            # allowed is unknown -> not_by_horizon, when the horizon shows an absence and a terminal report exists as of as_of.
+            # the request's own outcomes, first seen by the horizon, as every horizon helper below (AT12). The one late change of
+            # delivery evidence allowed is unknown -> not_by_horizon, when the horizon shows an absence and a terminal report exists
+            # as of as_of. Membership itself is AT02 lineage as of as_of, so a later contradictory start can still move an outcome.
             timed = _horizon_evidence(connection, pool_keys, found, cutoff, as_of)
             delivery, delivered_at, missing = _horizon_delivery(pool_keys, cutoff, timed, reported)
             horizon_performance, horizon_owners, horizon_found = timed

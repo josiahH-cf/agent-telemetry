@@ -3263,6 +3263,33 @@ class MatchedComparisonSeamTests(MatchedComparisonCase):
         self.assertEqual(self.stale_and_done(("stale", "done")),
                          [("unknown", {"missing_link": 1}), ("unknown", {"missing_link": 1}), ("not_by_horizon", {})])
 
+    def shared_task(self, gap: dt.timedelta) -> tuple[dict, dict]:
+        """a0 and a1 have no link by their horizons. Weeks later one task group (task-shared) names out-a0 with a start, an end
+        and a terminal state, and ``gap`` later names out-a1 with the same values; the (pinned, unpinned) summaries."""
+        self.late_pair(lambda n: self.work(f"a{n}", "after", n, delivered=None if n < 2 else True))
+
+        def late_rows(late: dt.datetime) -> list[dict]:
+            rows = [self.late_task(f"out-a{n}", late - dt.timedelta(minutes=30), task="task-shared") for n in range(2)]
+            rows[1]["at"] = zulu(late - dt.timedelta(minutes=30) + gap)
+            return rows
+        pinned, current = self.late_reads(late_rows, ["intent-a0", "intent-a1"])
+        # AT05 cannot tell which outcome a task naming two outcomes delivered: a conflicting link for each, as of the read.
+        with outcome_quality.read_scope(self.store):
+            facts = outcome_quality.performance_rows(self.store, self.now)
+        self.assertEqual((facts["out-a0"]["reason"], facts["out-a1"]["reason"]), ("conflicting_delivery_link",) * 2)
+        return ({"delivery": pinned["delivery"], "unknown": pinned["unknown_by_reason"]},
+                {"delivery": current["delivery"], "unknown": current["unknown_by_reason"]})
+
+    def test_a_task_naming_two_outcomes_is_a_terminal_report_for_neither(self) -> None:
+        # A report that cannot be established from the AT05 delivery sources keeps the horizon's unknown reason (base: the same).
+        neither = {"delivery": {"intent-a0": "unknown", "intent-a1": "unknown"}, "unknown": {"missing_link": 2}}
+        self.assertEqual(self.shared_task(dt.timedelta(0)), (neither, neither))
+
+    def test_a_clean_report_stays_a_report_when_its_task_later_names_another_outcome(self) -> None:
+        pinned, current = self.shared_task(dt.timedelta(minutes=20))
+        self.assertEqual(pinned, {"delivery": {"intent-a0": "unknown", "intent-a1": "unknown"}, "unknown": {"missing_link": 2}})
+        self.assertEqual(current, {"delivery": {"intent-a0": "not_by_horizon", "intent-a1": "unknown"}, "unknown": {"missing_link": 1}})
+
     def test_a_defect_timed_by_the_horizon_stays_unknown_with_its_reason(self) -> None:
         rows = []
         for n in range(12):
@@ -3349,14 +3376,18 @@ class MatchedComparisonSeamTests(MatchedComparisonCase):
         self.assertEqual(view["metric_versions"], {"feedback_matched_comparison": 2, "feedback_matched_token_efficiency": 1})
         self.assertEqual(view["version"], 1)  # MATCHED_COMPARISON_VERSION, the request shape
         self.assertIn("One-way", view["pinned"]["rules"]["delivery"])
+        self.assertIn("lineage as of as_of", view["pinned"]["rules"]["delivery"])  # membership is not frozen at the horizon
+        self.assertIn("a task group naming it and no other outcome", view["pinned"]["rules"]["delivery"])
         # A consumer keyed by metric version sees a different comparison under the earlier metric version.
         with mock.patch.dict(outcome_quality.MATCHED_COMPARISON_METRIC_VERSIONS, {"feedback_matched_comparison": 1}):
             self.assertNotEqual(self.compare()["comparison_key"], view["comparison_key"])
         catalog = {row["metric_id"]: row for row in metric_catalog.catalog_rows()}
         comparison = catalog["feedback_matched_comparison"]["derivation"]
-        self.assertTrue(comparison.startswith("Version 2 (comparison rules version 3)."), comparison[:60])
+        self.assertTrue(comparison.startswith("Version 2. Comparison rules version 3."), comparison[:60])
         for phrase in ("One-way rule", "unknown to not_by_horizon, never back", "first seen after it never decides delivery",
-                       "conflicting_link, ambiguous_attempts or invalid_boundary timed by the horizon stays unknown"):
+                       "conflicting_link, ambiguous_attempts or invalid_boundary timed by the horizon stays unknown",
+                       "For the delivery evidence", "follow AT02 lineage as of as_of", "Receipts timed after as_of never change a pinned read",
+                       "a task group naming two outcomes is a report for neither"):
             self.assertIn(phrase, comparison)
         self.assertTrue(catalog["feedback_matched_token_efficiency"]["derivation"].startswith("Version 1."))
 

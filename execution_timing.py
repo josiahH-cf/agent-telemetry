@@ -485,13 +485,15 @@ def terminal_report(connection: sqlite3.Connection, key, as_of: dt.datetime) -> 
     """Whether the outcome's own delivery sources hold a terminal delivery report as of ``as_of`` (AT12).
 
     A report is either a task group naming the outcome that, from its own receipts up to the first instant it named the
-    outcome and carried a start, an end and a terminal state, had them without a disagreement or a clock reversal, with both
-    boundaries at or before as_of; or the outcome's exact OA Run proof at one of the receipt times of the outcomes that could
-    prove its attempt. Each source is judged on its own, so another task group naming the outcome, a later conflicting report
-    in the same group or another attempt never removes a report, in any arrival order, and a fixed as_of always gives the
-    same answer. This is not the AT05 projection, which still resolves those disagreements to conflicting_delivery_link or
-    ambiguous_attempts. Reads only this outcome's own groups and peers from the read's memoized passes: one resolution per
-    task group, and nothing is recomputed over the store.
+    outcome and carried a start, an end and a terminal state, had them without a disagreement or a clock reversal, named no
+    other outcome (AT05 cannot tell which outcome a shared task delivered), and had both boundaries at or before as_of; or the
+    outcome's exact OA Run proof at one of the receipt times of the outcomes that could prove its attempt. Each source is
+    judged on its own, so another task group naming the outcome, another attempt, or a conflicting report or other outcome
+    that the same group gains after it was already a clean report never removes a report, in any arrival order, and a fixed
+    as_of always gives the same answer. A disagreement or another outcome in the group before it was ever clean establishes
+    no report from that group. This is not the AT05 projection, which still resolves those cases to
+    conflicting_delivery_link or ambiguous_attempts. Reads only this outcome's own groups and peers from the read's memoized
+    passes: one resolution per task group, and nothing is recomputed over the store.
     """
     import observatory
     import outcome_quality
@@ -500,19 +502,23 @@ def terminal_report(connection: sqlite3.Connection, key, as_of: dt.datetime) -> 
     links, _run_groups, candidates = _owner_links(connection, as_of)
     events, by_group = _timed_receipts(connection, as_of)
     for group in links.get(key, ()):
-        # The first instant by which the group names the outcome and carries a start, an end and a terminal state. Values and
-        # disagreements only accumulate, so the group holds a report exactly when it is clean at that instant: one resolution.
+        # The first instant by which the group names the outcome and carries a start, an end and a terminal state. Values,
+        # disagreements and named outcomes only accumulate, so the group holds a report exactly when it is clean and names this
+        # outcome alone at that instant: one resolution.
         first = dict.fromkeys(("outcome_id", "start_at", "end_at", "terminal_state"))
+        other = None  # the first instant the group names another outcome, as AT05's shared-task identities
         for index in by_group.get(group, ()):
             event_producer, records = events[index]
             for record in records:
                 at = instant(record["at"])
                 if at is None or _group_key(event_producer, record) != group:
                     continue
+                if "outcome_id" in record and record["outcome_id"] != outcome_id:
+                    other = at if other is None else min(other, at)
                 for name in first:
                     if (record.get(name) == outcome_id if name == "outcome_id" else record.get(name) is not None):
                         first[name] = at if first[name] is None else min(first[name], at)
-        if None in first.values():
+        if None in first.values() or (other is not None and other <= max(first.values())):
             continue
         start, end, state, issue, _ = _resolve_parts(_group_at(connection, as_of, group, max(first.values())))
         if issue is None and state in TASK_TERMINAL and start is not None and end is not None and start <= end <= as_of:
