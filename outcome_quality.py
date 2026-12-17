@@ -3920,6 +3920,9 @@ def downstream_use_view(connection, parsed, *, managed=None, portfolio=None):
 MATCHED_COMPARISON_VERSION = 1
 MATCHED_COMPARISON_DEFINITION = 'docs/ATTENTION_ECONOMICS.md#matched-period-comparison-2026-12-16-at07'
 MATCHED_COMPARISON_METRICS = {'comparison': 'feedback_matched_comparison', 'tokens': 'feedback_matched_token_efficiency'}
+# feedback_matched_comparison version 2 (AT12): its delivery values follow COMPARISON_RULES version 3. The request shape
+# (MATCHED_COMPARISON_VERSION) and the token efficiency metric are unchanged.
+MATCHED_COMPARISON_METRIC_VERSIONS = {'feedback_matched_comparison': 2, 'feedback_matched_token_efficiency': 1}
 COMPARISON_FIELDS = frozenset({'version', 'change_at', 'changed_dimension', 'before', 'after', 'dates', 'horizon_hours'})
 COMPARISON_DEFAULT_DATES = 28
 COMPARISON_MAX_DATES = 91
@@ -3935,13 +3938,18 @@ COMPARISON_CHANGED = {
 COMPARISON_MATCH = ('project', 'workflow_family', 'originating_system', 'provider', 'client', 'workload_class',
                     'requested_model', 'requested_effort', 'workflow_definition')
 COMPARISON_RULES = {
-    # Version 2 (AT11): delivery is judged at each request's horizon; a version-1 comparison key reads as a different comparison.
-    'version': 2, 'min_matched_per_side': 10, 'max_coverage_change_pp': 10.0, 'interval_z': 1.96,
-    'delivery': 'judged at anchor + horizon from only the link, attempt and boundary receipts timed by it: verified, failed or stopped '
-                'when that evidence is terminal by the horizon; not_by_horizon when it is not, but the read shows the outcome terminal '
-                'later; otherwise unknown with the reason the horizon\'s evidence gives (a conflicting link, a missing link, ambiguous '
-                'attempts, a missing or invalid boundary). A receipt timed after the horizon never creates a conflict, attempt or '
-                'boundary for the request',
+    # Version 2 (AT11): delivery is judged at each request's horizon. Version 3 (AT12): the one-way rule, over only the
+    # request's own outcomes. An earlier comparison key reads as a different comparison and is never re-judged.
+    'version': 3, 'min_matched_per_side': 10, 'max_coverage_change_pp': 10.0, 'interval_z': 1.96,
+    'delivery': 'judged at anchor + horizon over only the request\'s own outcomes, those first seen by the horizon, from only the '
+                'link, attempt and boundary receipts timed by it: verified, failed or stopped when that evidence is terminal by the '
+                'horizon. When it shows only an absence (a missing link, a missing boundary or no delivery receipt), the outcome is '
+                'not_by_horizon if the read holds a terminal delivery report for it as of as_of, otherwise unknown with that '
+                'reason. A report is one of the outcome\'s own delivery sources judged on its own: a task group naming it that had '
+                'a start, an end and a terminal state without a disagreement, or its exact OA Run proof, whatever other task '
+                'groups, conflicting reports or attempts exist, in any order. A conflicting link, ambiguous attempts or an '
+                'invalid boundary timed by the horizon stays unknown with its reason. One-way: the only change a receipt timed after '
+                'the horizon can make is unknown to not_by_horizon, and an outcome first seen after the horizon never decides delivery',
     'standardization': 'direct: each stratum matched on both sides is weighted by its share of both sides\' matched requests; '
                        'a metric uses the strata whose denominator is positive on both sides and renormalizes their weights',
     'interval': 'normal approximation of the standardized difference (binary p(1-p)/n, or the Agresti-Coull p~(1-p~)/(n+z^2) with '
@@ -4096,13 +4104,20 @@ def _horizon_evidence(connection, keys, found, cutoff, as_of):
     return performance, {key: owner for key, owner in owners.items() if owner}, items
 
 
-def _horizon_delivery(keys, found, performance, owners, cutoff, horizon):
-    """(state, first verified delivery, unknown reason): the AT05 delivery projection, judged at ``cutoff``.
+# The horizon's evidence shows only an absence (no link, no end boundary or no delivery receipt at all); any other unknown
+# reason (conflicting_link, ambiguous_attempts, invalid_boundary) is a defect timed by the horizon.
+DELIVERY_ABSENCE = ('missing_link', 'missing_boundary', 'not_classified')
 
-    ``horizon`` is ``_horizon_evidence``: a terminal state counts only when its boundary and receipts are timed by the cutoff.
-    An outcome that is not terminal by then is not_by_horizon when the read's own projection (``performance`` and ``owners``
-    as of as_of) shows it terminal later; otherwise it is unknown for the reason the horizon's evidence gives, so a later
-    conflict, attempt or boundary changes neither the state nor the reason.
+
+def _horizon_delivery(keys, cutoff, horizon, reported):
+    """(state, first verified delivery, unknown reason): the AT05 delivery projection, judged at ``cutoff`` (AT11, AT12).
+
+    ``keys`` are the request's own outcomes, first seen by the cutoff. ``horizon`` is ``_horizon_evidence``: a terminal state
+    counts only when its boundary and receipts are timed by the cutoff. An outcome that is not terminal by then is
+    not_by_horizon only when the horizon's evidence shows an absence and ``reported(key)`` holds a terminal delivery report
+    for it as of as_of (``execution_timing.terminal_report``, each delivery source on its own); otherwise it is unknown for
+    the reason the horizon's evidence gives. A defect timed by the horizon stays unknown with its reason whatever arrives
+    later. So the only change a receipt timed after the horizon can make is unknown -> not_by_horizon, never undone.
     """
     timed_performance, timed_owners, items = horizon
     states, delivered, unknown = [], [], []
@@ -4116,9 +4131,9 @@ def _horizon_delivery(keys, found, performance, owners, cutoff, horizon):
                 delivered.append(at)
             else:
                 states.append(state)
-        elif state in DELIVERY_TERMINAL or _outcome_delivery(key, found[key], performance, owners) in DELIVERY_TERMINAL:
+        elif state in DELIVERY_TERMINAL or (state in DELIVERY_ABSENCE and reported(key)):
             states.append('not_by_horizon')
-        elif state != 'not_classified' or key[1] in timed_performance:
+        elif state != 'not_classified':
             states.append('unknown')
             unknown.append(state)
     if not states:  # no outcome of the request had a delivery-relevant receipt by the horizon
@@ -4356,9 +4371,19 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
     as_of, zone, filters, horizon = parsed['as_of'], parsed['zone'], parsed['filters'], spec['horizon']
     dimension, declared = spec['dimension'], spec['values']
     performance = performance_rows(connection, as_of)
-    owners = _owner_delivery(connection, as_of)
     fields = read_memo(connection, ('feedback_outcome_fields', as_of), lambda: economics.outcome_fields(connection, as_of=as_of))
     found, decided = lineage(connection, as_of)
+    report_cache = {}
+
+    def reported(key):
+        """A terminal delivery report for the outcome as of as_of: terminal in the read's own AT05 projection (a subset),
+        else in any one of its own delivery sources on its own (execution_timing.terminal_report). Asked only of an outcome
+        whose horizon shows an absence."""
+        if key not in report_cache:
+            report_cache[key] = (_outcome_delivery(key, found[key], performance, None) in DELIVERY_TERMINAL
+                                 or execution_timing.terminal_report(connection, key, as_of))
+        return report_cache[key]
+
     links, public = consumer._oa_project_codes(connection)
     # Receipts as they stood at as_of: a later receipt never adds an owner, a session or usage to this read.
     receipts = _receipts_at(connection, as_of)
@@ -4435,23 +4460,26 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
             if changed != declared[side]:
                 reasons['other_version'] += 1
                 continue
-            # Delivery and its unknown reason from the link, attempt and boundary evidence timed by the horizon (AT11).
-            timed = _horizon_evidence(connection, keys, found, cutoff, as_of)
-            delivery, delivered_at, missing = _horizon_delivery(keys, found, performance, owners, cutoff, timed)
+            # Delivery and its unknown reason from the link, attempt and boundary evidence timed by the horizon (AT11), over only
+            # the request's own outcomes, first seen by the horizon, as every horizon helper below (AT12). The one late change
+            # allowed is unknown -> not_by_horizon, when the horizon shows an absence and a terminal report exists as of as_of.
+            timed = _horizon_evidence(connection, pool_keys, found, cutoff, as_of)
+            delivery, delivered_at, missing = _horizon_delivery(pool_keys, cutoff, timed, reported)
             horizon_performance, horizon_owners, horizon_found = timed
-            bounded = _horizon_items(keys, horizon_found, cutoff)
-            facts, history, *_rest = _request_evidence(keys, bounded, horizon_performance, horizon_owners, cutoff)
-            units = _intervention_units(request, _command_units(found, keys, cutoff))[0]
+            bounded = _horizon_items(pool_keys, horizon_found, cutoff)
+            facts, history, *_rest = _request_evidence(pool_keys, bounded, horizon_performance, horizon_owners, cutoff)
+            units = _intervention_units(request, _command_units(found, pool_keys, cutoff))[0]
             touches = sum(1 for unit in units if len(unit_owners[unit]) == 1)
             # One rule with involvement and result_evidence: corrections are unshared intervention units of category correction.
             corrections = sum(1 for unit, data in units.items()
                               if len(unit_owners[unit]) == 1 and _unit_category(data['categories'])[0] == 'correction')
-            measured = any(found[key]['origin_at'] is not None and found[key]['origin_at'] <= cutoff for key in keys)
+            measured = any(found[key]['origin_at'] is not None and found[key]['origin_at'] <= cutoff for key in pool_keys)
             repaired = any(info['roles'][key] == 'repair' for key in pool_keys)
             needs_changes = facts['needs_changes']['state'] == 'observed'
-            bounds = [at for key in keys if (at := (horizon_owners.get(key) or {}).get('end') or (horizon_owners.get(key) or {}).get('start'))
-                      is not None and at <= cutoff]
-            last = max([at for at in (_last_receipt(keys, found, receipts[0], cutoff), *bounds) if at is not None], default=None)
+            bounds = [at for key in pool_keys
+                      if (at := (horizon_owners.get(key) or {}).get('end') or (horizon_owners.get(key) or {}).get('start')) is not None
+                      and at <= cutoff]
+            last = max([at for at in (_last_receipt(pool_keys, found, receipts[0], cutoff), *bounds) if at is not None], default=None)
             records.append({
                 'request': request, 'keys': keys, 'pool_keys': pool_keys, 'anchor': anchor, 'cutoff': cutoff, 'values': values,
                 'source_versions': sorted(v for v in versions if isinstance(v, str) and outcomes.IDENTIFIER_RE.fullmatch(v)), 'eligible': True,
@@ -4460,7 +4488,7 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
                 'accepted': facts['accepted']['state'] == 'accepted', 'used': facts['used']['state'] == 'used',
                 'use_evidenced': facts['used']['state'] in ('used', 'not-used'), 'measured': measured, 'touches': touches if measured else 0,
                 'rework': repaired or corrections > 0 or needs_changes,
-                'downstream': any(first_use.get(key) is not None and first_use[key] <= cutoff for key in keys),
+                'downstream': any(first_use.get(key) is not None and first_use[key] <= cutoff for key in pool_keys),
                 'attended': attended.get(request, False),
                 'time_to_result': (delivered_at - anchor).total_seconds() if delivered_at else None,
                 'span': (last - anchor).total_seconds() if last else 0.0})
@@ -4681,7 +4709,8 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
                    'result_evidence': RESULT_EVIDENCE_VERSION, 'downstream_use': DOWNSTREAM_USE_VERSION}
     bounds = {side: {key: (_feedback_iso(value) if isinstance(value, dt.datetime) else value) for key, value in windows[side].items()}
               for side in COMPARISON_SIDES}
-    identity = {'contract': FEEDBACK_CONTRACT, 'definitions': definitions, 'timezone': parsed['timezone'], 'as_of': _feedback_iso(as_of),
+    identity = {'contract': FEEDBACK_CONTRACT, 'definitions': definitions, 'metric_versions': MATCHED_COMPARISON_METRIC_VERSIONS,
+                'timezone': parsed['timezone'], 'as_of': _feedback_iso(as_of),
                 'filters': filters, 'change_at': _feedback_iso(spec['change_at']), 'changed_dimension': dimension, 'values': declared,
                 'dates': spec['dates'], 'horizon_hours': spec['horizon_hours'],
                 'windows': {side: [bounds[side]['start_at'], bounds[side]['end_at']] for side in COMPARISON_SIDES}}
@@ -4702,7 +4731,7 @@ def matched_comparison_view(connection, parsed, *, generation=None, attention=No
         'status': status, 'reasons': reasons, 'maturity': 'provisional' if maturity else 'mature', 'maturity_reasons': maturity,
         'next_observation': following[0] if following else None, 'next_observations': following,
         'version': MATCHED_COMPARISON_VERSION, 'definition': MATCHED_COMPARISON_DEFINITION,
-        'metric_ids': dict(MATCHED_COMPARISON_METRICS), 'metric_versions': {metric: 1 for metric in MATCHED_COMPARISON_METRICS.values()},
+        'metric_ids': dict(MATCHED_COMPARISON_METRICS), 'metric_versions': dict(MATCHED_COMPARISON_METRIC_VERSIONS),
         'basis': MATCHED_COMPARISON_BASIS, 'comparison_key': key,
         'change': {'at': _feedback_iso(spec['change_at']), 'local_date': spec['change_day'].isoformat(), 'dimension': dimension,
                    'before': declared['before'], 'after': declared['after'],

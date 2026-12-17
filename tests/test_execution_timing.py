@@ -426,6 +426,52 @@ class OwnerAtCutoffTests(unittest.TestCase):
                     early = timing.owner_outcome_at(connection, (SOURCE, "out-late-conflict"), timestamp(100), as_of)
                     self.assertEqual((early["state"], early["issue"], early["attempts"], early["failed_attempts"]), ("failed", None, 1, 1))
 
+    def test_terminal_report_judges_each_task_group_on_its_own(self):
+        """AT12: a terminal delivery report is one task group naming the outcome with a start, an end and a terminal state."""
+        rows = [
+            # A report, then a stale second task (a start only) naming the outcome; and the same two in the other order.
+            self.linked(1, "task-a", "out-done-then-stale", 0, 10, 10),
+            self.linked(2, "task-b", "out-done-then-stale", 5, None, 20),
+            self.linked(3, "task-c", "out-stale-then-done", 0, None, 5),
+            self.linked(4, "task-d", "out-stale-then-done", 6, 12, 30),
+            # A report, then a disagreeing report in the same group.
+            self.linked(5, "task-e", "out-conflicted-later", 0, 8, 8),
+            self.linked(6, "task-e", "out-conflicted-later", 0, 9, 40, terminal_state="failed"),
+            # Never a report: a start only, a disagreement from the first receipt, a clock reversal, an end after as_of.
+            self.linked(7, "task-f", "out-open", 0, None, 3),
+            self.linked(8, "task-g", "out-disagree", 0, 5, 7),
+            self.linked(9, "task-g", "out-disagree", 1, 5, 7),
+            self.linked(10, "task-h", "out-reversed", 9, 4, 9),
+            self.linked(11, "task-i", "out-future", 0, 700, 50),
+        ]
+        reported = {"out-done-then-stale", "out-stale-then-done", "out-conflicted-later"}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = {"root_id": "fixture_receipts", "producer": SOURCE, "environment": "work", "path": root / "receipts"}
+            write_lines(root / "receipts" / "evidence.jsonl", rows)
+            as_of = timestamp(600)
+            with closing(observatory.connect_store(root / "state" / observatory.STORE_NAME)) as connection:
+                outcomes.ingest_receipt_root(connection, source, NOW)
+                with observatory.read_scope(connection):
+                    full = timing.owner_outcomes(connection, as_of)
+                    for outcome in sorted({row["outcome_id"] for row in rows} | {"out-unlinked"}):
+                        key = (SOURCE, outcome)
+                        with self.subTest(outcome=outcome):
+                            self.assertEqual(timing.terminal_report(connection, key, as_of), outcome in reported)
+                            owner = full.get(key) or {}
+                            # The AT05 owner entry at as_of being terminal implies a report (the comparison's cheap first check).
+                            if owner and not owner.get("issue") and owner.get("start") and owner.get("end"):
+                                self.assertTrue(timing.terminal_report(connection, key, as_of))
+                    # Outside the report the AT05 owner pass still resolves two links or a disagreement to an issue.
+                    self.assertEqual(full[SOURCE, "out-done-then-stale"]["issue"], "conflicting_delivery_link")
+                    self.assertEqual(full[SOURCE, "out-stale-then-done"]["issue"], "conflicting_delivery_link")
+                    self.assertEqual(full[SOURCE, "out-conflicted-later"]["issue"], "conflicting_boundary")
+                # A report is held only from the receipt that completes it: an earlier as_of has none.
+                with observatory.read_scope(connection):
+                    self.assertFalse(timing.terminal_report(connection, (SOURCE, "out-stale-then-done"), timestamp(29)))
+                with observatory.read_scope(connection):
+                    self.assertTrue(timing.terminal_report(connection, (SOURCE, "out-stale-then-done"), timestamp(30)))
+
 
 if __name__ == "__main__":
     unittest.main()

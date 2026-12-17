@@ -659,19 +659,35 @@ receipts, and the request's classification: the changed dimension, workload
 class, workflow definition, source version and every held-constant value. So a
 later receipt carrying a new version never moves a request into
 `mixed_versions` or another stratum. An outcome first seen after the horizon is
-not part of the request.
+not part of the request: it never decides delivery or any other fact, so a
+retry that starts after the horizon cannot deliver the request.
 
-Delivery is judged at the horizon from only the link, attempt and boundary
-receipts timed by it (rules version 2, AT11). A request is `verified`, `failed`
-or `stopped` when that evidence is terminal by the horizon. It is
-`not_by_horizon` when it is not, but the read shows the outcome terminal later,
-including a receipt timed after the horizon that reports an earlier boundary.
-Otherwise it is `unknown`, with the reason the horizon's evidence gives:
-`conflicting_link`, `missing_link`, `ambiguous_attempts`, `missing_boundary` or
-`invalid_boundary`. A second task link, attempt or boundary received after the
-horizon creates no conflict for the request and changes neither its state nor
-its unknown reason; one received by the horizon still counts. Outside the
-comparison, the AT05 projection keeps judging delivery as of `as_of`.
+Delivery is judged at the horizon over the request's own outcomes, from only
+the link, attempt and boundary receipts timed by it (rules version 3, AT12;
+version 2 was AT11). An outcome is `verified`, `failed` or `stopped` when that
+evidence is terminal by the horizon. When it shows only an absence
+(`missing_link`, `missing_boundary` or no delivery receipt at all), the outcome
+is `not_by_horizon` if the read holds a terminal delivery report for it as of
+`as_of`, and otherwise `unknown` with that reason. A terminal delivery report is
+one of the outcome's own delivery sources judged on its own: a task group naming
+the outcome that had a start, an end and a terminal state (verified, failed or
+stopped) without a disagreement, or the outcome's exact OA Run proof. It counts
+even when other receipts add a second task, a conflicting report or another
+attempt, in whatever order they arrive. A defect timed by the horizon
+(`conflicting_link`, `ambiguous_attempts` or `invalid_boundary`) stays `unknown`
+with its reason, whatever arrives later. The request takes its strongest
+outcome state: `verified`, `failed`, `stopped`, `not_by_horizon`, then
+`unknown`.
+
+This is the one-way rule Jo chose on December 16, 2026. The only change a
+receipt timed after the horizon can make is `unknown` to `not_by_horizon`, when
+it completes a terminal report for one of the request's own outcomes, and it
+never moves back. No receipt timed after the horizon makes a request `unknown`
+or changes its unknown reason.
+A slow delivery still counts against its side, so a slowdown shows as fewer
+verified results by the horizon. Outside the comparison, the AT05 projection
+keeps judging delivery as of `as_of`, so two task links still read
+`conflicting_delivery_link` there.
 
 An eligible request in a window is excluded by the first reason that
 applies:
@@ -756,7 +772,11 @@ no denominator, a gated evidence source is absent on both sides
 (`no_evidence:<gate>`), or a gated coverage changes by more than 10 percentage
 points (`coverage_changed:<gate>`). So better coverage is never reported as
 improvement. Delivery after the horizon is `not_by_horizon`, never a verified
-result.
+result. Under the one-way rule, a terminal report that arrives after the
+horizon can only move a request from `unknown` to `not_by_horizon`. That raises
+its side's delivery coverage and the denominator of `verified_given_evidence`,
+so the delivery gate is re-evaluated, but it never changes the
+`verified_results` numerator.
 
 `elapsed` reports `time_to_result` (anchor to first delivery) and `span`
 (anchor to the last receipt or owner timing). Both use the horizon cut, give
@@ -800,7 +820,14 @@ receipt timed before `as_of` but ingested later (a backfill) changes the
 population digests. A rule change raises a definition version, so an earlier
 `comparison_key` reads as a different comparison and is never silently
 re-judged: rules version 2 (AT11) replaced version 1, which took unknown
-delivery states as of `as_of`.
+delivery states as of `as_of`, and rules version 3 (AT12) replaced version 2,
+whose `not_by_horizon` used the AT05 projection as of `as_of` and counted
+outcomes first seen after the horizon. With version 3, `metric_versions` reads
+`feedback_matched_comparison: 2` (its delivery values follow the new rule) and
+`feedback_matched_token_efficiency: 1`, and `comparison_key` also hashes those
+metric versions. The request shape (`version: 1`) is unchanged. A pinned read
+never changes after receipts timed after its `as_of`. An unpinned read taken
+later says the same about each request, except the one-way change above.
 
 ### Synthetic example
 
@@ -847,3 +874,7 @@ from the returned strata rows alone.
   reads. Explicit turn portions are tokens without classes.
 - Rollback: revert the AT07 commit. It adds a reader, two catalog rows and this
   section. It stores nothing, so no data needs repair.
+- AT12 rollback: revert the AT12 commit forward on current main. Rules return to
+  version 2 and `feedback_matched_comparison` to version 1, so keys taken under
+  version 3 read as a different comparison again. Nothing is stored, so no data
+  needs repair; the next collection regenerates the catalog row.

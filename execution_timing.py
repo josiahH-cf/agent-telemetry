@@ -427,10 +427,8 @@ def _owner_links(connection, as_of):
 def owner_outcome_at(connection: sqlite3.Connection, key, cutoff: dt.datetime, as_of: dt.datetime) -> dict | None:
     """``owner_outcomes(connection, cutoff).get(key)``, derived from only this outcome's own link, attempt and boundary
     receipts timed by ``cutoff`` (``cutoff <= as_of``), without recomputing every owner at that cutoff."""
-    import outcome_quality
-
     producer, outcome_id = key
-    links, run_groups, candidates = _owner_links(connection, as_of)
+    links, run_groups, _candidates = _owner_links(connection, as_of)
     tasks = []
     for group in links.get(key, ()):
         events = _group_at(connection, as_of, group, cutoff)
@@ -454,8 +452,16 @@ def owner_outcome_at(connection: sqlite3.Connection, key, cutoff: dt.datetime, a
             if start is not None and issue is None and (end is None or start <= end):
                 runs.append(state if end is not None else None)
         return _linked_owner(tasks, runs)
-    import observatory
+    return _oa_proof_at(connection, key, cutoff, as_of)
 
+
+def _oa_proof_at(connection, key, cutoff, as_of):
+    """The outcome's exact single-attempt OA Run proof from its receipts timed by ``cutoff``, unless another outcome proves
+    the same attempt by then (as in _implementations); None otherwise."""
+    import observatory
+    import outcome_quality
+
+    producer, outcome_id = key
     if producer != "obsidian-agent" or not observatory.has_table(connection, "outcome_events"):
         return None
     by_outcome = outcome_quality._receipts(connection)[0]
@@ -466,9 +472,65 @@ def owner_outcome_at(connection: sqlite3.Connection, key, cutoff: dt.datetime, a
     if evidence is None:
         return None
     # An attempt proven by two outcomes at the cutoff proves neither, as in _implementations.
+    candidates = _owner_links(connection, as_of)[2]
     owners = sum(1 for peer in candidates.get(evidence["attempt"], ())
                  if (other := _implementation(by_outcome[peer], cutoff)) is not None and other["attempt"] == evidence["attempt"])
     return evidence if owners == 1 else None
+
+
+TASK_TERMINAL = ("verified", "failed", "stopped")
+
+
+def terminal_report(connection: sqlite3.Connection, key, as_of: dt.datetime) -> bool:
+    """Whether the outcome's own delivery sources hold a terminal delivery report as of ``as_of`` (AT12).
+
+    A report is either a task group naming the outcome that, from its own receipts up to the first instant it named the
+    outcome and carried a start, an end and a terminal state, had them without a disagreement or a clock reversal, with both
+    boundaries at or before as_of; or the outcome's exact OA Run proof at one of the receipt times of the outcomes that could
+    prove its attempt. Each source is judged on its own, so another task group naming the outcome, a later conflicting report
+    in the same group or another attempt never removes a report, in any arrival order, and a fixed as_of always gives the
+    same answer. This is not the AT05 projection, which still resolves those disagreements to conflicting_delivery_link or
+    ambiguous_attempts. Reads only this outcome's own groups and peers from the read's memoized passes: one resolution per
+    task group, and nothing is recomputed over the store.
+    """
+    import observatory
+    import outcome_quality
+
+    producer, outcome_id = key
+    links, _run_groups, candidates = _owner_links(connection, as_of)
+    events, by_group = _timed_receipts(connection, as_of)
+    for group in links.get(key, ()):
+        # The first instant by which the group names the outcome and carries a start, an end and a terminal state. Values and
+        # disagreements only accumulate, so the group holds a report exactly when it is clean at that instant: one resolution.
+        first = dict.fromkeys(("outcome_id", "start_at", "end_at", "terminal_state"))
+        for index in by_group.get(group, ()):
+            event_producer, records = events[index]
+            for record in records:
+                at = instant(record["at"])
+                if at is None or _group_key(event_producer, record) != group:
+                    continue
+                for name in first:
+                    if (record.get(name) == outcome_id if name == "outcome_id" else record.get(name) is not None):
+                        first[name] = at if first[name] is None else min(first[name], at)
+        if None in first.values():
+            continue
+        start, end, state, issue, _ = _resolve_parts(_group_at(connection, as_of, group, max(first.values())))
+        if issue is None and state in TASK_TERMINAL and start is not None and end is not None and start <= end <= as_of:
+            return True
+    if producer != "obsidian-agent" or not observatory.has_table(connection, "outcome_events"):
+        return False
+    by_outcome = outcome_quality._receipts(connection)[0]
+    rows = by_outcome.get(outcome_id, ())
+    ends = [at for r in rows if r["kind"] == "outcome.disposition" and r.get("disposition") in ("satisfied", "stopped")
+            and isinstance(r.get("attempt_id"), str) and outcome_id in candidates.get(r["attempt_id"], ())
+            and (at := instant(r.get("at"))) is not None and at <= as_of]
+    if not ends:
+        return False  # no terminal disposition of a proof candidate by as_of: no OA Run proof at any time
+    peers = {peer for r in rows if r["kind"] == "outcome.disposition" and isinstance(r.get("attempt_id"), str)
+             for peer in candidates.get(r["attempt_id"], ())}
+    times = {at for peer in peers for r in by_outcome.get(peer, ())
+             if (at := instant(r.get("at"))) is not None and min(ends) <= at <= as_of}
+    return any(_oa_proof_at(connection, key, cutoff, as_of) is not None for cutoff in sorted(times))
 
 
 def _receipt_observations(connection: sqlite3.Connection, as_of: dt.datetime):

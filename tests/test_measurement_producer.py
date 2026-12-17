@@ -3099,17 +3099,266 @@ class MatchedComparisonSeamTests(MatchedComparisonCase):
         self.assertEqual(self.delivery_of(view, "intent-a0"), "not_by_horizon")
         self.assertEqual(view["metrics"]["verified_results"]["matched"]["after"]["numerator"], 11)
 
+    # AT12: the one-way rule. A request's delivery reads the same pinned and unpinned, except that a request whose horizon
+    # evidence shows only an absence reads not_by_horizon once a terminal delivery report for one of its own outcomes
+    # arrives, and never moves back. Adapted from the five LateEvidence probes of the M7 follow-up checks.
+
+    def late_summary(self, view: dict, requests: list[str]) -> dict:
+        metrics = view["metrics"]
+        return {"delivery": {request: self.delivery_of(view, request) for request in requests},
+                "unknown_by_reason": view["coverage"]["missing"]["after"]["delivery_unknown_by_reason"],
+                "after_delivery_coverage": metrics["delivery_coverage"]["matched"]["after"],
+                "claims": {name: (metrics[name]["claim"], metrics[name].get("withheld_reasons"), metrics[name]["matched"]["after"])
+                           for name in ("verified_results", "verified_given_evidence")}}
+
+    def late_pair(self, after_rows) -> None:
+        rows = []
+        for n in range(12):
+            rows += self.work(f"b{n}", "before", n, delivered=True)
+        for n in range(12):
+            rows += after_rows(n)
+        self.emit(rows)
+
+    def late_reads(self, late_rows, requests: list[str]) -> tuple[dict, dict]:
+        """(pinned, unpinned) summaries around receipts timed weeks after every request's horizon; the pinned read reproduces."""
+        pinned_at = zulu(self.now - dt.timedelta(hours=2))
+        pinned = self.compare(request={"as_of": pinned_at})
+        late = self.now - dt.timedelta(hours=1)
+        for request in requests:
+            self.assertGreater(late - self.anchor("after", int(request[len("intent-a"):])), dt.timedelta(days=7))
+        self.emit(late_rows(late))
+        current = self.compare()
+        self.assertEqual(self.late_summary(self.compare(request={"as_of": pinned_at}), requests), self.late_summary(pinned, requests),
+                         "a pinned read never changes")
+        return self.late_summary(pinned, requests), self.late_summary(current, requests)
+
+    def test_a_late_second_task_never_moves_a_not_by_horizon_request_to_unknown(self) -> None:
+        # a0, a1 are delivered five days after their anchors (after the 72-hour horizon); weeks later a receipt names a second
+        # task for each outcome. Base (rules version 2): pinned not_by_horizon, unpinned unknown (missing_link: 2), 10/12.
+        def after(n: int) -> list[dict]:
+            rows = self.work(f"a{n}", "after", n, delivered=None if n < 2 else True)
+            if n < 2:
+                t0 = self.anchor("after", n)
+                rows.append(timing(self.next_seq(), f"out-a{n}", t0 + dt.timedelta(days=5), t0 + dt.timedelta(days=5, hours=1), "verified"))
+            return rows
+        self.late_pair(after)
+        requests = ["intent-a0", "intent-a1"]
+        pinned, current = self.late_reads(lambda late: [self.late_task(f"out-a{n}", late) for n in range(2)], requests)
+        self.assertEqual(current, pinned)
+        self.assertEqual(pinned["delivery"], dict.fromkeys(requests, "not_by_horizon"))
+        self.assertEqual((pinned["unknown_by_reason"], pinned["after_delivery_coverage"]["numerator"]), ({}, 12))
+        self.assertEqual({name: claim[0] for name, claim in current["claims"].items()},
+                         {"verified_results": "comparable", "verified_given_evidence": "comparable"})
+        # Outside the comparison the AT05 projection still sees the conflict as of the read.
+        with outcome_quality.read_scope(self.store):
+            self.assertEqual(outcome_quality.performance_rows(self.store, self.now)["out-a0"]["reason"], "conflicting_delivery_link")
+
+    def test_a_late_retry_first_seen_after_the_horizon_never_decides_delivery(self) -> None:
+        # a0, a1 have no link by their horizon; weeks later a retry outcome of each request starts and is delivered.
+        # Base: unpinned not_by_horizon with coverage 12/12.
+        self.late_pair(lambda n: self.work(f"a{n}", "after", n, delivered=None if n < 2 else True))
+
+        def late_rows(late: dt.datetime) -> list[dict]:
+            rows = []
+            for n in range(2):
+                oid = f"out-a{n}-retry"
+                rows += [self.ev("outcome.started", oid, late - dt.timedelta(hours=1), parent_intent_id=f"intent-a{n}", attempt_id="att-2",
+                                 actor_origin="agent", workflow_identity="def-new", workflow_kind="implementation"),
+                         timing(self.next_seq(), oid, late - dt.timedelta(hours=1), late, "verified")]
+            return rows
+        pinned, current = self.late_reads(late_rows, ["intent-a0", "intent-a1"])
+        self.assertEqual(current, pinned)
+        self.assertEqual(current["delivery"], {"intent-a0": "unknown", "intent-a1": "unknown"})
+        self.assertEqual((current["unknown_by_reason"], current["after_delivery_coverage"]["numerator"]), ({"missing_link": 2}, 10))
+
+    def test_an_outcome_first_seen_after_the_horizon_never_decides_delivery(self) -> None:
+        # One read: a0 has no link by its horizon, and a retry outcome is first seen and delivered five days after the anchor.
+        # Base: a0 read not_by_horizon with coverage 12/12.
+        def after(n: int) -> list[dict]:
+            rows = self.work(f"a{n}", "after", n, delivered=None if n == 0 else True)
+            if n == 0:
+                t0 = self.anchor("after", 0) + dt.timedelta(days=5)
+                rows += [self.ev("outcome.started", "out-a0-retry", t0, parent_intent_id="intent-a0", attempt_id="att-2", actor_origin="agent",
+                                 workflow_identity="def-new", workflow_kind="implementation"),
+                         timing(self.next_seq(), "out-a0-retry", t0, t0 + dt.timedelta(hours=1), "verified")]
+            return rows
+        self.late_pair(after)
+        view = self.compare()
+        self.assertEqual(self.delivery_of(view, "intent-a0"), "unknown")
+        self.assertEqual(view["coverage"]["missing"]["after"]["delivery_unknown_by_reason"], {"missing_link": 1})
+        self.assertEqual(view["metrics"]["delivery_coverage"]["matched"]["after"]["numerator"], 11)
+        self.assertEqual(view["counts"]["after"]["matched"], 12)  # the retry adds no request
+
+    def test_a_late_delivery_link_is_the_one_permitted_change_and_never_moves_back(self) -> None:
+        # a0, a1: no delivery link by the horizon; weeks later a verified task interval (start, end and receipt) arrives.
+        self.late_pair(lambda n: self.work(f"a{n}", "after", n, delivered=None if n < 2 else True))
+        requests = ["intent-a0", "intent-a1"]
+        pinned_at = zulu(self.now - dt.timedelta(hours=2))
+        pinned, current = self.late_reads(
+            lambda late: [timing(self.next_seq(), f"out-a{n}", late - dt.timedelta(minutes=30), late, "verified") for n in range(2)], requests)
+        self.assertEqual(pinned["delivery"], dict.fromkeys(requests, "unknown"))
+        self.assertEqual((pinned["unknown_by_reason"], pinned["after_delivery_coverage"]["numerator"]), ({"missing_link": 2}, 10))
+        self.assertEqual(current["delivery"], dict.fromkeys(requests, "not_by_horizon"))
+        self.assertEqual((current["unknown_by_reason"], current["after_delivery_coverage"]["numerator"]), ({}, 12))
+        # Never a verified result: the late delivery counts against its side.
+        self.assertEqual(current["claims"]["verified_results"][2], pinned["claims"]["verified_results"][2])
+        # Never back: a second task and another attempt arrive later still; the request stays not_by_horizon.
+        later = self.now - dt.timedelta(minutes=30)
+        self.emit([row for n in range(2) for row in (self.late_task(f"out-a{n}", later, task="task-third", state="failed"),
+                                                      self.ev("session.bound", f"out-a{n}", later, attempt_id="att-9"))])
+        self.assertEqual(self.late_summary(self.compare(), requests), current)
+        self.assertEqual(self.late_summary(self.compare(request={"as_of": pinned_at}), requests), pinned)
+
+    def test_a_late_end_boundary_is_the_one_permitted_change_and_never_moves_back(self) -> None:
+        # a0, a1: a task start by the horizon but no end (missing_boundary); the end arrives weeks later.
+        def after(n: int) -> list[dict]:
+            if n >= 2:
+                return self.work(f"a{n}", "after", n, delivered=True)
+            t0 = self.anchor("after", n)
+            start = {**timing(self.next_seq(), f"out-a{n}", t0, t0, "verified"), "at": zulu(t0 + dt.timedelta(minutes=5)), "task_id": f"task-a{n}"}
+            start.pop("end_at"), start.pop("terminal_state")
+            return self.work(f"a{n}", "after", n, delivered=None) + [start]
+        self.late_pair(after)
+        requests = ["intent-a0", "intent-a1"]
+
+        def end(at: dt.datetime, n: int, state: str = "verified") -> dict:
+            return {**timing(self.next_seq(), f"out-a{n}", self.anchor("after", n), at, state), "task_id": f"task-a{n}"}
+        pinned, current = self.late_reads(lambda late: [end(late, n) for n in range(2)], requests)
+        self.assertEqual((pinned["delivery"], pinned["unknown_by_reason"]), (dict.fromkeys(requests, "unknown"), {"missing_boundary": 2}))
+        self.assertEqual((current["delivery"], current["unknown_by_reason"]), (dict.fromkeys(requests, "not_by_horizon"), {}))
+        # A later report disagreeing with that end makes the task conflict as of the read; the report already held stays.
+        self.emit([end(self.now - dt.timedelta(minutes=30), n, "failed") for n in range(2)])
+        with outcome_quality.read_scope(self.store):
+            self.assertEqual(outcome_quality.performance_rows(self.store, self.now)["out-a0"]["status"], "unknown")
+        self.assertEqual(self.late_summary(self.compare(), requests), current)
+
+    def stale_and_done(self, order: tuple[str, str]) -> list[tuple[str, dict]]:
+        """a0 has no link by its horizon. After it, a stale task names out-a0 with only a start and a completed task names it
+        with a start, an end and a terminal state, emitted in ``order``; the (delivery, unknown reasons) after each receipt."""
+        t0 = self.anchor("after", 0)
+        stale = {**timing(self.next_seq(), "out-a0", t0 + dt.timedelta(hours=90), t0 + dt.timedelta(hours=90), "verified"),
+                 "at": zulu(t0 + dt.timedelta(hours=90, minutes=1)), "task_id": "task-stale"}
+        stale.pop("end_at"), stale.pop("terminal_state")
+        done = {**timing(self.next_seq(), "out-a0", t0 + dt.timedelta(hours=95), t0 + dt.timedelta(hours=101), "verified"),
+                "task_id": "task-done"}
+        self.late_pair(lambda n: self.work(f"a{n}", "after", n, delivered=None if n == 0 else True))
+
+        def state() -> tuple[str, dict]:
+            view = self.compare()
+            return self.delivery_of(view, "intent-a0"), view["coverage"]["missing"]["after"]["delivery_unknown_by_reason"]
+        seen = [state()]
+        for name in order:
+            self.emit([{"done": done, "stale": stale}[name]])
+            seen.append(state())
+        # The AT05 projection outside the comparison sees two task links, a conflict, as of the read.
+        with outcome_quality.read_scope(self.store):
+            self.assertEqual(outcome_quality.performance_rows(self.store, self.now)["out-a0"]["reason"], "conflicting_delivery_link")
+        return seen
+
+    def test_a_stale_second_task_after_the_report_never_moves_the_request_back(self) -> None:
+        self.assertEqual(self.stale_and_done(("done", "stale")),
+                         [("unknown", {"missing_link": 1}), ("not_by_horizon", {}), ("not_by_horizon", {})])
+
+    def test_a_report_after_a_stale_second_task_is_still_a_terminal_report(self) -> None:
+        self.assertEqual(self.stale_and_done(("stale", "done")),
+                         [("unknown", {"missing_link": 1}), ("unknown", {"missing_link": 1}), ("not_by_horizon", {})])
+
+    def test_a_defect_timed_by_the_horizon_stays_unknown_with_its_reason(self) -> None:
+        rows = []
+        for n in range(12):
+            rows += self.work(f"b{n}", "before", n)
+            rows += self.work(f"a{n}", "after", n, delivered=True if n > 2 else None)
+        # By the horizon: a0 two task links (conflicting_link), a1 two attempts without a link (ambiguous_attempts),
+        # a2 two disagreeing starts of one task (invalid_boundary).
+        a0, a1, a2 = (self.anchor("after", n) for n in range(3))
+        rows += [self.late_task("out-a0", a0 + dt.timedelta(hours=1), task="task-one"), self.late_task("out-a0", a0 + dt.timedelta(hours=2), task="task-two"),
+                 self.ev("session.bound", "out-a1", a1 + dt.timedelta(hours=1), attempt_id="att-2")]
+        start = {**timing(self.next_seq(), "out-a2", a2, a2, "verified"), "at": zulu(a2 + dt.timedelta(minutes=5)), "task_id": "task-a2"}
+        start.pop("end_at"), start.pop("terminal_state")
+        rows += [start, {**start, "event_id": hashlib.sha256(b"second-a2").hexdigest()[:32], "start_at": zulu(a2 + dt.timedelta(minutes=1)),
+                         "at": zulu(a2 + dt.timedelta(minutes=6))}]
+        self.emit(rows)
+        expected = {"intent-a0": "conflicting_link", "intent-a1": "ambiguous_attempts", "intent-a2": "invalid_boundary"}
+
+        def reasons(view: dict) -> tuple[dict, dict]:
+            return (view["coverage"]["missing"]["after"]["delivery_unknown_by_reason"],
+                    {request: self.delivery_of(view, request) for request in expected})
+        clean = self.compare()
+        self.assertEqual(reasons(clean), (dict(Counter(expected.values())), dict.fromkeys(expected, "unknown")))
+        # Weeks later a terminal delivery report arrives for each outcome; a defect timed by the horizon is never overridden.
+        late = self.now - dt.timedelta(hours=1)
+        self.emit([timing(self.next_seq(), "out-a1", late - dt.timedelta(minutes=30), late, "verified"),
+                   {**timing(self.next_seq(), "out-a2", a2, late, "verified"), "task_id": "task-a2"},
+                   self.late_task("out-a0", late, task="task-one")])
+        later = self.compare()
+        self.assertEqual(reasons(later), reasons(clean))
+        self.assertEqual(self.claims(later), self.claims(clean))
+
+    def oa_run(self, rid: str, index: int, done: dt.timedelta) -> list[dict]:
+        """An OA implementation run on the after side whose exact single-attempt OA Run proof completes ``done`` after its anchor."""
+        t0, oid, commit = self.anchor("after", index), f"out-{rid}", "c" * 40
+        run = lambda kind, at, **extra: self.ev(kind, oid, at, **{"measurement_version": 2, "attempt_id": f"att-{rid}",
+                                                                   "native_session_id": f"sess-{rid}", **extra})
+        return [run("outcome.started", t0, attempt_id=None, native_session_id=None, parent_intent_id=f"intent-{rid}", actor_origin="agent",
+                    workflow_identity="def-new", workflow_kind="implementation"),
+                run("session.bound", t0 + dt.timedelta(minutes=1)),
+                run("result.produced", t0 + done - dt.timedelta(minutes=2), status="succeeded", commit=commit),
+                run("check.result", t0 + done - dt.timedelta(minutes=1), status="succeeded", commit=commit),
+                run("outcome.disposition", t0 + done, disposition="satisfied")]
+
+    def test_an_oa_run_proof_after_the_horizon_is_kept_when_a_later_attempt_breaks_it(self) -> None:
+        rows = []
+        for n in range(12):
+            rows += self.work(f"b{n}", "before", n)
+            rows += self.oa_run("a0", 0, dt.timedelta(days=5)) if n == 0 else self.work(f"a{n}", "after", n)
+        self.emit(rows)
+        t0 = self.anchor("after", 0)
+        # Between the horizon and the proof the request has only an absence by its horizon and no report: unknown.
+        early = self.compare(request={"as_of": zulu(t0 + dt.timedelta(days=4))})
+        self.assertEqual(self.delivery_of(early, "intent-a0"), "unknown")
+        self.assertEqual(early["coverage"]["missing"]["after"]["delivery_unknown_by_reason"], {"missing_link": 1})
+        pinned_at = zulu(self.now - dt.timedelta(hours=2))
+        pinned = self.compare(request={"as_of": pinned_at})
+        self.assertEqual(self.delivery_of(pinned, "intent-a0"), "not_by_horizon")
+        # Weeks later a second attempt of the same outcome: the AT05 projection loses the proof, the comparison keeps it.
+        self.emit([self.ev("session.bound", "out-a0", self.now - dt.timedelta(hours=1), measurement_version=2, attempt_id="att-other",
+                           native_session_id="sess-other")])
+        with outcome_quality.read_scope(self.store):
+            self.assertEqual(outcome_quality.performance_rows(self.store, self.now)["out-a0"]["status"], "unknown")
+        current = self.compare()
+        self.assertEqual(self.delivery_of(current, "intent-a0"), "not_by_horizon")
+        self.assertEqual(self.late_summary(current, ["intent-a0"]), self.late_summary(pinned, ["intent-a0"]))
+        self.assertEqual(self.late_summary(self.compare(request={"as_of": pinned_at}), ["intent-a0"]), self.late_summary(pinned, ["intent-a0"]))
+
     def test_the_delivery_horizon_rule_is_versioned_in_the_comparison_key(self) -> None:
         rows, _anchor = self.delivery_pair()
         self.emit(rows)
         view = self.compare()
-        self.assertEqual((view["pinned"]["rules"]["version"], view["pinned"]["definitions"]["rules"]), (2, 2))
+        self.assertEqual((view["pinned"]["rules"]["version"], view["pinned"]["definitions"]["rules"]), (3, 3))
         self.assertEqual(view["pinned"]["definitions"]["matched_comparison"], 1)  # the request shape is unchanged
         self.assertIn("horizon", view["pinned"]["rules"]["delivery"])
-        # An earlier (rules version 1) key for the same request and as_of reads as a different comparison, never the same one.
-        with mock.patch.dict(outcome_quality.COMPARISON_RULES, {"version": 1}):
+        # An earlier (rules version 2) key for the same request and as_of reads as a different comparison, never the same one.
+        with mock.patch.dict(outcome_quality.COMPARISON_RULES, {"version": 2}):
             earlier = self.compare()
         self.assertNotEqual(earlier["comparison_key"], view["comparison_key"])
+
+    def test_the_one_way_rule_raises_only_the_comparison_metric_version(self) -> None:
+        rows, _anchor = self.delivery_pair()
+        self.emit(rows)
+        view = self.compare()
+        self.assertEqual(view["metric_versions"], {"feedback_matched_comparison": 2, "feedback_matched_token_efficiency": 1})
+        self.assertEqual(view["version"], 1)  # MATCHED_COMPARISON_VERSION, the request shape
+        self.assertIn("One-way", view["pinned"]["rules"]["delivery"])
+        # A consumer keyed by metric version sees a different comparison under the earlier metric version.
+        with mock.patch.dict(outcome_quality.MATCHED_COMPARISON_METRIC_VERSIONS, {"feedback_matched_comparison": 1}):
+            self.assertNotEqual(self.compare()["comparison_key"], view["comparison_key"])
+        catalog = {row["metric_id"]: row for row in metric_catalog.catalog_rows()}
+        comparison = catalog["feedback_matched_comparison"]["derivation"]
+        self.assertTrue(comparison.startswith("Version 2 (comparison rules version 3)."), comparison[:60])
+        for phrase in ("One-way rule", "unknown to not_by_horizon, never back", "first seen after it never decides delivery",
+                       "conflicting_link, ambiguous_attempts or invalid_boundary timed by the horizon stays unknown"):
+            self.assertIn(phrase, comparison)
+        self.assertTrue(catalog["feedback_matched_token_efficiency"]["derivation"].startswith("Version 1."))
 
     def test_horizon_classification_declares_what_the_lineage_pass_declares(self) -> None:
         # Drift guard: the horizon re-classification over every visible receipt equals the lineage pass's own facts.
