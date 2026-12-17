@@ -153,7 +153,8 @@ repository's folder resolves to that repository's project, with resolution
 `worktree`, `clone_origin` or `automatic`, even after the workspace is deleted.
 The read never runs git or probes a folder: links are recorded only during
 collection, the first time a session's folder is seen. A checkout with no
-recorded link and no registry rule stays unresolved. Outcomes whose bound
+recorded link of its own and no registry rule stays unresolved; it never
+inherits an enclosing folder's link. Outcomes whose bound
 sessions now file under one registered or automatic project read `correlated`
 by the existing association rule; explicit links, the OA attribution overlay
 and the other association strengths are unchanged.

@@ -333,11 +333,17 @@ has a session in the last 90 days, under the salted `project_code` of its origin
 digest or main repository path; it publishes only as an anonymous `proj-` code
 and counts as registered for outcome linkage. Folder links and registrations are
 recorded when first observed, kept once made and copied through `--rebuild`, so
-a session stays filed after its worktree is deleted; a registry folder's own
-link is recorded too, so a clone keeps its project after that checkout moves. An
-unreadable or unprobeable pointer, folder or origin with no recorded link never
-stops a collection: the session is filed for that run by whatever repository was
-still found without it, the same decision that registers it, and is reported as
+a session stays filed after its worktree is deleted. Only a folder's own
+recorded link files it, never an enclosing folder's, so a worktree deleted
+before it was first seen keeps its bucket. A registry folder's own link is
+recorded too, and every origin it is later read with is added beside the
+earlier ones, so a clone of any of them keeps its project after that checkout
+gains or changes its origin or moves. Like git, the search stops at the first
+`.git` entry: an entry that cannot be read means no repository, never an
+enclosing one. An unreadable or unprobeable pointer, folder or origin with no
+recorded link never stops a collection: the session is filed for that run by
+whatever repository was still found without it (a repository whose origin
+alone is unreadable), the same decision that registers it, and is reported as
 `worktree_unreadable`.
 Reads never run git. Origins are compared and stored only as salted digests,
 never as URLs, and no repository is ever taken from a folder name, scratch

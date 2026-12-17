@@ -1113,7 +1113,8 @@ class FilingRepairTests(unittest.TestCase):
         filed = self.filed()
         # Red on 9973290ded: both read ad-hoc and were listed as unregistered candidates.
         self.assertEqual(filed["sub"], ("fixture-alpha", "automatic", None))
-        self.assertEqual(filed["nested"], ("fixture-alpha", "automatic", None))
+        # A broken pointer stops the search at its own .git entry (AT13 follow-up): it keeps its bucket, never a candidate.
+        self.assertEqual(filed["nested"], ("ad-hoc", "unregistered_cwd", None))
         self.assertEqual(sorted(self.rows("SELECT detail_code FROM session_link_issues")), [("worktree_unreadable",)] * 2)
         self.assertEqual(self.rows("SELECT canonical_path FROM folder_links WHERE canonical_path LIKE '%/sub' OR canonical_path LIKE '%/wt'"), [])
 
@@ -1187,6 +1188,87 @@ class FilingRepairTests(unittest.TestCase):
         self.assertEqual(sessions[0]["link_issue"], "worktree_unreadable")
 
 
+    # AT13 follow-up on db70149c70: no session's filing is inherited from an enclosing folder or frozen at first sight.
+
+    def issues(self) -> list[tuple[object, ...]]:
+        return self.rows("SELECT f.relative_path, i.detail_code FROM session_link_issues i JOIN sessions s ON s.session_key=i.session_key "
+                         "JOIN source_files f ON f.vendor=s.vendor AND f.session_id=s.session_id ORDER BY 1")
+
+    def test_a_registered_repository_keeps_every_origin_it_is_seen_with(self) -> None:
+        other = "https://" + "git.example.test/Owner/Renamed.git"
+        registered = make_repository(self.work / "alpha", commits=2)  # local-only when first seen
+        self.register(registered, "fixture-alpha")
+        claude_session(self.claude, "p/main.jsonl", "main", str(registered))
+        self.collect()
+        git(registered, "remote", "add", "origin", FIXTURE_ORIGIN)  # published later
+        clone = make_repository(self.work / "copy", FIXTURE_ORIGIN_SCP)
+        claude_session(self.claude, "p/clone.jsonl", "clone", str(clone))
+        self.collect(FILING_NOW + dt.timedelta(minutes=15))
+        # Red on db70149c70: the registry folder's origin was frozen as none, so the clone took its own automatic code.
+        self.assertEqual(self.filed()["clone"][:2], ("fixture-alpha", "clone_origin"))
+        # A later origin is added beside the earlier one, so a clone of either keeps its project as it ages and through a rebuild.
+        git(registered, "remote", "set-url", "origin", other)
+        renamed = make_repository(self.work / "copy2", other)
+        claude_session(self.claude, "p/renamed.jsonl", "renamed", str(renamed))
+        self.collect(FILING_NOW + dt.timedelta(minutes=30))
+        filed = self.filed()
+        self.assertEqual((filed["clone"][:2], filed["renamed"][:2]), (("fixture-alpha", "clone_origin"),) * 2)
+        import shutil
+
+        shutil.move(str(registered), str(self.work / "moved"))
+        self.collect(FILING_NOW + dt.timedelta(days=200), rebuild=True)
+        filed = self.filed()
+        self.assertEqual((filed["clone"][:2], filed["renamed"][:2]), (("fixture-alpha", "clone_origin"),) * 2)
+        self.assertEqual(self.rows("SELECT count(*) FROM automatic_projects"), [(0,)])
+
+    def test_an_unreadable_git_entry_stops_the_search_instead_of_filing_an_enclosing_repository(self) -> None:
+        import os
+
+        outer = make_repository(self.work / "outer")
+        broken = outer / "workspaces" / "run-1"
+        broken.mkdir(parents=True)
+        (broken / ".git").write_text("gitdir: " + str(self.base / "deleted-main" / ".git" / "worktrees" / "run-1") + "\n", encoding="utf-8")
+        claude_session(self.claude, "p/broken.jsonl", "broken", str(broken))
+        locked = make_repository(outer / "vendor" / "inner")
+        (locked / "sub").mkdir()
+        claude_session(self.claude, "p/locked.jsonl", "locked", str(locked / "sub"))
+        lock = os.geteuid() != 0
+        if lock:
+            (locked / ".git").chmod(0)
+        try:
+            self.collect()
+        finally:
+            (locked / ".git").chmod(0o755)
+        filed = self.filed()
+        # Red on db70149c70: both walked past their own .git entry and filed (and registered) the enclosing repository.
+        self.assertEqual(filed["broken"], ("ad-hoc", "unregistered_cwd", None))
+        expected = [("p/broken.jsonl", "worktree_unreadable")]
+        if lock:
+            self.assertEqual(filed["locked"], ("ad-hoc", "unregistered_cwd", None))
+            expected.append(("p/locked.jsonl", "worktree_unreadable"))
+        self.assertEqual(self.issues(), expected)
+        self.assertEqual(self.rows("SELECT count(*) FROM automatic_projects"), [(0,)] if lock else [(1,)])
+        self.assertEqual(self.rows("SELECT count(*) FROM folder_links"), [(0,)] if lock else [(1,)])
+
+    def test_a_worktree_deleted_before_it_was_first_seen_never_inherits_its_parents_link(self) -> None:
+        import shutil
+
+        registered = make_repository(self.work / "alpha")
+        late = registered / ".claude" / "worktrees" / "late"
+        late.parent.mkdir(parents=True)
+        git(registered, "worktree", "add", "-q", str(late), "-b", "late")
+        shutil.rmtree(late)
+        self.register(registered, "fixture-alpha")  # exact: subfolders do not roll up
+        claude_session(self.claude, "p/main.jsonl", "main", str(registered))
+        claude_session(self.claude, "p/late.jsonl", "late", str(late))
+        self.collect()
+        filed = self.filed()
+        self.assertEqual(filed["main"][:2], ("fixture-alpha", "registry_exact"))
+        # Red on db70149c70: the deleted folder inherited the registry folder's recorded link.
+        self.assertEqual(filed["late"][:2], ("ad-hoc", "unregistered_cwd"))
+        self.collect(FILING_NOW + dt.timedelta(minutes=15), rebuild=True)
+        self.assertEqual(self.filed()["late"][:2], ("ad-hoc", "unregistered_cwd"))
+
 class OriginTests(unittest.TestCase):
     def test_origin_forms_normalize_to_one_value_and_store_only_a_digest(self) -> None:
         forms = [FIXTURE_ORIGIN, FIXTURE_ORIGIN_SCP, "ssh://" + "git" + "@" + "GIT.example.test:22/Owner/Registered/", "git.example.test:Owner/Registered.git"]
@@ -1205,8 +1287,11 @@ class OriginTests(unittest.TestCase):
             "automatic": {}, "origins": {}}
         with mock.patch("subprocess.run", side_effect=AssertionError("a read ran git")), \
                 mock.patch.object(observatory, "probe_repository", side_effect=AssertionError("a read probed the filesystem")):
-            resolved = observatory.resolve_project("/fixture/workspaces/run-1/sub", "", registry, "")
+            resolved = observatory.resolve_project("/fixture/workspaces/run-1", "", registry, "")
+            below = observatory.resolve_project("/fixture/workspaces/run-1/sub", "", registry, "")
         self.assertEqual((resolved["project_id"], resolved["resolution"]), ("fixture-registered", "worktree"))
+        # Only a folder's own recorded link files it: a subfolder never inherits it (AT13 follow-up).
+        self.assertEqual((below["project_id"], below["resolution"]), ("ad-hoc", "unregistered_cwd"))
 
 
 if __name__ == "__main__":

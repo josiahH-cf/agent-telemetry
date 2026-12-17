@@ -285,6 +285,12 @@ CREATE TABLE IF NOT EXISTS folder_links (
   via TEXT NOT NULL CHECK (via IN ('worktree','repository')),
   first_seen_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS registered_origins (
+  canonical_path TEXT NOT NULL,
+  origin_digest TEXT NOT NULL,
+  first_seen_at TEXT NOT NULL,
+  PRIMARY KEY (canonical_path, origin_digest)
+);
 CREATE TABLE IF NOT EXISTS automatic_projects (
   project_code TEXT PRIMARY KEY,
   key_kind TEXT NOT NULL CHECK (key_kind IN ('origin','path')),
@@ -310,7 +316,7 @@ CREATE TABLE IF NOT EXISTS filing_activity (
 );
 """
 # Lasting, restricted filing evidence that --rebuild copies; the rest is regenerated.
-FILING_PRESERVED_TABLES = ("folder_links", "automatic_projects", "automatic_project_keys")
+FILING_PRESERVED_TABLES = ("folder_links", "registered_origins", "automatic_projects", "automatic_project_keys")
 
 
 def ensure_schema_statements(connection: sqlite3.Connection, script: str) -> None:
@@ -442,8 +448,10 @@ def probe_repository(canonical: str, salt: str) -> tuple[dict[str, Any] | None, 
     """Find a folder's repository during collection only, by reading git's own pointer files.
 
     Returns (link, issue). A link names the repository's main folder, its salted origin digest
-    and whether a worktree pointer was followed. An unreadable pointer or origin is skipped and
-    reported; no folder name, scratch folder or hash ever names a repository.
+    and whether a worktree pointer was followed. The search stops at the first ``.git`` entry, as
+    git's does: an entry that cannot be read means no repository (reported), never an enclosing
+    one. An unreadable origin is skipped and reported; no folder name, scratch folder or hash ever
+    names a repository.
     """
     try:
         folder = Path(canonical)
@@ -451,45 +459,48 @@ def probe_repository(canonical: str, salt: str) -> tuple[dict[str, Any] | None, 
             return None, None
     except OSError:
         return None, None
-    issue = None
     for directory in (folder, *folder.parents):
         if _NOT_A_REPOSITORY.match(str(directory)):
             break
         dotgit = directory / ".git"
         try:
+            dotgit.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return None, LINK_ISSUE  # whether this folder has a .git entry cannot be known
+        # Like git, the search stops at the first .git entry: if that entry cannot be read the folder has no
+        # repository, never an enclosing one.
+        try:
             is_dir, is_file = dotgit.is_dir(), dotgit.is_file()
             has_head = is_dir and (dotgit / "HEAD").is_file()
         except OSError:
-            issue = LINK_ISSUE
-            continue
+            return None, LINK_ISSUE
         if is_dir:
             if not has_head:
-                continue
+                return None, LINK_ISSUE
             origin, unreadable = _origin_of(dotgit, salt)
-            if unreadable:
-                issue = LINK_ISSUE
             repository = canonicalize_path(str(directory))
-            return ({"repository_path": repository, "origin_digest": origin, "via": "repository"} if repository else None), issue
-        if is_file:
-            target = _pointer_target(directory, dotgit)
-            if target is None:
-                issue = LINK_ISSUE
-                continue
-            git_dir, common = target
-            if common is None:
-                # A separate git directory (submodule or --separate-git-dir): this folder is the repository.
-                main, via, config_dir = directory, "repository", git_dir
-            else:
-                main = common.parent if common.name == ".git" else common
-                via, config_dir = "worktree", common
-            repository = canonicalize_path(str(main))
-            if not repository or _NOT_A_REPOSITORY.match(repository):
-                return None, issue
-            origin, unreadable = _origin_of(config_dir, salt)
-            if unreadable:
-                issue = LINK_ISSUE
-            return {"repository_path": repository, "origin_digest": origin, "via": via}, issue
-    return None, issue
+            return ({"repository_path": repository, "origin_digest": origin, "via": "repository"} if repository else None), \
+                (LINK_ISSUE if unreadable else None)
+        if not is_file:
+            return None, LINK_ISSUE
+        target = _pointer_target(directory, dotgit)
+        if target is None:
+            return None, LINK_ISSUE
+        git_dir, common = target
+        if common is None:
+            # A separate git directory (submodule or --separate-git-dir): this folder is the repository.
+            main, via, config_dir = directory, "repository", git_dir
+        else:
+            main = common.parent if common.name == ".git" else common
+            via, config_dir = "worktree", common
+        repository = canonicalize_path(str(main))
+        if not repository or _NOT_A_REPOSITORY.match(repository):
+            return None, None
+        origin, unreadable = _origin_of(config_dir, salt)
+        return {"repository_path": repository, "origin_digest": origin, "via": via}, (LINK_ISSUE if unreadable else None)
+    return None, None
 
 
 def _rule_match(canonical: str, registry: dict[str, Any]) -> dict[str, Any] | None:
@@ -512,27 +523,12 @@ def _rule_match(canonical: str, registry: dict[str, Any]) -> dict[str, Any] | No
     return None
 
 
-def stored_link(canonical: str, links: dict[str, dict[str, Any]] | None) -> dict[str, Any] | None:
-    """A folder's recorded link, or its nearest recorded ancestor's; reads never run git."""
-    if not links:
-        return None
-    current = canonical
-    while True:
-        link = links.get(current.casefold())
-        if link is not None:
-            return link
-        parent = os.path.dirname(current)
-        if parent == current or not parent:
-            return None
-        current = parent
-
-
 def folder_link(canonical: str, registry: dict[str, Any]) -> dict[str, Any] | None:
-    """The one link that decides a folder: its recorded link, else the repository this collection found
-    for it without an unreadable piece (``run_links``, never recorded), else a recorded ancestor's link."""
+    """The one link that decides a folder: its own recorded link, else the repository this collection found
+    for it without an unreadable piece (``run_links``, never recorded). Never an enclosing folder's link: a
+    folder that cannot be probed and has no link of its own keeps its bucket."""
     key = canonical.casefold()
-    links = registry.get("links") or {}
-    return links.get(key) or (registry.get("run_links") or {}).get(key) or stored_link(canonical, links)
+    return (registry.get("links") or {}).get(key) or (registry.get("run_links") or {}).get(key)
 
 
 def automatic_key(kind: str, value: str) -> str:
@@ -646,23 +642,35 @@ def _registered_origins(connection: sqlite3.Connection, registry: dict[str, Any]
                         salt: str, observed_at: str) -> dict[str, dict[str, Any]]:
     """Origin digest -> registered project, from each registry path that is itself a repository.
 
-    A registry folder's link is recorded when first observed, like a session folder's, so a clone keeps
-    filing by its origin after the registered checkout moves, is deleted or cannot be read.
+    A registry folder's link is recorded when first observed, like a session folder's, and every origin
+    the folder is read with is added beside it (``registered_origins``), never replacing an earlier one.
+    A clone matches any origin recorded for the entry, so it keeps filing after the registered checkout
+    gains or changes its origin, moves, is deleted or cannot be read.
     """
+    recorded: dict[str, list[str]] = {}
+    for path, digest in connection.execute("SELECT canonical_path, origin_digest FROM registered_origins ORDER BY first_seen_at, origin_digest"):
+        recorded.setdefault(str(path).casefold(), []).append(str(digest))
     origins: dict[str, dict[str, Any]] = {}
     for mapping in registry.get("mappings", []):
         path = mapping["canonical_path"]
-        link = links.get(path.casefold())
-        if link is None:
-            found, issue = probe_repository(path, salt)
-            if found and not issue and found["repository_path"].casefold() == path.casefold():
+        folded = path.casefold()
+        link = links.get(folded)
+        found, issue = probe_repository(path, salt)
+        if found and not issue and found["repository_path"].casefold() == folded:
+            if link is None:
                 connection.execute("INSERT OR IGNORE INTO folder_links VALUES(?,?,?,?,?)",
                                    (path, found["repository_path"], found["origin_digest"], found["via"], observed_at))
-                links[path.casefold()] = link = found
-        if not link or not link.get("origin_digest") or str(link["repository_path"]).casefold() != path.casefold():
-            continue
-        origins.setdefault(link["origin_digest"], {"project_id": mapping["project_id"], "public_label": mapping.get("public_label"),
-                                                   "category": mapping.get("category") or "project"})
+                links[folded] = link = found
+            current = found.get("origin_digest")
+            if current and current not in recorded.get(folded, []):
+                connection.execute("INSERT OR IGNORE INTO registered_origins VALUES(?,?,?)", (path, current, observed_at))
+                recorded.setdefault(folded, []).append(current)
+        digests = list(recorded.get(folded, []))
+        if link and link.get("origin_digest") and str(link["repository_path"]).casefold() == folded:
+            digests.insert(0, link["origin_digest"])
+        for digest in digests:
+            origins.setdefault(digest, {"project_id": mapping["project_id"], "public_label": mapping.get("public_label"),
+                                        "category": mapping.get("category") or "project"})
     return origins
 
 
