@@ -66,7 +66,7 @@ class UsageInsightInputTests(unittest.TestCase):
         self.assertEqual((priced["tokens"], priced["allocation"], priced["pricing"]), (100, "exact", "priced"))
         self.assertGreater(priced["api_equivalent_cost_usd"], 0)
         self.assertEqual(sum(priced["token_classes"].values()), 100)
-        self.assertEqual((priced["delivered"], priced["verdict"], priced["attempts"]), (True, "needs-changes", 1))
+        self.assertEqual((priced["delivered"], priced["verdict"], priced["attempts"]), (True, None, 1))
         free = runs["unpriced-run"]
         self.assertEqual((free["tokens"], free["pricing"], free["unpriced_tokens"]), (50, "unpriced", 50))
         portion = runs["portion-one"]

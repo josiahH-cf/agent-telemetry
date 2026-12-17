@@ -991,9 +991,11 @@ fields too.
   attention and acceptance as they were computed.
 - `actual_cash` is kept: it is a recorded spending fact, not one of the retired
   sources.
-- `run_usage.*.verdict` stays measured: the OA-USAGE-003 Usage-input contract
-  test pins it outside this feature's impact map, so its retirement waits for a
-  decision.
+- Run details keep the `verdict` key and return null. OA's existing run line
+  displays this as “not reviewed.”
+- Economics result blocks point to the by-sender commands in workspace
+  accounting and the weekly account. The public payload keeps its existing
+  results fields.
 - With corrections, manual touches and rework retired, the matched comparison's
   origin gate guards no remaining metric, so `measurement/origin_coverage_changed`
   cannot fire.

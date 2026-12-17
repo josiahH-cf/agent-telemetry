@@ -5896,6 +5896,9 @@ def _recovery_result(check, why, current, denominators, inputs, parsed, *, healt
 # lists its retired fields once under 'retired' with the reason, the date and the passive replacement.
 RETIRED_REASON = 'retired_manual_input'
 RETIRED_ON = '2026-12-17'
+ECONOMICS_COMMANDS_REPLACEMENT = (
+    'accounting.totals.outcomes.period.interventions_by_origin or economics.weekly_account.interventions.by_origin'
+)
 RETIRED_SOURCES = {
     'review_verdict': 'a review verdict or acceptance basis (review.recorded, feedback.recorded)',
     'benefit_statement': 'a benefit statement',
@@ -5907,6 +5910,7 @@ RETIRED_SOURCES = {
 RETIRED_REPLACEMENTS = {
     'interaction': 'the AT14 interaction section (consumer scope interaction; economics.weekly_account.interaction)',
     'interventions_by_origin': 'interventions_by_origin: operator commands by sender, as the producer declared it',
+    ECONOMICS_COMMANDS_REPLACEMENT: 'operator commands by sender in workspace accounting and the weekly account',
     'repairs': 'repairs: recorded repair_of links',
 }
 
@@ -5925,13 +5929,13 @@ def _rule(field, paths, sources, replacement, when=None):
 _REVIEW, _BENEFIT, _AUTH, _TIMER, _CLASS, _EVERY = (
     ('review_verdict',), ('benefit_statement',), ('authenticated_command',), ('attention_timer',), ('operator_classification',),
     ('every_command_as_human',))
-_ITEM_RULES = lambda prefix, kept=(): tuple(rule for rule in (  # quality and accounting outcome rows, and accounting run usage
+_ITEM_RULES = lambda prefix: (  # quality and accounting outcome rows, and accounting run usage
     _rule('verdict', [f'{prefix}.verdict'], _REVIEW, 'interaction'),
     _rule('acceptance_basis', [f'{prefix}.acceptance_basis'], _REVIEW, 'interaction'),
     _rule('feedback_count', [f'{prefix}.feedback_count'], _REVIEW, 'interaction'),
     _rule('human_interventions', [f'{prefix}.human_interventions'], _EVERY, 'interventions_by_origin'),
     _rule('authenticated_human_intents', [f'{prefix}.authenticated_human_intents'], _AUTH, 'interventions_by_origin'),
-) if rule[0] not in kept)
+)
 
 
 def _merge_rules(*groups):
@@ -5967,9 +5971,7 @@ RETIRED_ACCOUNTING = _merge_rules(
     (_rule('attention', ['totals.attention', 'groups[*].attention', 'shared.attention'], _TIMER, 'interaction'),
      _rule('attention_previous', ['groups[*].attention_previous', 'shared.attention_previous'], _TIMER, 'interaction'),
      _rule('attention_lifetime', ['groups[*].attention_lifetime', 'shared.attention_lifetime'], _TIMER, 'interaction')),
-    # Stopped and reported, not retired: run_usage.*.verdict is pinned by the OA-USAGE-003 Usage-input contract test
-    # (tests/test_usage_insight_inputs.py), which is outside this feature's impact map; the spec stops on a contract OA checks.
-    _ITEM_RULES('run_usage.*', kept=('verdict',)), _ITEM_RULES('outcomes[*]'))
+    _ITEM_RULES('run_usage.*'), _ITEM_RULES('outcomes[*]'))
 _ECONOMICS_BLOCKS = ('report.totals', 'report.previous', 'report.shared', 'report.shared.previous', 'report.projects[*]',
                      'report.projects[*].previous', 'projects[*]')
 _ECONOMICS_CHANGES = ('report.change', 'report.shared.change', 'report.projects[*].change')
@@ -5985,7 +5987,7 @@ RETIRED_ECONOMICS = _merge_rules(
           for field in ('recorded_attention_seconds', 'recorded_attention_hours', 'mode_seconds')),
     tuple(_rule(field, [f'{block}.results.{field}' for block in _ECONOMICS_BLOCKS], sources, replacement) for field, sources, replacement in (
         ('reviewed', _REVIEW, 'interaction'), ('human_accepted', _REVIEW, 'interaction'), ('needs_changes', _REVIEW, 'repairs'),
-        ('delivered_unreviewed', _REVIEW, 'interaction'), ('human_interventions', _EVERY, 'interventions_by_origin'))),
+        ('delivered_unreviewed', _REVIEW, 'interaction'), ('human_interventions', _EVERY, ECONOMICS_COMMANDS_REPLACEMENT))),
     (_rule('human_accepted', [f'{block}.{part}.human_accepted' for block in _ECONOMICS_CHANGES
                               for part in ('values', 'observed_values', 'reasons')] + ['report.trend[*].human_accepted'],
            _REVIEW, 'interaction'),

@@ -4405,6 +4405,7 @@ AT15_INTERVAL = interval_id(15)
 AT15_SESSION = "55555555-5555-4555-8555-555555555555"  # run-manual's own session, so its run usage is read
 # Every sender of an operator command: two human-authenticated (one a correction), and one each from the others.
 AT15_SENDERS = {"agent": 1, "coordinator": 1, "human-authenticated": 2, "unknown": 1, "watcher": 1}
+AT15_ECONOMICS_COMMANDS = "accounting.totals.outcomes.period.interventions_by_origin or economics.weekly_account.interventions.by_origin"
 AT15_REPORTING = {"interface": "workspace-reporting-v1", "repositories": [], "unclaimed": "own-group",
                   "projects": {"project_impl": "workspace:impl", "project_research": "workspace:research"}}
 AT15_SCOPE = {"days": 7, "weekly_account": True, "reporting": AT15_REPORTING, "accounting_outcomes": ["run-manual", "run-rework"],
@@ -4564,7 +4565,7 @@ class ManualInputRetirementTests(unittest.TestCase):
                     self.assertEqual({repr(value) for value in at15_values(section, path)} - {"None"}, set(), path)
         for entry in entries:
             self.assertEqual((entry["reason"], entry["date"]), ("retired_manual_input", "2026-12-17"))
-            self.assertIn(entry["replacement"], ("interaction", "interventions_by_origin", "repairs"))
+            self.assertIn(entry["replacement"], ("interaction", "interventions_by_origin", AT15_ECONOMICS_COMMANDS, "repairs"))
 
     def manual(self, rows: list[dict], key: str = "outcome_id") -> dict:
         return next(row for row in rows if row[key] == "run-manual")
@@ -4609,9 +4610,8 @@ class ManualInputRetirementTests(unittest.TestCase):
                 self.assertTrue(all(group["attention"] is None for group in accounting["groups"]))
         run = self.view["accounting"]["run_usage"]["run-manual"]
         self.assertEqual((run["acceptance_basis"], run["human_interventions"], run["interventions_by_origin"]), (None, None, AT15_SENDERS))
-        # Stopped and reported: the OA-USAGE-003 contract test (outside this feature's impact map) pins the run verdict.
-        self.assertEqual(run["verdict"], "accepted")
-        self.assertNotIn("run_usage.*.verdict", [path for e in self.view["accounting"]["retired"] for path in e["paths"]])
+        self.assertIsNone(run["verdict"])
+        self.assertIn("run_usage.*.verdict", [path for e in self.view["accounting"]["retired"] if e["field"] == "verdict" for path in e["paths"]])
 
     def test_quality_and_accounting_split_outcomes_by_recorded_request(self) -> None:
         # run-auto reaches no request; it stays without_request under its declared kind, never called automated.
@@ -4633,7 +4633,7 @@ class ManualInputRetirementTests(unittest.TestCase):
         self.assertRetired(economics_view, {"recorded_attention_seconds": "interaction", "recorded_attention_hours": "interaction",
                                             "mode_seconds": "interaction", "human_accepted": "interaction", "reviewed": "interaction",
                                             "needs_changes": "repairs", "delivered_unreviewed": "interaction",
-                                            "human_interventions": "interventions_by_origin", "attention_hours": "interaction",
+                                            "human_interventions": AT15_ECONOMICS_COMMANDS, "attention_hours": "interaction",
                                             "coverage.attention": "interaction", "investment_class": "interaction",
                                             "goal_assessment.observed": "interaction", "goal_assessment.met": "interaction"})
         totals = economics_view["report"]["totals"]

@@ -1472,11 +1472,11 @@ once under `retired`:
 - `interventions_by_origin`: operator commands by sender
 - `repairs`: recorded repair outcomes
 
-Wherever `human_interventions` retires, the existing `interventions_by_origin`
-shows the same commands by the sender the producer declared
-(`human-authenticated`, `coordinator`, `watcher`, `agent`, or `unknown`). Quality
-groups and accounting measure blocks now carry that by-sender sum too. No second
-count is added.
+Quality and accounting show operator commands in `interventions_by_origin`,
+by the sender the producer declared (`human-authenticated`, `coordinator`,
+`watcher`, `agent`, or `unknown`). Economics result blocks point to
+`accounting.totals.outcomes.period.interventions_by_origin` and
+`economics.weekly_account.interventions.by_origin` for the sender counts.
 
 ### What retires, by read
 
@@ -1489,8 +1489,8 @@ count is added.
   `reviewed`, `human_accepted`, `needs_changes`, `delivered_unreviewed`,
   `acceptance_rate` and `human_interventions`; the group and total `attention`,
   `attention_previous` and `attention_lifetime`; and in `run_usage` and
-  `outcomes`, the review, feedback and authenticated fields. One exception
-  stays measured: `run_usage.*.verdict` (see OA compatibility).
+  `outcomes`, the review, feedback and authenticated fields, including each
+  run's `verdict`.
 - **`economics`**: report attention and mode seconds; results review fields;
   `human_accepted` and `recorded_attention_hours` changes and trend values;
   `coverage.attention`; each context's `investment_class`; and the
@@ -1566,12 +1566,9 @@ states the retirement, and `machine-only` for rows the page no longer shows.
 Every key OA's Usage and observation pages and its producer check read is still
 present, no list or list item becomes null, and the producer check's contract,
 pricing, freshness, weekly contract and feature-history conditions still hold.
-`run_usage.*.verdict` is not retired. The OA-USAGE-003 Usage-input contract
-test pins it, and that test lies outside this feature's impact map, so the
-retirement stopped there and is reported for a decision.
-OA renders some retired nulls as if they were measured: a review count as `0`,
-an acceptance rate as having no verdicts, a verdict as not reviewed. That is an
-OA-side reader change, drafted for the operator and not made here.
+OA's run details retain their `verdict` key with a null value and display
+“not reviewed.” OA's current labels also display a retired review count as `0`
+and a retired acceptance rate as having no verdicts.
 
 ### Rollback
 
