@@ -35,7 +35,10 @@ def _git(path, *args, failure_reason='git_read_failed'):
     # below contain hashes, timestamps, parent hashes and numeric shortstat.
     try:
         result = subprocess.run(
-            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+            # Repository-local settings must not change what is read: automatically found repositories
+            # are not vetted, so signatures, colour and external diff or text conversion stay off.
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false",
+             "-c", "color.ui=false", "-c", "diff.external=", "-c", "log.mailmap=false",
              "-C", str(path), *args], capture_output=True, timeout=20, check=False,
             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -228,43 +231,54 @@ def derived_root_id(repository_path, salt):
 
 
 def derived_candidates(connection, config, registry, salt):
-    """(project, repository path) for every registered or automatic repository without a configured root."""
+    """(project, repository path) for each repository identity of a registered or automatic project.
+
+    A repository's identity is its salted origin digest, else its main repository path, so a repository and
+    its clones or checkouts share one derived root per project. An identity a configured root of the same
+    project already reads (same folder or same origin) gets none.
+    """
     import observatory
 
-    configured, configured_origins = set(), set()
+    filing = observatory.filing_registry(connection, registry)
+    links = filing['links']
+    probed = {}
+
+    def origin_of(path):
+        link = links.get(path.casefold())
+        if link and str(link['repository_path']).casefold() == path.casefold():
+            return link.get('origin_digest')
+        if path not in probed:
+            found, _issue = observatory.probe_repository(path, salt)
+            probed[path] = found.get('origin_digest') if found and str(found['repository_path']).casefold() == path.casefold() else None
+        return probed[path]
+
+    covered = set()
     for entry in (config.get('observatory') or {}).get('code_roots') or []:
-        if isinstance(entry, dict) and entry.get('path'):
+        if isinstance(entry, dict) and entry.get('path') and isinstance(entry.get('project_id'), str):
             canonical = observatory.canonicalize_path(str(Path(str(entry['path'])).expanduser()))
             if canonical:
-                configured.add(canonical.casefold())
-                link, _issue = observatory.probe_repository(canonical, salt)
-                if link and link.get('origin_digest'):
-                    configured_origins.add(link['origin_digest'])
-    filing = observatory.filing_registry(connection, registry)
-    candidates = {}
+                covered.add((entry['project_id'], 'path:' + canonical.casefold()))
+                if origin := origin_of(canonical):
+                    covered.add((entry['project_id'], origin))
+    ordered = []
     for mapping in registry.get('mappings', []):
-        if mapping['project_id'] in observatory.BUCKET_IDS:
-            continue
-        candidates.setdefault(mapping['canonical_path'].casefold(), (mapping['project_id'], mapping['canonical_path']))
-    repositories = {str(link['repository_path']): link for link in filing['links'].values()}
+        if mapping['project_id'] not in observatory.BUCKET_IDS:
+            ordered.append((mapping['project_id'], mapping['canonical_path'], origin_of(mapping['canonical_path'])))
+    if observatory.has_table(connection, 'automatic_projects'):
+        for row in connection.execute('SELECT project_code, repository_path, origin_digest FROM automatic_projects ORDER BY project_code'):
+            ordered.append((str(row[0]), str(row[1]), row[2]))
+    repositories = {str(link['repository_path']): link for link in links.values()}
     for repository, link in sorted(repositories.items()):
         filed = observatory.repository_project(link, filing)
         if filed and filed['project_id'] not in observatory.BUCKET_IDS:
-            candidates.setdefault(repository.casefold(), (filed['project_id'], repository))
-    if observatory.has_table(connection, 'automatic_projects'):
-        for row in connection.execute('SELECT project_code, repository_path FROM automatic_projects ORDER BY project_code'):
-            candidates.setdefault(str(row[1]).casefold(), (str(row[0]), str(row[1])))
-    origins = {str(link['repository_path']).casefold(): link.get('origin_digest') for link in filing['links'].values()}
-
-    def origin(key, path):
-        if key not in origins:
-            link, _issue = observatory.probe_repository(path, salt)
-            origins[key] = link.get('origin_digest') if link else None
-        return origins[key]
-
-    # A checkout of a repository a configured root already reads (same folder or same origin) gets no derived root.
-    return [(pid, path) for key, (pid, path) in sorted(candidates.items())
-            if key not in configured and not (configured_origins and origin(key, path) in configured_origins)]
+            ordered.append((filed['project_id'], repository, link.get('origin_digest')))
+    chosen = {}
+    for pid, path, origin in ordered:
+        identity = origin or 'path:' + path.casefold()
+        if (pid, identity) in covered or (pid, 'path:' + path.casefold()) in covered:
+            continue
+        chosen.setdefault((pid, identity), path)
+    return sorted((pid, path) for (pid, _identity), path in chosen.items())
 
 
 def collect_derived(connection, config, registry, salt, now):
@@ -279,7 +293,11 @@ def collect_derived(connection, config, registry, salt, now):
         rid = derived_root_id(repository, salt)
         old = connection.execute('SELECT * FROM derived_code_roots WHERE root_id=?', (rid,)).fetchone()
         # Only a local checkout is counted: a path never seen as a repository is skipped, one that was reads unavailable.
-        if old is None and not (path / '.git').exists():
+        try:
+            checkout = (path / '.git').exists()
+        except OSError:
+            checkout = False
+        if old is None and not checkout:
             continue
         active.append((rid, pid))
         stored = json.loads(old['cursor_json']) if old else {}
@@ -296,8 +314,8 @@ def collect_derived(connection, config, registry, salt, now):
             with connection:
                 connection.execute('INSERT INTO derived_code_roots VALUES(?,?,?,?,?,?,?) ON CONFLICT(root_id) DO UPDATE SET project_id=excluded.project_id,status=excluded.status,detail_code=excluded.detail_code,last_scan_at=excluded.last_scan_at,cursor_json=excluded.cursor_json',
                                    (rid, pid, repository, status, reason, stamp, json.dumps(cursor, sort_keys=True)))
-        except (CodeError, ValueError, OverflowError) as error:
-            reason = str(error) if isinstance(error, CodeError) else 'code_configuration_invalid'
+        except (CodeError, ValueError, OverflowError, OSError) as error:
+            reason = str(error) if isinstance(error, CodeError) else 'code_root_unavailable' if isinstance(error, OSError) else 'code_configuration_invalid'
             status = 'retained-last-good' if old and (stored.get('head') or old['status'] == 'partial') else 'unavailable'
             with connection:
                 connection.execute('INSERT INTO derived_code_roots VALUES(?,?,?,?,?,?,?) ON CONFLICT(root_id) DO UPDATE SET status=excluded.status,detail_code=excluded.detail_code,last_scan_at=excluded.last_scan_at',

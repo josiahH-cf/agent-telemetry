@@ -122,7 +122,11 @@ and their commit counts stay in the restricted tier (`derived_code_roots` and
 `derived_code_observations`) and appear only as `derived_roots` on restricted
 project rows. They never enter public `code_changes` rows, `source_coverage`,
 the manifest text or an outcome's revision association, which keep coming only
-from explicitly configured roots. A derived root that cannot be read reads
+from explicitly configured roots. Each repository identity (origin digest, else
+main path) counts once per project however many clones or worktrees it has, and
+none is derived where a configured root of the same project already covers it.
+Derived reads pass `log.showSignature=false`, `--no-textconv` and
+`--no-ext-diff`. A derived root that cannot be read reads
 `unavailable`, or `retained-last-good` once it has history, with its reason.
 Configured and derived roots whose project had no session in 90 days carry the
 restricted `activity` `inactive` with the last session date; nothing is deleted.

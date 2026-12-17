@@ -377,7 +377,10 @@ def _origin_of(git_dir: Path, salt: str) -> tuple[str | None, bool]:
     """(salted origin digest or None, unreadable) from a git directory's config file; git is never run."""
     text = _read_small_text(git_dir / "config")
     if text is None:
-        return None, (git_dir / "config").exists()
+        try:
+            return None, (git_dir / "config").exists()
+        except OSError:
+            return None, True
     inside = False
     for line in text.splitlines():
         if _ORIGIN_SECTION.match(line):
@@ -392,31 +395,47 @@ def _origin_of(git_dir: Path, salt: str) -> tuple[str | None, bool]:
     return None, False
 
 
+def _pointer_path(raw: str, relative_to: Path) -> Path:
+    """A pointer file's path: Windows and WSL network forms map as session folders do; relative paths join their base."""
+    text = raw.strip()
+    if WINDOWS_DRIVE_RE.match(text.replace("\\", "/")) or text.startswith(("//", "\\\\")):
+        mapped = canonicalize_path(text)
+        if mapped:
+            return Path(mapped)
+    text = text.replace("\\", "/")
+    return Path(os.path.normpath(text if os.path.isabs(text) else relative_to / text))
+
+
 def _pointer_target(folder: Path, dotgit: Path) -> tuple[Path, Path | None] | None:
-    """A ``.git`` file's gitdir and the common directory its commondir names; None when unreadable."""
-    text = _read_small_text(dotgit, 4096)
-    if text is None:
+    """A ``.git`` file's gitdir and the common directory its commondir names; None when unreadable.
+
+    Any OSError (permission, name too long, I/O) reads as unreadable, never as a failed collection.
+    """
+    try:
+        text = _read_small_text(dotgit, 4096)
+        if text is None:
+            return None
+        line = next((item for item in text.splitlines() if item.strip()), "")
+        if not line.startswith("gitdir:"):
+            return None
+        raw = line[len("gitdir:"):].strip()
+        if not raw:
+            return None
+        git_dir = _pointer_path(raw, folder)
+        if not git_dir.is_dir() or not (git_dir / "HEAD").is_file():
+            return None
+        common_file = git_dir / "commondir"
+        if not common_file.exists():
+            return git_dir, None
+        common_text = _read_small_text(common_file, 4096)
+        if common_text is None or not common_text.strip():
+            return None
+        common = _pointer_path(common_text.strip().splitlines()[0], git_dir)
+        if not common.is_dir():
+            return None
+        return git_dir, common
+    except OSError:
         return None
-    line = next((item for item in text.splitlines() if item.strip()), "")
-    if not line.startswith("gitdir:"):
-        return None
-    raw = line[len("gitdir:"):].strip()
-    if not raw:
-        return None
-    git_dir = Path(os.path.normpath(raw if os.path.isabs(raw) else folder / raw))
-    if not git_dir.is_dir() or not (git_dir / "HEAD").is_file():
-        return None
-    common_file = git_dir / "commondir"
-    if not common_file.exists():
-        return git_dir, None
-    common_text = _read_small_text(common_file, 4096)
-    if common_text is None or not common_text.strip():
-        return None
-    common_raw = common_text.strip().splitlines()[0].strip()
-    common = Path(os.path.normpath(common_raw if os.path.isabs(common_raw) else git_dir / common_raw))
-    if not common.is_dir():
-        return None
-    return git_dir, common
 
 
 def probe_repository(canonical: str, salt: str) -> tuple[dict[str, Any] | None, str | None]:
@@ -439,10 +458,12 @@ def probe_repository(canonical: str, salt: str) -> tuple[dict[str, Any] | None, 
         dotgit = directory / ".git"
         try:
             is_dir, is_file = dotgit.is_dir(), dotgit.is_file()
+            has_head = is_dir and (dotgit / "HEAD").is_file()
         except OSError:
+            issue = LINK_ISSUE
             continue
         if is_dir:
-            if not (dotgit / "HEAD").is_file():
+            if not has_head:
                 continue
             origin, unreadable = _origin_of(dotgit, salt)
             if unreadable:
@@ -506,6 +527,14 @@ def stored_link(canonical: str, links: dict[str, dict[str, Any]] | None) -> dict
         current = parent
 
 
+def folder_link(canonical: str, registry: dict[str, Any]) -> dict[str, Any] | None:
+    """The one link that decides a folder: its recorded link, else the repository this collection found
+    for it without an unreadable piece (``run_links``, never recorded), else a recorded ancestor's link."""
+    key = canonical.casefold()
+    links = registry.get("links") or {}
+    return links.get(key) or (registry.get("run_links") or {}).get(key) or stored_link(canonical, links)
+
+
 def automatic_key(kind: str, value: str) -> str:
     return f"{kind}:{value.casefold() if kind == 'path' else value}"
 
@@ -548,7 +577,7 @@ def resolve_project(
     if canonical:
         filed = _rule_match(canonical, registry)
         if filed is None:
-            link = stored_link(canonical, registry.get("links"))
+            link = folder_link(canonical, registry)
             filed = repository_project(link, registry) if link else None
         if filed is not None:
             return {
@@ -580,8 +609,10 @@ def resolve_project(
         "category": "ad-hoc",
         "canonical_path": canonical,
         "resolution": "unregistered_cwd" if canonical else "cwd_unavailable",
-        # Only a folder outside any repository stays an unregistered candidate.
-        "candidate_code": None if link is not None else project_code(candidate_key, salt),
+        # Only a folder outside any repository stays an unregistered candidate; a folder whose
+        # repository pointer could not be read is not known to be outside one.
+        "candidate_code": None if link is not None or (canonical and canonical.casefold() in registry.get("issue_folders", ()))
+        else project_code(candidate_key, salt),
         "registered": False,
     }
 
@@ -611,12 +642,24 @@ def _filing_store(connection: sqlite3.Connection) -> dict[str, Any]:
     return {"links": links, "automatic": automatic, "origins": origins}
 
 
-def _registered_origins(registry: dict[str, Any], salt: str) -> dict[str, dict[str, Any]]:
-    """Origin digest -> registered project, from each registry path that is itself a repository."""
+def _registered_origins(connection: sqlite3.Connection, registry: dict[str, Any], links: dict[str, dict[str, Any]],
+                        salt: str, observed_at: str) -> dict[str, dict[str, Any]]:
+    """Origin digest -> registered project, from each registry path that is itself a repository.
+
+    A registry folder's link is recorded when first observed, like a session folder's, so a clone keeps
+    filing by its origin after the registered checkout moves, is deleted or cannot be read.
+    """
     origins: dict[str, dict[str, Any]] = {}
     for mapping in registry.get("mappings", []):
-        link, _issue = probe_repository(mapping["canonical_path"], salt)
-        if not link or not link.get("origin_digest") or link["repository_path"].casefold() != mapping["canonical_path"].casefold():
+        path = mapping["canonical_path"]
+        link = links.get(path.casefold())
+        if link is None:
+            found, issue = probe_repository(path, salt)
+            if found and not issue and found["repository_path"].casefold() == path.casefold():
+                connection.execute("INSERT OR IGNORE INTO folder_links VALUES(?,?,?,?,?)",
+                                   (path, found["repository_path"], found["origin_digest"], found["via"], observed_at))
+                links[path.casefold()] = link = found
+        if not link or not link.get("origin_digest") or str(link["repository_path"]).casefold() != path.casefold():
             continue
         origins.setdefault(link["origin_digest"], {"project_id": mapping["project_id"], "public_label": mapping.get("public_label"),
                                                    "category": mapping.get("category") or "project"})
@@ -633,38 +676,44 @@ def prepare_filing(
     """Collection only: record new folder links, register recent repositories, return the filing registry.
 
     ``sessions`` holds (session_key, canonical folder, last observation). Links are recorded once,
-    when first observed, so a session stays filed after its worktree is deleted. A repository no
-    registry entry covers is registered when it has a session in the last FILING_WINDOW_DAYS, and
-    a registration is kept once made. Returns the registry and each session's link issue.
+    when first observed, so a session stays filed after its worktree is deleted. A repository found
+    despite an unreadable piece files its session for this collection only (``run_links``) and the
+    session reports worktree_unreadable. Filing and registration use the same link: a repository no
+    registry entry covers is registered when a session it files has a last observation in the last
+    FILING_WINDOW_DAYS, and a registration is kept once made. Returns the registry and link issues.
     """
     ensure_filing_schema(connection)
-    origins = _registered_origins(registry, salt)
-    connection.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('filing_registered_origins',?)", (json_text(origins),))
     filing = filing_registry(connection, registry)
-    filing["origins"] = origins
     links = filing["links"]
     observed_at = iso(now) or ""
+    origins = _registered_origins(connection, registry, links, salt, observed_at)
+    connection.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('filing_registered_origins',?)", (json_text(origins),))
+    filing["origins"] = origins
+    run_links: dict[str, dict[str, Any]] = {}
+    issue_folders: set[str] = set()
+    filing["run_links"] = run_links
+    filing["issue_folders"] = issue_folders
     probed: dict[str, tuple[dict[str, Any] | None, str | None]] = {}
     issues: dict[str, str] = {}
     session_links: list[tuple[dict[str, Any], str | None]] = []
     for key, canonical, last in sessions:
         if not canonical or _rule_match(canonical, registry) is not None:
             continue
-        link = links.get(canonical.casefold())
-        if link is None:
+        folded = canonical.casefold()
+        if folded not in links:
             if canonical not in probed:
                 probed[canonical] = probe_repository(canonical, salt)
             found, issue = probed[canonical]
             if issue:
                 issues[key] = issue
-            if found and not issue:
+                issue_folders.add(folded)
+                if found:
+                    run_links[folded] = found  # decided without the unreadable piece, never recorded
+            elif found:
                 connection.execute("INSERT OR IGNORE INTO folder_links VALUES(?,?,?,?,?)",
                                    (canonical, found["repository_path"], found["origin_digest"], found["via"], observed_at))
-                links[canonical.casefold()] = link = found
-            elif found:
-                link = found  # decided without the unreadable pointer, and never recorded
-        if link is None:
-            link = stored_link(canonical, links)
+                links[folded] = found
+        link = folder_link(canonical, filing)
         if link is not None:
             session_links.append((link, last))
     cutoff = iso(now - dt.timedelta(days=FILING_WINDOW_DAYS)) or ""

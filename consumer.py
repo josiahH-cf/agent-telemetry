@@ -212,15 +212,11 @@ def _filing_facts(connection: sqlite3.Connection) -> dict[str, Any]:
     """Restricted filing facts for every project row: the read's one session pass plus one pass per filing table."""
 
     def read() -> dict[str, Any]:
-        issues_by_session = _link_issues(connection)
         resolutions: dict[str, dict[str, int]] = {}
-        issues: dict[str, int] = {}
         for row in _session_scan(connection):
             project, resolution = str(row[3]), str(row[9])
             counts = resolutions.setdefault(project, {})
             counts[resolution] = counts.get(resolution, 0) + 1
-            if issues_by_session.get(observatory.session_key(str(row[4]), str(row[5]))) == observatory.LINK_ISSUE:
-                issues[project] = issues.get(project, 0) + 1
         activity: dict[str, tuple[Any, Any]] = {}
         roots: dict[str, tuple[Any, Any]] = {}
         if observatory.has_table(connection, "filing_activity"):
@@ -230,18 +226,17 @@ def _filing_facts(connection: sqlite3.Connection) -> dict[str, Any]:
                     activity[str(project)] = (state, last)
                 elif kind == "derived_root":
                     roots[str(subject).split(":", 1)[1]] = (state, last)
-        return {"resolutions": resolutions, "issues": issues, "activity": activity,
+        return {"resolutions": resolutions, "activity": activity,
                 "derived": code_evidence.derived_roots(connection, roots)}
 
     return observatory.read_memo(connection, "project_filing", read)
 
 
 def _project_filing(facts: dict[str, Any], project: str, last_seen_at: Any) -> dict[str, Any]:
-    """AT13's additive keys on a restricted project row: sessions per resolution, link issues, activity, derived roots."""
+    """AT13's additive keys on a restricted project row: sessions per resolution, activity, last session date, derived roots."""
     state, last = facts["activity"].get(project, (None, last_seen_at))
     return {
         "resolutions": dict(sorted(facts["resolutions"].get(project, {}).items())),
-        observatory.LINK_ISSUE: facts["issues"].get(project, 0),
         "activity": state,
         "last_session_at": last,
         "derived_roots": facts["derived"].get(project, []),

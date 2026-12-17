@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -1027,6 +1028,163 @@ class FilingTests(unittest.TestCase):
         self.assertTrue(any(key.startswith("derived_root:") and value[0] == "inactive" for key, value in rows.items()))
         self.assertEqual(automatic, 1)
         self.assertEqual(self.filed()["local-worktree"], ("fixture-registered", "worktree"))
+
+
+
+BACKSLASH = chr(92)
+
+
+class FilingRepairTests(unittest.TestCase):
+    """AT13 review repairs: unreadable pieces never stop a collection, one decision files and registers,
+    registered origins last, and Windows-form pointers are followed."""
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.base = Path(self.temporary.name)
+        self.config = fixture_config(self.base)
+        self.claude = Path(str(self.config["observatory"]["roots"][0]["path"]))  # type: ignore[index]
+        self.work = self.base / "work"
+        self.work.mkdir()
+
+    def tearDown(self) -> None:
+        for path in [self.base, *self.base.rglob("*")]:
+            with contextlib.suppress(OSError):
+                if path.is_dir() and not path.is_symlink():
+                    path.chmod(0o755)
+        self.temporary.cleanup()
+
+    def register(self, path: Path, project: str) -> None:
+        self.config["observatory"]["registry_paths"] = [{"path": str(path), "project_id": project}]  # type: ignore[index]
+
+    def collect(self, now: dt.datetime = FILING_NOW, *, rebuild: bool = False) -> dict[str, object]:
+        return observatory.collect_observatory(self.config, PROJECT_ROOT, loop_snapshot(), now, rebuild=rebuild)[0]
+
+    def rows(self, sql: str) -> list[tuple[object, ...]]:
+        connection = sqlite3.connect(Path(str(self.config["cache_root"])) / observatory.STORE_NAME)
+        try:
+            return [tuple(row) for row in connection.execute(sql)]
+        finally:
+            connection.close()
+
+    def filed(self) -> dict[str, tuple[str, str, object]]:
+        return {Path(str(rel)).stem: (str(project), str(resolution), candidate) for rel, project, resolution, candidate in self.rows(
+            "SELECT f.relative_path, s.project_id, s.resolution, s.candidate_code FROM sessions s "
+            "JOIN source_files f ON f.vendor=s.vendor AND f.session_id=s.session_id")}
+
+    @staticmethod
+    def poison_config(repository: Path) -> None:
+        with open(repository / ".git" / "config", "ab") as handle:
+            handle.write(b"# fixture \xff not utf-8\n")
+
+    def test_a_pointer_into_an_untraversable_folder_is_unreadable_not_a_failed_collection(self) -> None:
+        import os
+
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses permissions")
+        locked = self.base / "locked"
+        make_repository(locked / "repo")
+        odd = self.work / "odd"
+        odd.mkdir()
+        (odd / ".git").write_text("gitdir: " + str(locked / "repo" / ".git" / "worktrees" / "odd") + "\n", encoding="utf-8")
+        locked.chmod(0)
+        claude_session(self.claude, "p/odd.jsonl", "odd", str(odd))
+        claude_session(self.claude, "p/plain.jsonl", "plain", str(self.work))
+        try:
+            summary = self.collect()  # red on 9973290ded: PermissionError aborted every collection
+        finally:
+            locked.chmod(0o755)
+        self.assertEqual(summary["totals"]["sessions"], 2)  # type: ignore[index]
+        filed = self.filed()
+        self.assertEqual(filed["odd"][:2], ("ad-hoc", "unregistered_cwd"))
+        self.assertIsNone(filed["odd"][2])  # not known to be outside a repository
+        self.assertEqual(self.rows("SELECT detail_code FROM session_link_issues"), [("worktree_unreadable",)])
+
+    def test_a_repository_found_without_its_unreadable_origin_files_the_session(self) -> None:
+        registered = make_repository(self.work / "alpha")
+        (registered / "sub").mkdir()
+        self.poison_config(registered)
+        self.register(registered, "fixture-alpha")
+        claude_session(self.claude, "p/sub.jsonl", "sub", str(registered / "sub"))
+        nested = registered / ".claude" / "worktrees" / "wt"
+        nested.mkdir(parents=True)
+        (nested / ".git").write_text("gitdir: " + str(self.base / "gone" / ".git" / "worktrees" / "wt") + "\n", encoding="utf-8")
+        claude_session(self.claude, "p/nested.jsonl", "nested", str(nested))
+        self.collect()
+        filed = self.filed()
+        # Red on 9973290ded: both read ad-hoc and were listed as unregistered candidates.
+        self.assertEqual(filed["sub"], ("fixture-alpha", "automatic", None))
+        self.assertEqual(filed["nested"], ("fixture-alpha", "automatic", None))
+        self.assertEqual(sorted(self.rows("SELECT detail_code FROM session_link_issues")), [("worktree_unreadable",)] * 2)
+        self.assertEqual(self.rows("SELECT canonical_path FROM folder_links WHERE canonical_path LIKE '%/sub' OR canonical_path LIKE '%/wt'"), [])
+
+    def test_registration_and_filing_come_from_one_decision(self) -> None:
+        beta = make_repository(self.work / "beta")
+        self.poison_config(beta)
+        claude_session(self.claude, "p/beta.jsonl", "beta", str(beta))
+        self.collect()
+        project, resolution, candidate = self.filed()["beta"]
+        codes = [str(row[0]) for row in self.rows("SELECT project_code FROM automatic_projects")]
+        # Red on 9973290ded: a registration that owned no session, and the session listed as a candidate.
+        self.assertEqual((codes, resolution, candidate), ([project], "automatic", None))
+        self.assertEqual(self.rows("SELECT canonical_path FROM unregistered_candidates WHERE canonical_path IS NOT NULL"), [])
+
+    def test_a_clone_keeps_its_project_after_the_registered_checkout_moves_and_a_rebuild(self) -> None:
+        import shutil
+
+        registered = make_repository(self.work / "alpha", FIXTURE_ORIGIN, commits=2)
+        clone = make_repository(self.work / "copy", FIXTURE_ORIGIN_SCP)
+        self.register(registered, "fixture-alpha")
+        claude_session(self.claude, "p/clone.jsonl", "clone", str(clone))
+        self.collect()
+        self.assertEqual(self.filed()["clone"][:2], ("fixture-alpha", "clone_origin"))
+        shutil.move(str(registered), str(self.work / "moved"))
+        self.collect(FILING_NOW + dt.timedelta(minutes=15))  # red on 9973290ded: re-filed to a new automatic code
+        self.assertEqual(self.filed()["clone"][:2], ("fixture-alpha", "clone_origin"))
+        self.collect(FILING_NOW + dt.timedelta(days=200), rebuild=True)
+        self.assertEqual(self.filed()["clone"][:2], ("fixture-alpha", "clone_origin"))
+        self.assertEqual(self.rows("SELECT count(*) FROM automatic_projects"), [(0,)])
+
+    def test_windows_form_worktree_pointers_are_followed(self) -> None:
+        registered = make_repository(self.work / "alpha")
+        (self.work / "workspaces").mkdir()
+        followed = {}
+        for name, form in (("wsl", lambda path: "//wsl.localhost/FixtureDistro" + path),
+                           ("unc", lambda path: BACKSLASH * 2 + "wsl$" + BACKSLASH + "FixtureDistro" + path.replace("/", BACKSLASH))):
+            worktree = self.work / "workspaces" / name
+            git(registered, "worktree", "add", "-q", str(worktree), "-b", name)
+            pointer = (worktree / ".git").read_text(encoding="utf-8").split(":", 1)[1].strip()
+            (worktree / ".git").write_text("gitdir: " + form(pointer) + "\n", encoding="utf-8")
+            claude_session(self.claude, f"p/{name}.jsonl", name, str(worktree))
+            followed[name] = ("fixture-alpha", "worktree", None)
+        self.register(registered, "fixture-alpha")
+        self.collect()
+        filed = self.filed()
+        # Red on 9973290ded: read worktree_unreadable and stayed ad-hoc.
+        self.assertEqual({name: filed[name] for name in followed}, followed)
+        self.assertEqual(self.rows("SELECT count(*) FROM session_link_issues"), [(0,)])
+        drive = "C" + ":/" + "/".join(("Users", "Fixture", "repo", ".git"))
+        self.assertEqual(observatory._pointer_path(drive, Path("/unused")), Path("/", "mnt", "c", "users", "fixture", "repo", ".git"))
+
+    def test_the_default_read_reports_link_issues_per_session_not_per_project(self) -> None:
+        import consumer
+
+        odd = self.work / "odd"
+        odd.mkdir()
+        (odd / ".git").write_text("gitdir: " + str(self.base / "gone") + "\n", encoding="utf-8")
+        claude_session(self.claude, "p/odd.jsonl", "odd", str(odd))
+        self.collect()
+        session_id = self.rows("SELECT session_id FROM sessions")[0][0]
+        connection = consumer.open_read_only(Path(str(self.config["cache_root"])) / observatory.STORE_NAME)
+        try:
+            projects = consumer.projects_view(connection, days=None, project_id=None, now=FILING_NOW)
+            sessions = consumer.sessions_view(connection, [("anthropic", str(session_id))])
+        finally:
+            connection.close()
+        row = next(item for item in projects if item["project_id"] == "ad-hoc")
+        self.assertEqual(set(row) - {"project_id", "project_code", "category", "sessions", "tokens", "api_equivalent_cost_usd", "unpriced_tokens",
+                                     "first_seen_at", "last_seen_at", "attribution", "basis", "period"},
+                         {"resolutions", "activity", "last_session_at", "derived_roots"})
+        self.assertEqual(sessions[0]["link_issue"], "worktree_unreadable")
 
 
 class OriginTests(unittest.TestCase):

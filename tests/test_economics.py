@@ -309,6 +309,36 @@ class GitEvidenceTests(unittest.TestCase):
         self.assertEqual((root['root_id'], root['status'], root['detail_code'], root['commits']),
                          (stable, 'retained-last-good', 'code_root_unavailable', 5))
 
+    def test_a_repository_and_its_clones_count_each_commit_once(self):
+        # AT13 review: red on 9973290ded, a registered repository plus a same-origin clone counted 5 commits twice,
+        # and an automatic repository plus its clone did the same.
+        from tests.test_observatory import FIXTURE_ORIGIN, FILING_NOW, claude_session, fixture_config, loop_snapshot, make_repository
+
+        base = self.root / 'filing'
+        config = fixture_config(base)
+        claude = Path(str(config['observatory']['roots'][0]['path']))
+        self.git('remote', 'add', 'origin', FIXTURE_ORIGIN)
+        clone = base / 'copy'
+        subprocess.run(['git', 'clone', '-q', str(self.repo), str(clone)], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(clone), 'remote', 'set-url', 'origin', FIXTURE_ORIGIN], check=True, capture_output=True)
+        other = make_repository(base / 'other', 'https://' + 'git.example.test/Owner/Other.git', commits=4)
+        other_clone = base / 'other-copy'
+        subprocess.run(['git', 'clone', '-q', str(other), str(other_clone)], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(other_clone), 'remote', 'set-url', 'origin', 'https://' + 'git.example.test/Owner/Other.git'],
+                       check=True, capture_output=True)
+        config['observatory']['registry_paths'] = [{'path': str(self.repo), 'project_id': 'fixture-project'}]
+        for name, folder in (('main', self.repo), ('clone', clone), ('other', other), ('otherclone', other_clone)):
+            claude_session(claude, f'p/{name}.jsonl', name, str(folder))
+        observatory.collect_observatory(config, PROJECT_ROOT, loop_snapshot(), FILING_NOW)
+        connection = observatory.connect_store(Path(str(config['cache_root'])) / observatory.STORE_NAME)
+        try:
+            roots = code_evidence.derived_roots(connection)
+            automatic = connection.execute('SELECT project_code FROM automatic_projects').fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual([(r['status'], r['commits']) for r in roots['fixture-project']], [('current', 5)])
+        self.assertEqual([(r['status'], r['commits']) for r in roots[automatic]], [('current', 4)])
+
     def test_a_configured_root_keeps_its_public_rows_and_suppresses_the_derived_root(self):
         code_evidence.collect(self.con, self.config, self.registry, 'a' * 64, NOW)
         self.assertEqual(len(code_evidence.public_rows(self.con)), 2)
