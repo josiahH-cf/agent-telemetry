@@ -669,7 +669,9 @@ The opt-in `feedback` scope (version 1, unchanged request fields) adds
 and repair work, effects and delivery without counting it twice. It is read in
 the same transaction and from the same memoized receipt pass as the rest of
 `feedback`; without the scope nothing is computed and the view is unchanged. On
-the no-store and unmeasured paths `request_lineage` is `null`.
+the no-store and unmeasured paths `request_lineage` is `null`. Version 2
+returns null for the manual-input fields listed under
+[retired manual-input measures](#retired-manual-input-measures-2026-12-17-at15).
 
 ### Producer contract (outcome-receipts-v1, optional)
 
@@ -1545,9 +1547,12 @@ reuses the memoized receipt pass, so it adds no store query.
 
 ### Versions
 
-`telemetry-consumer-v1`, `FEEDBACK_VERSION` 1, the baseline metric versions and
-`REPORTING_INTERFACE` are unchanged. The following rise:
+`telemetry-consumer-v1`, `FEEDBACK_VERSION` 1 and `REPORTING_INTERFACE` are
+unchanged. The following rise:
 
+- `REQUEST_LINEAGE_VERSION` 2 and `feedback_linked_original_requests` 2. The
+  request counts and membership use the same rules. The new version changes
+  the feedback baseline comparison key to identify the retired lineage fields.
 - `INVOLVEMENT_VERSION` 2: `feedback_human_interventions` 2,
   `feedback_confirmed_request_attention` 2
 - `RESULT_EVIDENCE_VERSION` 2: `feedback_result_stages` 2,
@@ -1556,10 +1561,10 @@ reuses the memoized receipt pass, so it adds no store query.
 - `feedback_matched_comparison` 4, so a `comparison_key`, pinned definitions or
   findings definitions taken earlier read as changed definitions
 
-`REQUEST_LINEAGE_VERSION` and `DOWNSTREAM_USE_VERSION` stay 1: no lineage
-metric changes meaning, and only the link metric's version rises. In the
-catalogue every row stays, with a raised `Version N.` derivation, a caveat that
-states the retirement, and `machine-only` for rows the page no longer shows.
+`DOWNSTREAM_USE_VERSION` stays 1. Its affected link metric rises to version 2.
+The catalogue keeps every row. Affected derivations get a raised `Version N.`
+prefix and a caveat that states the retirement. Rows the page no longer shows
+become `machine-only`.
 
 ### OA compatibility
 

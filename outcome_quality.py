@@ -1566,6 +1566,8 @@ FEEDBACK_METRICS = {
     'coverage': 'feedback_baseline_coverage',
 }
 FEEDBACK_METRIC_VERSIONS = {metric: 1 for metric in FEEDBACK_METRICS.values()}
+# Request lineage's retired fields change the answer under the same feedback request.
+FEEDBACK_METRIC_VERSIONS[FEEDBACK_METRICS['linked_original_requests']] = 2
 FEEDBACK_STATUSES = ('delivered', 'repaired', 'failed', 'incomplete', 'unknown', 'not_classified')
 FEEDBACK_OBSERVED = ('delivered', 'repaired', 'failed', 'incomplete')
 FEEDBACK_ATTRIBUTIONS = ('exact', 'correlated', 'shared', 'unattributed', 'not_classified')
@@ -2041,7 +2043,7 @@ def feedback_view(connection, request, *, now=None, attention=None, managed=None
 
 
 # --------------------------------------------------------------------------- AT02 request lineage
-REQUEST_LINEAGE_VERSION = 1
+REQUEST_LINEAGE_VERSION = 2
 REQUEST_LINEAGE_DEFINITION = 'docs/OUTCOME_ADAPTER.md#request-lineage-2026-12-16-at02'
 REQUEST_ORIGINS = ('manual', 'automation', 'scheduled-promotion', 'unknown')
 EFFECT_CONFIRMED = frozenset({'succeeded', 'applied', 'ok', 'done', 'published', 'delivered', 'passed'})

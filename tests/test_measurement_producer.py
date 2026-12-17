@@ -4692,6 +4692,18 @@ class ManualInputRetirementTests(unittest.TestCase):
         origins = {row["request_id"]: row["origin"] for row in feedback["request_lineage"]["detail"]}
         self.assertEqual((origins["intent-manual"], origins["intent-impl"]), (None, "unknown"))
 
+    def test_retired_lineage_fields_change_the_feedback_comparison_key(self) -> None:
+        feedback = self.view["feedback"]
+        self.assertEqual(feedback["request_lineage"]["version"], 2)
+        self.assertEqual(feedback["metric_versions"]["feedback_linked_original_requests"], 2)
+        self.assertEqual(feedback["version"], 1)
+        with mock.patch.dict(outcome_quality.FEEDBACK_METRIC_VERSIONS, {"feedback_linked_original_requests": 1}):
+            earlier_key = self.read(AT15_SCOPE)["feedback"]["comparison_key"]
+        self.assertNotEqual(feedback["comparison_key"], earlier_key)
+        catalog = {row["metric_id"]: row for row in metric_catalog.catalog_rows()}["feedback_linked_original_requests"]
+        self.assertTrue(catalog["derivation"].startswith("Version 2."))
+        self.assertIn("2026-12-17 (retired_manual_input)", catalog["caveats"])
+
     def test_the_matched_comparison_retires_its_manual_metrics_and_review_gate(self) -> None:
         comparison = self.view["feedback"]["matched_comparison"]
         retired = ("accepted", "needs_changes", "review_coverage", "attention_coverage", "manual_touches", "corrections", "rework")
