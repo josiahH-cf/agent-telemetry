@@ -434,5 +434,293 @@ class FeedbackScopeTests(FixtureStore):
         self.assertEqual(json.loads(output.getvalue())["feedback"]["first_seen_outcomes"]["eligible"], 5)
 
 
+# --- AT14: the interaction read on synthetic sessions in two projects over two ISO weeks -----------------------
+
+import datetime as dt  # noqa: E402
+import tempfile  # noqa: E402
+
+import signals  # noqa: E402
+from tests.test_workspace_accounting import owner_timing, receipt  # noqa: E402
+
+I_NOW = dt.datetime(2026, 12, 17, 12, 0, tzinfo=dt.timezone.utc)  # Thursday of ISO week 2026-W51
+I_SENTINEL = "UNIQUE_INTERACTION_SENTINEL_BODY"
+SA, SA2 = "a0000000-0000-4000-8000-000000000001", "a0000000-0000-4000-8000-000000000002"   # the person's Claude sessions, repo-a
+OA1, OA2 = "a0000000-0000-4000-8000-000000000003", "a0000000-0000-4000-8000-000000000004"  # OA-run Claude sessions, repo-a
+OB2, OB3 = "b0000000-0000-4000-8000-000000000005", "b0000000-0000-4000-8000-000000000006"  # OA-run Claude sessions, repo-b
+UNSEEN = "c0000000-0000-4000-8000-000000000007"                                            # bound, never transcribed
+CB = "b0000000-0000-4000-8000-0000000000c1"                                                # the person's Codex Desktop thread, repo-b
+REPO_A, REPO_B = "/fixture/repo-a", "/fixture/repo-b"
+
+
+def _c_prompt(session: str, uuid: str, ts: str, cwd: str, *, sdk: bool = False, sidechain: bool = False) -> dict[str, object]:
+    row: dict[str, object] = {"type": "user", "uuid": uuid, "promptId": "p-" + uuid, "timestamp": ts, "sessionId": session, "cwd": cwd,
+                              "isSidechain": sidechain, "entrypoint": "sdk-cli" if sdk else "claude-desktop", "version": "2.1.40",
+                              "message": {"role": "user", "content": I_SENTINEL}}
+    if not sidechain:
+        row["promptSource"] = "sdk" if sdk else "typed"
+    else:
+        row["agentId"] = "agent-1"
+    return row
+
+
+def _c_answer(session: str, message: str, ts: str, cwd: str, tokens: int, *, tool: str | None = None, sidechain: bool = False) -> dict[str, object]:
+    content: list[dict[str, object]] = [{"type": "text", "text": I_SENTINEL}]
+    if tool:
+        content.append({"type": "tool_use", "id": "tool-" + message, "name": tool, "input": {"text": I_SENTINEL}})
+    row: dict[str, object] = {"type": "assistant", "uuid": "r-" + message, "timestamp": ts, "sessionId": session, "cwd": cwd, "isSidechain": sidechain,
+                              "entrypoint": "claude-desktop", "requestId": "req-" + message,
+                              "message": {"id": message, "model": "claude-opus-5", "role": "assistant", "content": content,
+                                          "usage": {"input_tokens": tokens - 10, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 10}}}
+    if sidechain:
+        row["agentId"] = "agent-1"
+    return row
+
+
+def _c_stop(session: str, uuid: str, ts: str, cwd: str, *, cancel: bool = False, sidechain: bool = False) -> dict[str, object]:
+    marker = "[Request interrupted by user for tool use]" if sidechain else "[Request interrupted by user]"
+    row: dict[str, object] = {"type": "user", "uuid": uuid, "timestamp": ts, "sessionId": session, "cwd": cwd, "isSidechain": sidechain,
+                              "entrypoint": "claude-desktop", "message": {"role": "user", "content": I_SENTINEL if cancel else [{"type": "text", "text": marker}]}}
+    if cancel:
+        row["interruptedByCancel"] = True
+    if sidechain:
+        row["agentId"] = "agent-1"
+    return row
+
+
+def _x_rollout(session: str, cwd: str, turns: list[tuple[str, str, str, str | None, str | None, bool, int]]) -> list[dict[str, object]]:
+    """A Codex Desktop rollout: (turn, start, trigger, parent turn, question tool, stopped, input tokens) per turn."""
+    at = lambda value, seconds=0: (dt.datetime.fromisoformat(value.replace("Z", "+00:00")) + dt.timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")  # noqa: E731
+    rows: list[dict[str, object]] = [{"timestamp": at(turns[0][1], -60), "type": "session_meta",
+                                      "payload": {"id": session, "cwd": cwd, "originator": "Codex Desktop", "cli_version": "0.171.0", "source": "vscode"}}]
+    total = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "reasoning_output_tokens": 0}
+    for turn, start, trigger, parent, question, stopped, tokens in turns:
+        attribution: dict[str, object] = {"turn_trigger": trigger}
+        if parent:
+            attribution["parent_turn_id"] = parent
+        rows.append({"timestamp": start, "type": "event_msg", "payload": {"type": "task_started", "turn_id": turn, "started_at": start, "turn_attribution": attribution}})
+        rows.append({"timestamp": at(start, 1), "type": "turn_context", "payload": {"turn_id": turn, "model": "gpt-5.6-sol", "effort": "high"}})
+        last = {"input_tokens": tokens, "cached_input_tokens": 0, "output_tokens": 10, "reasoning_output_tokens": 0}
+        for key in total:
+            total[key] += last[key]
+        rows.append({"timestamp": at(start, 5), "type": "event_msg", "payload": {"type": "token_count", "info": {
+            "total_token_usage": {**total, "total_tokens": total["input_tokens"] + total["output_tokens"]}, "last_token_usage": last}}})
+        if question:
+            rows.append({"timestamp": at(start, 6), "type": "response_item", "payload": {"type": "function_call", "name": question, "call_id": "ask-" + turn, "arguments": I_SENTINEL}})
+        end = {"type": "turn_aborted", "turn_id": turn, "reason": "interrupted"} if stopped else {"type": "task_complete", "turn_id": turn, "duration_ms": 30000}
+        rows.append({"timestamp": at(start, 30), "type": "event_msg", "payload": end})
+    return rows
+
+
+def interaction_store(base: Path) -> tuple[Path, Path]:
+    """Collect the synthetic sessions and OA receipts through the real restricted paths; returns (project root, state root)."""
+    project = fixture.project_root(base)
+    state = base / "state"
+    state.mkdir(parents=True, mode=0o700)
+    (state / observatory.SALT_NAME).write_text(fixture.SALT + "\n", encoding="ascii")
+    roots = []
+    for root_id, vendor in (("wsl_claude", "anthropic"), ("wsl_codex", "openai")):
+        path = base / "sources" / root_id
+        path.mkdir(parents=True)
+        roots.append({"root_id": root_id, "vendor": vendor, "host_os": "wsl", "path": str(path), "backfill_timeout_seconds": 30, "incremental_timeout_seconds": 30})
+    config = {"schema_version": 2, "cache_root": str(state), "observatory": {
+        "enabled": True, "producer_id": "producer-fixture", "roots": roots,
+        "registry_paths": [{"path": REPO_A, "project_id": "fixture-repo-a"}, {"path": REPO_B, "project_id": "fixture-repo-b"}],
+        "receipt_roots": [{"root_id": "oa_outcomes", "producer": "obsidian-agent", "environment": "personal", "path": str(base / "receipts")}]}}
+    claude = base / "sources" / "wsl_claude" / "p"
+    write = fixture._write
+    write(claude / f"{SA}.jsonl", [
+        _c_prompt(SA, "a1", "2026-12-08T09:00:00Z", REPO_A), _c_answer(SA, "sa-m1", "2026-12-08T09:00:05Z", REPO_A, 110, tool="AskUserQuestion"),
+        _c_stop(SA, "x1", "2026-12-08T09:01:00Z", REPO_A),
+        _c_prompt(SA, "a2", "2026-12-08T10:00:00Z", REPO_A), _c_answer(SA, "sa-m2", "2026-12-08T10:00:05Z", REPO_A, 210),
+        _c_prompt(SA, "a3", "2026-12-15T09:00:00Z", REPO_A), _c_answer(SA, "sa-m3", "2026-12-15T09:00:05Z", REPO_A, 310, tool="ExitPlanMode"),
+        _c_stop(SA, "x2", "2026-12-15T09:01:00Z", REPO_A, cancel=True),
+        _c_prompt(SA, "as", "2026-12-15T09:02:00Z", REPO_A, sidechain=True), _c_answer(SA, "sa-m4", "2026-12-15T09:02:05Z", REPO_A, 60, sidechain=True),
+        _c_stop(SA, "x3", "2026-12-15T09:03:00Z", REPO_A, sidechain=True),
+    ])
+    write(claude / f"{SA2}.jsonl", [_c_prompt(SA2, "a4", "2026-12-15T10:00:00Z", REPO_A), _c_answer(SA2, "sa2-m1", "2026-12-15T10:00:05Z", REPO_A, 410)])
+    for session, cwd, day, message, tokens in ((OA1, REPO_A, "2026-12-10", "oa1-m1", 1010), (OA2, REPO_A, "2026-12-09", "oa2-m1", 2010),
+                                               (OB2, REPO_B, "2026-12-16", "ob2-m1", 3010), (OB3, REPO_B, "2026-12-11", "ob3-m1", 4010)):
+        write(claude / f"{session}.jsonl", [_c_prompt(session, "u-" + message, f"{day}T08:00:00Z", cwd, sdk=True),
+                                            _c_answer(session, message, f"{day}T08:00:05Z", cwd, tokens)])
+    write(base / "sources" / "wsl_codex" / "2026" / "12" / f"rollout-{CB}.jsonl", _x_rollout(CB, REPO_B, [
+        ("b1", "2026-12-09T09:00:00Z", "composer", None, "request_user_input_async", False, 100),
+        ("b2", "2026-12-09T10:00:00Z", "queue", None, None, True, 200),
+        ("b3", "2026-12-16T09:00:00Z", "remote_ios", None, None, False, 300),
+        ("b4", "2026-12-16T09:10:00Z", "composer", "b3", None, False, 400),
+        ("b5", "2026-12-16T09:20:00Z", "app_tool_send_message", None, None, True, 500),
+    ]))
+    rows = [
+        receipt(1, "outcome.started", "run-a1", "project_alpha", session=OA1, at="2026-12-10T07:59:00Z", parent_intent_id="intent-a1"),
+        receipt(2, "session.bound", "run-a1", "project_alpha", session=OA1, at="2026-12-10T07:59:00Z"),
+        owner_timing(3, "run-a1", "2026-12-10T07:59:00Z", "2026-12-10T09:00:00Z"),
+        receipt(4, "outcome.started", "run-a2", "project_alpha", session=OA2, at="2026-12-09T07:59:00Z", parent_intent_id="intent-a2"),
+        receipt(5, "session.bound", "run-a2", "project_alpha", session=OA2, at="2026-12-09T07:59:00Z"),
+        receipt(6, "question.opened", "run-a2", "project_alpha", session=OA2, at="2026-12-09T08:30:00Z", question_id="q-a2"),
+        owner_timing(7, "run-a2", "2026-12-09T07:59:00Z", "2026-12-11T09:00:00Z"),
+        receipt(8, "outcome.started", "run-a3", "project_alpha", session=SA2, at="2026-12-14T12:00:00Z", parent_intent_id="intent-a3"),
+        receipt(9, "session.bound", "run-a3", "project_alpha", session=SA2, at="2026-12-14T12:00:00Z"),
+        owner_timing(10, "run-a3", "2026-12-14T12:00:00Z", "2026-12-16T09:00:00Z"),
+        receipt(11, "outcome.started", "run-b2", "project_beta", session=OB2, at="2026-12-16T07:59:00Z", workflow_kind="source-promotion"),
+        receipt(12, "session.bound", "run-b2", "project_beta", session=OB2, at="2026-12-16T07:59:00Z"),
+        owner_timing(13, "run-b2", "2026-12-16T07:59:00Z", "2026-12-16T09:00:00Z"),
+        receipt(14, "outcome.started", "run-b3", "project_beta", session=OB3, at="2026-12-11T07:59:00Z", parent_intent_id="intent-b3"),
+        receipt(15, "session.bound", "run-b3", "project_beta", session=OB3, at="2026-12-11T07:59:00Z"),
+        receipt(16, "check.result", "run-b3", "project_beta", session=OB3, at="2026-12-11T08:30:00Z", status="failed"),
+        owner_timing(17, "run-b3", "2026-12-11T07:59:00Z", "2026-12-12T09:00:00Z"),
+        receipt(18, "outcome.started", "run-u", "project_gamma", session=UNSEEN, at="2026-12-15T07:00:00Z", parent_intent_id="intent-u"),
+        receipt(19, "session.bound", "run-u", "project_gamma", session=UNSEEN, at="2026-12-15T07:00:00Z"),
+        owner_timing(20, "run-u", "2026-12-15T07:00:00Z", "2026-12-15T09:00:00Z"),
+    ]
+    write(base / "receipts" / "events.jsonl", rows)
+    with mock.patch.object(observatory, "utc_now", return_value=I_NOW):
+        observatory.collect_observatory(config, project, {}, I_NOW)
+        observatory.finish_run(state, None, "success", "ok")
+    return project, state
+
+
+def claude_cost(*tokens: int) -> float:
+    """claude-opus-5 in the fixture price card: $5 input and $25 output per million; each message has 10 output tokens."""
+    return sum((t - 10) * 5 + 10 * 25 for t in tokens) / 1e6
+
+
+def codex_cost(*tokens: int) -> float:
+    """gpt-5.6-sol in the fixture price card: $1.25 input and $10 output per million; each turn has 10 output tokens."""
+    return sum(t * 1.25 + 10 * 10 for t in tokens) / 1e6
+
+
+def week(started=None, stopped=0, other_stops=None, client=None, oa_questions=0, runs=None, tokens=0, cost=0.0, verified=0, failed_checks=0):
+    """One project-week as counted by hand; omitted values are observed zeros."""
+    started = started or {}
+    client = client or {}
+    runs = {"requested_delivered": 0, "without_jo": 0, "with_jo": 0, "without_jo_no_bound_session": 0, "unknown": {},
+            "without_request": {"total": 0, "by_workflow_kind": {}}, **(runs or {})}
+    return {"turns_started": {"total": sum(started.values()), "by_vendor_trigger": started},
+            "turns_stopped": {"by_person": stopped, "other_stops": other_stops or {}},
+            "agent_questions": {"client_tools": {"total": sum(client.values()), "by_vendor": client}, "oa_receipts": oa_questions},
+            "oa_runs": runs, "tokens": tokens, "cost": round(cost, 6), "verified_delivered": verified, "failed_checks": failed_checks}
+
+
+def counted(cell: dict[str, object]) -> dict[str, object]:
+    beside = cell["beside"]  # type: ignore[index]
+    return {"turns_started": cell["turns_started"], "turns_stopped": cell["turns_stopped"], "agent_questions": cell["agent_questions"],
+            "oa_runs": cell["oa_runs"], "tokens": beside["tokens"], "cost": round(beside["api_equivalent_cost_usd"], 6),  # type: ignore[index]
+            "verified_delivered": beside["verified_delivered"], "failed_checks": beside["failed_checks"]}  # type: ignore[index]
+
+
+class InteractionScopeTests(unittest.TestCase):
+    """AT14: the opt-in interaction read, each count equal to a hand count over two projects and two ISO weeks."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.temporary = tempfile.TemporaryDirectory()
+        cls.project, cls.state = interaction_store(Path(cls.temporary.name))
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.temporary.cleanup()
+
+    def view(self, scope: dict[str, object]) -> dict[str, object]:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return consumer.consumer_view(self.project, self.state, scope, now=I_NOW)
+
+    def codes(self) -> tuple[str, str]:
+        rows = self.view({"sessions": [["anthropic", SA], ["openai", CB]]})["sessions"]
+        return rows[0]["project_id"], rows[1]["project_id"]  # type: ignore[index]
+
+    def test_each_count_equals_a_hand_count_per_project_and_iso_week(self) -> None:
+        view = self.view({"interaction": {"weeks": 1}})["interaction"]
+        a, b = self.codes()
+        self.assertEqual(view["status"], "ok")
+        self.assertEqual([(s["week"], s["from"], s["to"], s["partial"]) for s in view["spans"]],
+                         [("2026-W50", "2026-12-07", "2026-12-13", False), ("2026-W51", "2026-12-14", "2026-12-20", True)])
+        found = {row["project_id"]: {cell["week"]: counted(cell) for cell in row["weeks"]} for row in view["projects"]}
+        expected = {
+            a: {"2026-W50": week({"anthropic:none": 2}, 1, client={"anthropic": 1}, oa_questions=1,
+                                 runs={"requested_delivered": 2, "without_jo": 1, "with_jo": 1},
+                                 tokens=110 + 210 + 1010 + 2010, cost=claude_cost(110, 210, 1010, 2010), verified=2),
+                "2026-W51": week({"anthropic:none": 2}, 1, {"subagent": 1}, client={"anthropic": 1},
+                                 runs={"requested_delivered": 1, "with_jo": 1},
+                                 tokens=310 + 60 + 410, cost=claude_cost(310, 60, 410), verified=1)},
+            b: {"2026-W50": week({"openai:composer": 1, "openai:queue": 1}, 1, client={"openai": 1},
+                                 runs={"requested_delivered": 1, "without_jo": 1},
+                                 tokens=4010 + 110 + 210, cost=claude_cost(4010) + codex_cost(100, 200), verified=1, failed_checks=1),
+                "2026-W51": week({"openai:remote_ios": 1}, 0, {"automated": 1},
+                                 runs={"without_request": {"total": 1, "by_workflow_kind": {"source-promotion": 1}}},
+                                 tokens=3010 + 310 + 410 + 510, cost=claude_cost(3010) + codex_cost(300, 400, 500), verified=1)},
+            None: {"2026-W50": week(),
+                   "2026-W51": week(runs={"requested_delivered": 1, "unknown": {"session_turns_unobserved": 1}}, verified=1)},
+        }
+        self.assertEqual(found, expected)
+        unfiled = next(row for row in view["projects"] if row["project_code"] is None)
+        self.assertEqual(unfiled["filing"], "unfiled")
+        coverage = view["coverage"]
+        self.assertEqual((coverage["turns"]["turns"], coverage["turns"]["by_parser_version"], coverage["turns"]["restated_before_turn_trigger"]),
+                         (14, {"4": 14}, 0))
+        self.assertEqual((coverage["oa_receipts"]["status"], coverage["oa_receipts"]["outcomes"], coverage["unknown"]), ("observed", 6, []))
+        self.assertEqual(view["metric_ids"], {"turns_started": "interaction_turns_started", "turns_stopped": "interaction_turns_stopped",
+                                              "agent_questions": "interaction_agent_questions", "oa_runs": "interaction_requested_oa_runs"})
+        # Commits read null without a code root, never zero.
+        self.assertTrue(all(cell["beside"]["commits"] is None for row in view["projects"] for cell in row["weeks"]))
+        text = json.dumps(view)
+        for private in (I_SENTINEL, SA, CB, OA1, UNSEEN, REPO_A, "Request interrupted", "intent-a1", "project_alpha", "run-a1"):
+            self.assertNotIn(private, text)
+
+    def test_the_scope_is_opt_in_and_leaves_every_other_key_unchanged(self) -> None:
+        plain = self.view({})
+        added = self.view({"interaction": {}})
+        self.assertNotIn("interaction", plain)
+        self.assertEqual(added.pop("interaction")["spans"][0]["week"], "2026-W47")  # four closed weeks by default, then the current one
+        added.pop("scope"), plain.pop("scope")
+        self.assertEqual(added, plain)
+
+    def test_an_invalid_request_names_the_argument_and_fails_only_its_slice(self) -> None:
+        for request, message in (({"weeks": 27}, "interaction.weeks must be an integer from 0 to 26"),
+                                 ({"weeks": True}, "interaction.weeks must be an integer from 0 to 26"),
+                                 ({"days": 3}, "interaction accepts only weeks"),
+                                 ([4], 'interaction must be an object such as {"weeks": 4}')):
+            with self.subTest(request=request):
+                view = self.view({"interaction": request})
+                self.assertEqual(view["interaction"], {"status": "error", "error": message})
+                self.assertIn("projects", view)
+
+    def test_the_read_makes_one_pass_over_turns_and_one_over_receipts(self) -> None:
+        seen: list[str] = []
+        connect = sqlite3.connect
+
+        def traced(*args: object, **kwargs: object) -> sqlite3.Connection:
+            connection = connect(*args, **kwargs)  # type: ignore[arg-type]
+            connection.set_trace_callback(lambda sql: seen.append(normalize_sql(" ".join(sql.split()))))
+            return connection
+
+        with mock.patch.object(sqlite3, "connect", traced):
+            view = self.view({"interaction": {"weeks": 1}})["interaction"]
+        self.assertEqual(sum("FROM signal_turns" in sql for sql in seen), 1)
+        self.assertEqual(seen.count(normalize_sql(outcome_quality.RECEIPT_QUERY)), 1)
+        self.assertEqual(sum("FROM sqlite_master" in sql for sql in seen), 1)
+        cost = view["cost"]
+        self.assertEqual((cost["turn_rows_scanned"], cost["outcomes_read"]), (14, 6))
+        self.assertGreater(cost["receipt_rows_scanned"], 0)
+        self.assertGreaterEqual(cost["seconds"], 0)
+
+    def test_without_turn_signals_the_turn_counts_are_unknown_not_zero(self) -> None:
+        copy = Path(self.temporary.name) / "no-signals"
+        shutil.copytree(self.state, copy)
+        connection = sqlite3.connect(copy / observatory.STORE_NAME)
+        with connection:
+            for table in ("signal_turns", "signal_files", "signal_sessions", "signal_timing_turns"):
+                connection.execute(f"DROP TABLE {table}")
+        connection.close()
+        with contextlib.redirect_stderr(io.StringIO()):
+            view = consumer.consumer_view(self.project, copy, {"interaction": {"weeks": 1}}, now=I_NOW)["interaction"]
+        cells = [cell for row in view["projects"] for cell in row["weeks"]]
+        self.assertTrue(all(cell["turns_started"]["total"] is None and cell["turns_stopped"]["by_person"] is None for cell in cells))
+        self.assertEqual(view["coverage"]["turns"]["status"], "not_collected")
+        self.assertIn("turns_started", view["coverage"]["unknown"])
+        # Bound sessions whose turns were never read cannot show the requested runs went without the person.
+        totals = [cell["oa_runs"] for cell in cells]
+        self.assertEqual(sum(run["without_jo"] for run in totals), 0)
+        self.assertEqual(sum(run["with_jo"] for run in totals), 1)  # the question receipt still shows the person
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -17,6 +17,7 @@ Usage (from the repository root, read-only):
     python3 consumer.py --json --scope '{"signals": {"days": 30, "timezone": "America/Chicago"}}'
     python3 consumer.py --json --scope '{"experiment": {"milestone_outcome_ids": ["oc-..."], "arms": {"A": {"effort": "high"}, "B": {"effort": "xhigh"}}}}'
     python3 consumer.py --json --scope '{"top_sessions": {"day": "2026-11-30", "limit": 3}}'
+    python3 consumer.py --json --scope '{"interaction": {"weeks": 4}}'   # AT14: per project and ISO week, opt-in
     python3 consumer.py --json --scope '{"feedback": {"version": 1}}'   # 28 complete America/Chicago dates
     python3 consumer.py --json --scope '{"feedback": {"version": 1, "findings": {"version": 1}}}'   # AT08 findings, opt-in
 
@@ -861,6 +862,11 @@ def _store_view(project_root: Path, state_root: Path, store: Path, scope: dict[s
                     view["signals"] = signals.baseline_view(connection, scope.get("signals") if isinstance(scope.get("signals"), dict) else {}, now)
                 except ValueError as error:
                     view["signals"] = {"status": "error", "error": str(error)}
+            if "interaction" in scope:
+                try:
+                    view["interaction"] = signals.interaction_view(connection, scope.get("interaction"), now)
+                except ValueError as error:
+                    view["interaction"] = {"status": "error", "error": str(error)}
             if "top_sessions" in scope:
                 try:
                     view["top_sessions"] = top_sessions_view(connection, scope.get("top_sessions"))

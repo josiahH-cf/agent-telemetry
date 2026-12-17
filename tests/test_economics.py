@@ -840,5 +840,51 @@ class MatchedComparisonPrivacyTests(unittest.TestCase):
         self.assertLessEqual(len(extra), 1 + 2 * 2, extra)
 
 
+
+class WeeklyInteractionTests(unittest.TestCase):
+    """AT14: the weekly account carries the interaction read for its closed UTC days (2026-12-10 to 2026-12-16)."""
+
+    def test_the_weekly_account_interaction_section_equals_a_hand_count(self):
+        import contextlib
+        import io
+        from tests.test_consumer_query import CB, I_NOW, I_SENTINEL, REPO_A, SA, interaction_store
+        with tempfile.TemporaryDirectory() as temporary:
+            project, state = interaction_store(Path(temporary))
+            with contextlib.redirect_stderr(io.StringIO()):
+                view = consumer.consumer_view(project, state, {'weekly_account': True, 'sessions': [['anthropic', SA], ['openai', CB]]}, now=I_NOW)
+        account = view['economics']['weekly_account']
+        self.assertEqual(account['contract'], economics.WEEKLY_CONTRACT)
+        section = account['interaction']
+        self.assertEqual(section['period'], {'from': '2026-12-10', 'to': '2026-12-16'})
+        a, b = (row['project_id'] for row in view['sessions'])
+        found = {row['project_id']: {key: row[key] for key in ('filing', 'turns_started', 'turns_stopped', 'agent_questions', 'oa_runs')}
+                 for row in section['projects']}
+        none = {'without_jo': 0, 'with_jo': 0, 'without_jo_no_bound_session': 0, 'unknown': {}, 'without_request': {'total': 0, 'by_workflow_kind': {}}}
+        self.assertEqual(found, {
+            # Two typed prompts on 12-15 (one stopped by the person, one subagent stop apart), ExitPlanMode once;
+            # run-a1 delivered 12-10 without the person, run-a2 (OA question 12-09) and run-a3 (typed turn after it) with.
+            a: {'filing': 'filed', 'turns_started': {'total': 2, 'by_vendor_trigger': {'anthropic:none': 2}},
+                'turns_stopped': {'by_person': 1, 'other_stops': {'subagent': 1}},
+                'agent_questions': {'client_tools': {'total': 1, 'by_vendor': {'anthropic': 1}}, 'oa_receipts': 0},
+                'oa_runs': {**none, 'requested_delivered': 3, 'without_jo': 1, 'with_jo': 2}},
+            # remote_ios on 12-16 starts one turn; the child turn is not a root; the app-tool turn is an automated stop.
+            b: {'filing': 'filed', 'turns_started': {'total': 1, 'by_vendor_trigger': {'openai:remote_ios': 1}},
+                'turns_stopped': {'by_person': 0, 'other_stops': {'automated': 1}},
+                'agent_questions': {'client_tools': {'total': 0, 'by_vendor': {}}, 'oa_receipts': 0},
+                'oa_runs': {**none, 'requested_delivered': 1, 'without_jo': 1,
+                            'without_request': {'total': 1, 'by_workflow_kind': {'source-promotion': 1}}}},
+            None: {'filing': 'unfiled', 'turns_started': {'total': 0, 'by_vendor_trigger': {}},
+                   'turns_stopped': {'by_person': 0, 'other_stops': {}},
+                   'agent_questions': {'client_tools': {'total': 0, 'by_vendor': {}}, 'oa_receipts': 0},
+                   'oa_runs': {**none, 'requested_delivered': 1, 'unknown': {'session_turns_unobserved': 1}}},
+        })
+        self.assertEqual(next(row for row in section['projects'] if row['project_id'] == b)['beside']['failed_checks'], 1)
+        self.assertNotIn('seconds', section['cost'])  # repeat reads stay byte-identical
+        self.assertEqual(section['cost']['turn_rows_scanned'], 12)  # from run-a2's first receipt (12-09): the two 12-08 turns are outside
+        text = json.dumps(section)
+        for private in (I_SENTINEL, SA, CB, REPO_A, 'project_alpha', 'run-a1'):
+            self.assertNotIn(private, text)
+
+
 if __name__ == '__main__':
     unittest.main()

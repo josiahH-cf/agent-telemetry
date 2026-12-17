@@ -34,7 +34,7 @@ from typing import Any, Iterable
 
 from execution_timing import instant
 
-PARSER_VERSION = 3
+PARSER_VERSION = 4
 DEFAULT_BUDGET_SECONDS = 45.0
 MAX_OPEN_IDS = 4096
 SAFE_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:+/-]{0,63}$")
@@ -50,6 +50,22 @@ CLAUDE_SDK_ENTRYPOINTS = {"sdk-cli", "sdk-py", "sdk-ts"}
 CODEX_AUTOMATION_ORIGINATORS = {"codex_exec"}
 CODEX_INTERACTIVE_ORIGINATORS = {"Codex Desktop", "codex_cli_rs", "codex_vscode", "codex_work_desktop"}
 CODEX_OA_ORIGINATORS = {"obsidian-agent", "obsidian-agent-bridge"}
+CODEX_TERMINAL_ORIGINATORS = {"codex_cli_rs"}
+# Codex Desktop and the terminal client record what started each turn on task_started
+# (turn_attribution.turn_trigger). Read after the subagent, OA originator and exec rules.
+# "user" is the terminal client's own trigger and reads human only there.
+CODEX_TRIGGER_ORIGINS = {
+    "composer": "human", "remote_ios": "human", "queue": "human",
+    "automation_heartbeat_scheduled": "scheduled", "resume_interrupted_task": "continuation",
+    "app_tool_send_message": "automated", "app_tool_create_thread": "automated",
+}
+# Claude writes one of these as the whole content of a user record when a person stops a turn.
+# Compared only for exact equality; no other text is searched, stored or logged.
+CLAUDE_STOP_MARKERS = frozenset({"[Request interrupted by user]", "[Request interrupted by user for tool use]"})
+# Tools whose only purpose is to ask the person a question. Counted by name; tool input is never read.
+QUESTION_TOOLS = frozenset({"AskUserQuestion", "ExitPlanMode", "request_user_input", "request_user_input_async"})
+# Additive signal_turns columns (parser version 4), added to an older store in place.
+ADDED_TURN_COLUMNS = (("client_trigger", "TEXT"), ("agent_questions", "INTEGER NOT NULL DEFAULT 0"))
 
 RELEVANT = {
     "anthropic": re.compile(rb'"type":\s*"(?:user|assistant|system|pr-link|fork-context-ref|derived-from)"'),
@@ -102,6 +118,8 @@ CREATE TABLE IF NOT EXISTS signal_turns (
   duration_ms INTEGER,
   duration_source TEXT,
   ttft_ms INTEGER,
+  client_trigger TEXT,
+  agent_questions INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(file_id, turn_key)
 );
 CREATE INDEX IF NOT EXISTS signal_turns_key ON signal_turns(vendor, turn_key);
@@ -144,7 +162,7 @@ TURN_COLUMNS = (
     "file_id", "turn_key", "vendor", "session_id", "native_turn_id", "root_turn_id", "parent_turn_id",
     "started_at", "ended_at", "origin", "origin_source", "client", "client_platform", "sidechain", "model",
     "models_json", "requested_model", "effort", "model_calls", "tool_calls", "api_errors", "user_messages",
-    "aborted", "abort_reason", "duration_ms", "duration_source", "ttft_ms",
+    "aborted", "abort_reason", "duration_ms", "duration_source", "ttft_ms", "client_trigger", "agent_questions",
 )
 SESSION_COLUMNS = (
     "file_id", "vendor", "session_id", "client", "client_version", "source_kind", "lineage_kind",
@@ -156,6 +174,10 @@ SESSION_COLUMNS = (
 
 def ensure_schema(connection: sqlite3.Connection) -> None:
     connection.executescript(SCHEMA)
+    present = {str(row[1]) for row in connection.execute("PRAGMA table_info(signal_turns)")}
+    for name, declaration in ADDED_TURN_COLUMNS:
+        if name not in present:
+            connection.execute(f"ALTER TABLE signal_turns ADD COLUMN {name} {declaration}")
 
 
 def safe_value(value: Any) -> str | None:
@@ -261,7 +283,8 @@ def _new_turn(identity: str, vendor: str, when: dt.datetime | None, **fields: An
         "origin_source": "none", "client": None, "client_platform": None, "sidechain": 0, "model": None,
         "models": [], "requested_model": None, "effort": None, "model_calls": 0, "tool_calls": 0,
         "api_errors": 0, "user_messages": 0, "aborted": 0, "abort_reason": None, "duration_ms": None,
-        "duration_source": None, "ttft_ms": None, "message_ids": [], "tool_ids": [], "dirty": True,
+        "duration_source": None, "ttft_ms": None, "client_trigger": None, "agent_questions": 0,
+        "message_ids": [], "tool_ids": [], "dirty": True,
     }
     turn.update(fields)
     return turn
@@ -288,6 +311,20 @@ def _claude_is_prompt(record: dict[str, Any]) -> bool:
     if isinstance(content, list):
         kinds = {block.get("type") for block in content if isinstance(block, dict)}
         return "tool_result" not in kinds and bool(kinds & {"text", "image", "document"})
+    return False
+
+
+def _claude_is_stop(record: dict[str, Any]) -> bool:
+    """A person stopped the open turn: interruptedByCancel, or content that is exactly one fixed marker."""
+    if record.get("interruptedByCancel") is True:
+        return True
+    message = record.get("message") if isinstance(record.get("message"), dict) else {}
+    content = message.get("content")
+    if isinstance(content, str):
+        return content in CLAUDE_STOP_MARKERS
+    if isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict) and content[0].get("type") == "text":
+        text = content[0].get("text")
+        return isinstance(text, str) and text in CLAUDE_STOP_MARKERS
     return False
 
 
@@ -331,6 +368,13 @@ def apply_claude(record: dict[str, Any], session: dict[str, Any], changed: dict[
     if kind in {"user", "assistant", "system", "attachment"}:
         _note_time(session, when)
     open_turns: dict[str, Any] = session["open"]
+    if kind == "user" and _claude_is_stop(record):
+        # A stop marks the open turn on its own chain; it never opens a turn.
+        stopped = open_turns.get(_claude_chain(record))
+        if stopped is not None:
+            stopped["aborted"], stopped["abort_reason"] = 1, "interrupted"
+            changed[stopped["turn_key"]] = stopped
+        return
     if kind == "user" and _claude_is_prompt(record):
         identity = safe_id(record.get("uuid")) or safe_id(record.get("promptId")) or f"offset:{session.get('session_id')}:{offset}"
         chain = _claude_chain(record)
@@ -371,6 +415,8 @@ def apply_claude(record: dict[str, Any], session: dict[str, Any], changed: dict[
                     tool_id = safe_id(block.get("id")) or f"{message_id}:{len(turn['tool_ids'])}"
                     if _bounded_append(turn["tool_ids"], tool_id):
                         turn["tool_calls"] += 1
+                        if block.get("name") in QUESTION_TOOLS:
+                            turn["agent_questions"] = turn.get("agent_questions", 0) + 1
         if record.get("isApiErrorMessage") is True:
             turn["api_errors"] += 1
         text = iso(when)
@@ -415,6 +461,11 @@ def _codex_origin(session: dict[str, Any], turn: dict[str, Any]) -> tuple[str, s
         return "oa_managed", "originator"
     if originator in CODEX_AUTOMATION_ORIGINATORS or session.get("source_kind") == "exec":
         return "automated", "originator" if originator in CODEX_AUTOMATION_ORIGINATORS else "session_source"
+    trigger = turn.get("client_trigger")
+    if trigger:
+        if trigger == "user":
+            return ("human" if originator in CODEX_TERMINAL_ORIGINATORS else "other"), "turn_trigger"
+        return CODEX_TRIGGER_ORIGINS.get(str(trigger), "other"), "turn_trigger"
     if originator in CODEX_INTERACTIVE_ORIGINATORS:
         if turn.get("user_messages"):
             return "human", "originator_user_message"
@@ -506,6 +557,7 @@ def apply_codex(record: dict[str, Any], session: dict[str, Any], changed: dict[s
             turn["root_turn_id"] = safe_id(payload.get("root_turn_id")) or turn["root_turn_id"]
             attribution = payload.get("turn_attribution") if isinstance(payload.get("turn_attribution"), dict) else {}
             turn["parent_turn_id"] = safe_id(attribution.get("parent_turn_id"))
+            turn["client_trigger"] = safe_value(attribution.get("turn_trigger")) or turn.get("client_trigger")
             changed[turn["turn_key"]] = turn
         elif event == "user_message":
             turn = _codex_turn(session, changed, None, when)
@@ -554,6 +606,8 @@ def apply_codex(record: dict[str, Any], session: dict[str, Any], changed: dict[s
         call = safe_id(payload.get("call_id")) or safe_id(payload.get("id")) or f"offset:{offset}"
         if _bounded_append(turn["tool_ids"], call):
             turn["tool_calls"] += 1
+            if payload.get("name") in QUESTION_TOOLS:
+                turn["agent_questions"] = turn.get("agent_questions", 0) + 1
             changed[turn["turn_key"]] = turn
 
 
@@ -570,7 +624,7 @@ def _turn_row(file_id: str, session: dict[str, Any], turn: dict[str, Any]) -> tu
     _finish_turn(session, turn)
     values = {
         "file_id": file_id, "vendor": session["vendor"], "session_id": session.get("session_id") or f"file-{file_id}",
-        "models_json": json.dumps(turn["models"][:16]), **turn,
+        "models_json": json.dumps(turn["models"][:16]), **turn, "agent_questions": int(turn.get("agent_questions") or 0),
     }
     return tuple(values.get(column) for column in TURN_COLUMNS)
 
@@ -801,6 +855,34 @@ SELECT * FROM (
 """
 
 
+# The opt-in reads keep one row per (vendor, turn_key) too, preferring the copy read by the newest parser, and carry
+# that file's parser version and status so a row from an older parser can be presented honestly.
+VERSIONED_TURNS = """
+SELECT * FROM (
+  SELECT t.*, f.parser_version AS file_parser_version, f.status AS file_status,
+         row_number() OVER (PARTITION BY t.vendor, t.turn_key
+                            ORDER BY coalesce(f.parser_version, 0) DESC, t.model_calls DESC, t.file_id) AS duplicate_rank
+  FROM signal_turns t LEFT JOIN signal_files f ON f.file_id=t.file_id
+) WHERE duplicate_rank=1
+"""
+TRIGGER_PARSER_VERSION = 4
+OLD_CODEX_RULE = "originator_no_user_message"
+RESTATED_SOURCE = "parsed_before_turn_trigger"
+
+
+def restate(turn: dict[str, Any]) -> bool:
+    """Present a Codex interactive turn that a parser before turn triggers called continuation as unknown, in place.
+
+    Codex stopped writing user_message, so that rule cannot tell a person's turn from a continuation. A file still on
+    disk is re-read through the backlog; a file the provider deleted keeps its row, which reads unknown from here on.
+    """
+    if (turn.get("vendor") == "openai" and turn.get("origin_source") == OLD_CODEX_RULE
+            and int(turn.get("file_parser_version") or 0) < TRIGGER_PARSER_VERSION):
+        turn["origin"], turn["origin_source"] = "unknown", RESTATED_SOURCE
+        return True
+    return False
+
+
 def census(connection: sqlite3.Connection) -> dict[str, Any]:
     """Coverage of each signal by vendor and month, counts only."""
     tables = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -906,11 +988,13 @@ def baseline_view(connection: sqlite3.Connection, scope: dict[str, Any] | None, 
     tables = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not {"signal_turns", "signal_sessions", "signal_files"} <= tables:
         return {"status": "not_collected", "metric_ids": SIGNAL_METRIC_IDS}
-    query = f"SELECT * FROM ({DEDUP_TURNS})" + (" WHERE started_at>=?" if since else "")
+    query = f"SELECT * FROM ({VERSIONED_TURNS})" + (" WHERE started_at>=?" if since else "")
     cursor = connection.execute(query, (since,) if since else ())
     names = [item[0] for item in cursor.description]
     turns = [dict(zip(names, row)) for row in cursor.fetchall()]
+    restated = 0
     for turn in turns:
+        restated += restate(turn)
         turn["class"] = origin_class(turn["origin"], turn["sidechain"])
         turn["when"] = parse_ts(turn["started_at"])
 
@@ -989,7 +1073,7 @@ def baseline_view(connection: sqlite3.Connection, scope: dict[str, Any] | None, 
             "transcripts_with_pr_link": row[12],
         }
     last = connection.execute("SELECT value FROM meta WHERE key='signals_last_run'").fetchone()
-    observed = sum(1 for t in turns if t["origin_source"] in {"turnOrigin", "origin.kind", "promptSource", "isSidechain"})
+    observed = sum(1 for t in turns if t["origin_source"] in {"turnOrigin", "origin.kind", "promptSource", "isSidechain", "turn_trigger"})
     return {
         "status": "ok",
         "metric_ids": SIGNAL_METRIC_IDS,
@@ -1000,6 +1084,8 @@ def baseline_view(connection: sqlite3.Connection, scope: dict[str, Any] | None, 
             "last_turn_at": max((t["started_at"] for t in turns if t["started_at"]), default=None),
             "origin_observed_turns": observed,
             "origin_derived_turns": len(turns) - observed,
+            "by_parser_version": dict(sorted(collections.Counter(str(t.get("file_parser_version")) for t in turns).items())),
+            "restated_before_turn_trigger": restated,
             "signal_files": dict(connection.execute("SELECT status, count(*) FROM signal_files GROUP BY status ORDER BY status").fetchall()),
             "last_run": json.loads(last[0]) if last else None,
             "note": "Signals exist only for transcripts present when collection ran; turns from files the provider pruned earlier are unavailable.",
@@ -1023,6 +1109,297 @@ def baseline_view(connection: sqlite3.Connection, scope: dict[str, Any] | None, 
             "Claude turn durations are derived from timestamps; Codex durations are provider-measured.",
         ],
     }
+
+INTERACTION_VERSION = 1
+INTERACTION_DEFAULT_WEEKS = 4
+INTERACTION_MAX_WEEKS = 26
+INTERACTION_METRIC_IDS = {
+    "turns_started": "interaction_turns_started", "turns_stopped": "interaction_turns_stopped",
+    "agent_questions": "interaction_agent_questions", "oa_runs": "interaction_requested_oa_runs",
+}
+INTERACTION_METRIC_VERSIONS = {metric: 1 for metric in INTERACTION_METRIC_IDS.values()}
+CODEX_INTERACTIVE_CLIENTS = {name.replace(" ", "_") for name in CODEX_INTERACTIVE_ORIGINATORS}
+INTERACTION_BASIS = (
+    "Counts only, from what the clients and Obsidian Agent already record. A turn is one deduplicated provider turn, filed under "
+    "the project its session files under. turns_started: root turns (no sidechain, no parent turn) whose origin reads human. "
+    "turns_stopped.by_person: root turns in an interactive client, outside OA-run and automated sessions, stopped with "
+    "abort_reason interrupted; every other stop is counted by reason and never as the person's. agent_questions: calls of the "
+    "question tools by name, and OA question.opened receipts, kept apart. oa_runs: OA outcomes with a recorded request (AT02 "
+    "lineage) that reached a verified delivery in the span, split without_jo (no question.opened and no human turn in a bound "
+    "session after the first receipt) and with_jo; a bound session whose turns were never read is unknown, never without_jo. "
+    "No minutes, ratio, score or value is derived.")
+
+
+def interaction_request(raw: Any) -> int:
+    """The scope's closed ISO week count; a ValueError names the argument, as the signals scope does."""
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError('interaction must be an object such as {"weeks": 4}')
+    if set(raw) - {"weeks"}:
+        raise ValueError("interaction accepts only weeks")
+    weeks = raw.get("weeks", INTERACTION_DEFAULT_WEEKS)
+    if isinstance(weeks, bool) or not isinstance(weeks, int) or not 0 <= weeks <= INTERACTION_MAX_WEEKS:
+        raise ValueError(f"interaction.weeks must be an integer from 0 to {INTERACTION_MAX_WEEKS}")
+    return weeks
+
+
+def iso_week_spans(weeks: int, now: dt.datetime) -> list[dict[str, Any]]:
+    """``weeks`` closed ISO weeks in UTC, oldest first, then the current week marked partial."""
+    today = now.astimezone(dt.timezone.utc).date()
+    monday = today - dt.timedelta(days=today.weekday())
+    spans = []
+    for back in range(weeks, -1, -1):
+        start = monday - dt.timedelta(days=7 * back)
+        year, number, _ = start.isocalendar()
+        spans.append({"week": f"{year}-W{number:02d}", "from": start.isoformat(), "to": (start + dt.timedelta(days=6)).isoformat(),
+                      "partial": back == 0})
+    return spans
+
+
+def _span_finder(spans: list[dict[str, Any]], key: str, now: dt.datetime) -> Any:
+    edges = [(dt.datetime.fromisoformat(span["from"]).replace(tzinfo=dt.timezone.utc),
+              dt.datetime.fromisoformat(span["to"]).replace(tzinfo=dt.timezone.utc) + dt.timedelta(days=1), span[key]) for span in spans]
+
+    def span_of(when: dt.datetime | None) -> str | None:
+        if when is None or when > now:
+            return None
+        for start, end, label in edges:
+            if start <= when < end:
+                return label
+        return None
+
+    return span_of, edges[0][0] if edges else None
+
+
+def _blank_cell() -> dict[str, Any]:
+    return {"started": collections.Counter(), "stopped": 0, "other_stops": collections.Counter(),
+            "client_questions": collections.Counter(), "old_parser_turns": 0}
+
+
+def interaction_view(connection: sqlite3.Connection, request: Any, now: dt.datetime, *,
+                     spans: list[dict[str, Any]] | None = None, span_key: str = "week",
+                     code_coverage: dict[str, Any] | None = None) -> dict[str, Any]:
+    """AT14: per project and span, the turns a person started and stopped, the questions agents asked, and the requested OA
+    runs verified delivered with and without the person, beside tokens, cost and machine-observed results.
+
+    One pass over deduplicated turns and one keyed pass over the read's OA receipts (shared with the other reads).
+    """
+    import code_evidence
+    import consumer  # the read's memoized session, project and OA-session maps; consumer imports this module
+    import observatory
+    import outcome_quality
+    import portfolio
+
+    clock = time.perf_counter()
+    if spans is None:
+        spans = iso_week_spans(interaction_request(request), now)
+    span_of, window_start = _span_finder(spans, span_key, now)
+    labels = [span[span_key] for span in spans]
+    has = lambda name: observatory.has_table(connection, name)  # noqa: E731  one memoized catalog read per consumer read
+    projects = {str(row["project_id"]): (str(row["public_label"] or row["project_code"]), str(row["project_code"]))
+                for row in (observatory.project_rows(connection) if has("projects") else [])}
+    by_code = {code: public for public, code in projects.values()}
+    session_project = ({(str(vendor), str(sid)): projects.get(str(project), (None, None))[1]
+                        for _h, _c, _l, project, vendor, sid, *_rest in consumer._session_scan(connection)} if has("sessions") else {})
+    oa_sessions = set(consumer._oa_session_projects(connection))
+
+    # OA: the read's receipt pass, lineage and performance, keyed by (project code, span).
+    oa_cells, runs, oa_read = outcome_quality.interaction_receipts(connection, now, span_of)
+    needed = {session for run in runs for session in run["sessions"]}
+    lower = min([window_start] + [run["first_at"] for run in runs]) if window_start else None
+
+    cells: dict[tuple[Any, str], dict[str, Any]] = collections.defaultdict(_blank_cell)
+    turns_collected = has("signal_turns") and has("signal_files")
+    turn_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(signal_turns)")} if turns_collected else set()
+    questions_recorded = "agent_questions" in turn_columns
+    scanned = in_window = restated = unfiled = 0
+    versions: collections.Counter[str] = collections.Counter()
+    missing_files = 0
+    human_starts: dict[tuple[str, str], list[dt.datetime]] = collections.defaultdict(list)
+    if turns_collected and lower is not None:
+        cursor = connection.execute(f"SELECT * FROM ({VERSIONED_TURNS}) WHERE started_at>=?", (iso(lower),))
+        names = [item[0] for item in cursor.description]
+        for row in cursor:
+            turn = dict(zip(names, row))
+            scanned += 1
+            restated_now = restate(turn)
+            cls = origin_class(turn["origin"], turn["sidechain"])
+            when = parse_ts(turn["started_at"])
+            session = (str(turn["vendor"]), str(turn["session_id"]))
+            if cls == "human" and session in needed and when is not None:
+                human_starts[session].append(when)
+            label = span_of(when)
+            if label is None:
+                continue
+            in_window += 1
+            restated += restated_now
+            version = int(turn.get("file_parser_version") or 0)
+            versions[str(version)] += 1
+            missing_files += turn.get("file_status") == "source_missing"
+            if session not in session_project:
+                unfiled += 1
+            cell = cells[(session_project.get(session), label)]
+            if version < PARSER_VERSION:
+                cell["old_parser_turns"] += 1
+            vendor = str(turn["vendor"])
+            root = not turn["sidechain"] and not turn["parent_turn_id"] and cls != "subagent"
+            if root and cls == "human":
+                cell["started"][f"{vendor}:{turn.get('client_trigger') or 'none'}"] += 1
+            if turn["aborted"]:
+                client = turn["client"]
+                interactive = (client in CODEX_INTERACTIVE_CLIENTS) if vendor == "openai" else (
+                    client is not None and client not in CLAUDE_SDK_ENTRYPOINTS)
+                if turn["abort_reason"] != "interrupted":
+                    cell["other_stops"]["other_abort_reason"] += 1
+                elif not root:
+                    cell["other_stops"]["subagent"] += 1
+                elif cls == "oa_managed" or session in oa_sessions:
+                    cell["other_stops"]["oa_run"] += 1
+                elif cls == "automated":
+                    cell["other_stops"]["automated"] += 1
+                elif not interactive:
+                    cell["other_stops"]["non_interactive_client"] += 1
+                else:
+                    cell["stopped"] += 1
+            if questions_recorded and turn.get("agent_questions"):
+                cell["client_questions"][vendor] += int(turn["agent_questions"])
+    # A bound session counts as read when the signal pass has its transcript: one keyed search per bound session.
+    read_sessions = {session for session in needed if has("signal_sessions") and connection.execute(
+        "SELECT 1 FROM signal_sessions WHERE session_id=? AND vendor=? LIMIT 1", (session[1], session[0])).fetchone()}
+
+    # Requested OA runs verified delivered in a span: with or without the person, or unknown when a bound session was never read.
+    run_cells: dict[tuple[Any, str], dict[str, Any]] = collections.defaultdict(
+        lambda: {"requested_delivered": 0, "without_jo": 0, "with_jo": 0, "without_jo_no_bound_session": 0, "unknown": collections.Counter()})
+    for run in runs:
+        target = run_cells[run["cell"]]
+        target["requested_delivered"] += 1
+        human = any(when > run["first_at"] for session in run["sessions"] for when in human_starts.get(session, ()))
+        if run["questioned"] or human:
+            target["with_jo"] += 1
+        elif any(session not in read_sessions for session in run["sessions"]):
+            target["unknown"]["session_turns_unobserved"] += 1
+        else:
+            target["without_jo"] += 1
+            target["without_jo_no_bound_session"] += not run["sessions"]
+
+    # Beside: tokens and API-equivalent cost from the daily usage rollup (the read's memoized all-history window), and
+    # commits from the project's configured and derived code roots (the read's memoized observations, keyed derived reads).
+    day_label = {}
+    for span in spans:
+        start = dt.date.fromisoformat(span["from"])
+        for offset in range((dt.date.fromisoformat(span["to"]) - start).days + 1):
+            day_label[(start + dt.timedelta(days=offset)).isoformat()] = span[span_key]
+    usage_buckets = portfolio._collect_buckets(
+        connection, None, now.astimezone(dt.timezone.utc).date().isoformat(),
+        lambda r: [(projects.get(str(r["project_id"]), (None, None))[1], day_label[r["day_utc"]])] if r["day_utc"] in day_label else []
+    ) if has("portfolio_daily") else {}
+
+    def code_of(project: Any) -> str | None:
+        # Code tables name a registry project id or an automatic project's code; anything else is left out, never echoed.
+        project = str(project)
+        return projects[project][1] if project in projects else project if project in by_code else None
+
+    commits: dict[tuple[Any, str], set[str]] = collections.defaultdict(set)
+    rooted: set[str] = set()
+    if has("code_roots"):
+        coverage = code_coverage if code_coverage is not None else code_evidence.coverage(connection)
+        rooted |= {code for code in map(code_of, coverage.get("by_project") or {}) if code}
+    if has("code_observations"):
+        for row in code_evidence.observation_rows(connection):
+            label = span_of(parse_ts(row["at"]))
+            if label is not None and code_of(row["project_id"]):
+                commits[(code_of(row["project_id"]), label)].add(str(row["native_revision"]))
+    if has("derived_code_observations"):
+        for project, roots in consumer._filing_facts(connection)["derived"].items():
+            code = code_of(project)
+            if not code:
+                continue
+            rooted.add(code)
+            for root in roots:
+                for revision, at in connection.execute("SELECT native_revision, at FROM derived_code_observations WHERE root_id=?", (root["root_id"],)):
+                    label = span_of(parse_ts(at))
+                    if label is not None:
+                        commits[(code, label)].add(str(revision))
+
+    keys = {key for key in list(cells) + list(oa_cells) + list(run_cells) + list(usage_buckets) + list(commits)}
+    codes = sorted({code for code, _label in keys}, key=lambda code: (code is None, str(code)))
+    rows = []
+    oa_observed = oa_read is not None
+    for code in codes:
+        weeks = []
+        for label, span in zip(labels, spans):
+            cell = cells.get((code, label)) or _blank_cell()
+            oa = oa_cells.get((code, label))
+            run = run_cells.get((code, label))
+            facts = oa["performance"] if oa else []
+            summary = outcome_quality.performance_summary(facts)
+            metrics = portfolio._metrics(usage_buckets.get((code, label))) if (code, label) in usage_buckets else None
+            without_request = oa["without_request"] if oa else collections.Counter()
+            weeks.append({
+                span_key: label, "from": span["from"], "to": span["to"], "partial": span["partial"],
+                "turns_started": {"total": sum(cell["started"].values()) if turns_collected else None,
+                                  "by_vendor_trigger": dict(sorted(cell["started"].items()))},
+                "turns_stopped": {"by_person": cell["stopped"] if turns_collected else None,
+                                  "other_stops": dict(sorted(cell["other_stops"].items()))},
+                "agent_questions": {
+                    "client_tools": {"total": sum(cell["client_questions"].values()) if questions_recorded else None,
+                                     "by_vendor": dict(sorted(cell["client_questions"].items()))},
+                    "oa_receipts": (oa["oa_questions"] if oa else 0) if oa_observed else None},
+                "oa_runs": {
+                    "requested_delivered": run["requested_delivered"] if run else 0,
+                    "without_jo": run["without_jo"] if run else 0, "with_jo": run["with_jo"] if run else 0,
+                    "without_jo_no_bound_session": run["without_jo_no_bound_session"] if run else 0,
+                    "unknown": dict(sorted(run["unknown"].items())) if run else {},
+                    "without_request": {"total": sum(without_request.values()), "by_workflow_kind": dict(sorted(without_request.items()))},
+                } if oa_observed else None,
+                "beside": {
+                    "tokens": metrics["tokens"] if metrics else 0, "api_equivalent_cost_usd": metrics["api_equivalent_cost_usd"] if metrics else 0.0,
+                    "unpriced_tokens": metrics["unpriced_tokens"] if metrics else 0,
+                    "verified_delivered": summary["verified_delivered"] if oa_observed else None,
+                    "commits": len(commits.get((code, label), ())) if code in rooted else None,
+                    "attempts": summary["attempts"], "failed_attempts": summary["failed_attempts"],
+                    "failed_checks": (oa["failed_checks"] if oa else 0) if oa_observed else None,
+                    "repaired": summary["repaired"] if oa_observed else None,
+                },
+                "turns_before_parser_4": cell["old_parser_turns"],
+            })
+        rows.append({"project_id": by_code.get(code, code) if code is not None else None, "project_code": code,
+                     "filing": "filed" if code is not None else "unfiled", span_key + "s": weeks})
+    last = connection.execute("SELECT value FROM meta WHERE key='signals_last_run'").fetchone() if has("meta") else None
+    unknown = []
+    if not turns_collected:
+        unknown += ["turns_started", "turns_stopped", "agent_questions.client_tools"]
+    elif not questions_recorded:
+        unknown.append("agent_questions.client_tools")
+    if not oa_observed:
+        unknown += ["agent_questions.oa_receipts", "oa_runs", "verified_delivered", "failed_checks", "repaired"]
+    return {
+        "status": "ok", "version": INTERACTION_VERSION, "metric_ids": INTERACTION_METRIC_IDS, "metric_versions": INTERACTION_METRIC_VERSIONS,
+        "spans": spans, "as_of": iso(now), "timezone": "UTC", "projects": rows,
+        "coverage": {
+            "turns": {"status": "observed" if turns_collected else "not_collected", "turns": in_window,
+                      "by_parser_version": dict(sorted(versions.items())), "restated_before_turn_trigger": restated,
+                      "from_missing_files": missing_files, "unfiled_turns": unfiled,
+                      "question_column": "present" if questions_recorded else "missing",
+                      "backlog": (json.loads(last[0]).get("backlog") if last else None),
+                      "note": "Turns read by a parser before version 4 carry no stop, question or trigger evidence; "
+                              "turns_before_parser_4 counts them per span. Turns from transcripts pruned before collection are unavailable."},
+            "oa_receipts": {"status": "observed" if oa_observed else "not-observed",
+                            "from": iso(oa_read["first_at"]) if oa_read and oa_read["first_at"] else None,
+                            "to": iso(oa_read["last_at"]) if oa_read and oa_read["last_at"] else None,
+                            "outcomes": oa_read["outcomes"] if oa_read else 0},
+            "usage": {"status": "observed" if has("portfolio_daily") else "not-observed", "basis": "portfolio_daily by UTC date"},
+            "code": {"projects_with_roots": len(rooted), "basis": "configured and derived code roots; null commits mean no root"},
+            "unknown": unknown,
+        },
+        "cost": {"seconds": round(time.perf_counter() - clock, 6), "turn_rows_scanned": scanned,
+                 "receipt_rows_scanned": oa_read["receipts"] if oa_read else 0, "outcomes_read": oa_read["outcomes"] if oa_read else 0},
+        "basis": INTERACTION_BASIS,
+        "caveats": ["Counts, not minutes: no value here measures attention, effort or value.",
+                    "The desktop app's end-of-turn question box is not counted; telling a question from a recap needs tool input, which is never read."],
+    }
+
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Restricted-tier turn/session signal adapter")

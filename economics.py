@@ -800,8 +800,24 @@ def weekly_account(connection, state_root, now, snapshot):
                         'basis': 'Operator corrections are later context revisions; they explain or reclassify, never rewrite measurements.'},
         'next_adjustment': adjustments[0] if adjustments else None, 'other_adjustments': adjustments[1:],
         'unavailable': unavailable,
+        'interaction': interaction_section(connection, bounds, now, snapshot['metrics']['economics'].get('code_coverage')),
         'qualification': 'A machine-generated account is not human usefulness or acceptance; the operator decides whether the suggested adjustment is right.',
     }
+
+
+def interaction_section(connection, bounds, now, code_coverage=None):
+    """AT14: the interaction read for the account's own closed UTC days, keyed by project; counts only."""
+    import signals
+
+    span = {'week': f"{bounds['from']}/{bounds['to']}", 'from': bounds['from'], 'to': bounds['to'], 'partial': False}
+    view = signals.interaction_view(connection, None, now, spans=[span], code_coverage=code_coverage)
+    projects = [{**{k: v for k, v in row.items() if k != 'weeks'},
+                 **{k: v for k, v in row['weeks'][0].items() if k not in ('week', 'from', 'to', 'partial')}}
+                for row in view['projects']]
+    return {'version': view['version'], 'metric_ids': view['metric_ids'], 'metric_versions': view['metric_versions'],
+            'period': {'from': bounds['from'], 'to': bounds['to']}, 'projects': projects, 'coverage': view['coverage'],
+            # Wall time stays in the opt-in interaction scope: the account must read byte-identical on a repeat read.
+            'cost': {k: v for k, v in view['cost'].items() if k != 'seconds'}, 'basis': view['basis'], 'caveats': view['caveats']}
 
 
 def archive_reports(project_root, state_root, snapshot):

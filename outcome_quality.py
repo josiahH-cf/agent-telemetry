@@ -2301,6 +2301,69 @@ def lineage(connection, as_of):
     return read_memo(connection, ('request_lineage', as_of), build)
 
 
+INTERACTION_DELIVERED = ('delivered', 'repaired')
+
+
+def interaction_receipts(connection, as_of, span_of):
+    """AT14: OA facts by (project code, span) from this read's memoized receipt pass, request lineage and performance.
+
+    ``span_of(instant)`` names the reporting span an instant falls in, or None. Each outcome's project is its existing
+    attribution (the performance project when it has a performance fact), so an unattributed outcome keys under None.
+    Returns (cells, runs, read): ``cells`` hold question.opened receipts, failed check receipts and performance facts per
+    cell and the verified deliveries of outcomes without a recorded request by declared workflow kind; ``runs`` lists each
+    requested outcome verified delivered in a span with whether it opened a question, its first receipt and bound sessions,
+    for the caller's one turn pass to decide with_jo or without_jo; ``read`` counts outcomes and receipts scanned.
+    """
+    import economics  # economics imports this module at load time
+
+    read = {'outcomes': 0, 'receipts': 0, 'first_at': None, 'last_at': None}
+    cells = defaultdict(lambda: {'oa_questions': 0, 'failed_checks': 0, 'performance': [], 'without_request': Counter()})
+    runs = []
+    if not observatory.has_table(connection, 'outcome_events'):
+        return cells, runs, None
+    found, decided = lineage(connection, as_of)
+    performance = performance_rows(connection, as_of)
+    fields = read_memo(connection, ('feedback_outcome_fields', as_of), lambda: economics.outcome_fields(connection, as_of=as_of))
+    for key, item in found.items():
+        read['outcomes'] += 1
+        read['receipts'] += item['receipts']
+        read['first_at'] = item['first_at'] if read['first_at'] is None else min(read['first_at'], item['first_at'])
+        read['last_at'] = item['last_at'] if read['last_at'] is None else max(read['last_at'], item['last_at'])
+        oid = key[1]
+        field = fields.get(oid) or {}
+        fact = performance.get(oid)
+        project = (field.get('performance') or {}).get('project_id') if fact is not None else field.get('project_id')
+        questioned = False
+        for at, r in item['timed_rows']:
+            kind = r.get('kind')
+            if kind == 'question.opened':
+                questioned = True
+                span = span_of(at)
+                if span is not None:
+                    cells[(project, span)]['oa_questions'] += 1
+            elif kind == 'check.result' and str(r.get('status')) in outcomes.CHECKS_FAILED:
+                span = span_of(at)
+                if span is not None:
+                    cells[(project, span)]['failed_checks'] += 1
+        if fact is None:
+            continue
+        day = dt.date.fromisoformat(fact['date'])
+        span = span_of(dt.datetime(day.year, day.month, day.day, tzinfo=dt.timezone.utc))
+        if span is None:
+            continue
+        cell = cells[(project, span)]
+        cell['performance'].append(fact)
+        if fact['status'] not in INTERACTION_DELIVERED:
+            continue
+        if decided.get(key, (None, None))[0] is None:
+            kinds = item['workflow_kinds']
+            cell['without_request'][next(iter(kinds)) if len(kinds) == 1 else WORKFLOW_MULTIPLE if kinds else 'not_declared'] += 1
+            continue
+        runs.append({'cell': (project, span), 'questioned': questioned, 'first_at': item['first_at'],
+                     'sessions': sorted(item['sessions'])})
+    return cells, runs, read
+
+
 def _intervention_owners(connection, as_of):
     """AT04's distinct command units of every request at as_of and the requests each intervention unit belongs to.
 

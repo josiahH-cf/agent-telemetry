@@ -416,6 +416,195 @@ class SignalTests(unittest.TestCase):
 
 
 
+def codex_trigger_turn(turn: str, minute: int, trigger: str | None, *, parent: str | None = None, question: str | None = None,
+                       aborted: bool = False) -> list[dict[str, object]]:
+    """A current Codex turn: task_started carries turn_attribution.turn_trigger and no user_message is written."""
+    ts = lambda second: f"2026-11-20T10:{minute:02d}:{second:02d}Z"  # noqa: E731
+    attribution: dict[str, object] = {}
+    if trigger is not None:
+        attribution["turn_trigger"] = trigger
+    if parent:
+        attribution["parent_turn_id"] = parent
+    rows: list[dict[str, object]] = [
+        {"timestamp": ts(1), "type": "event_msg", "payload": {"type": "task_started", "turn_id": turn, "started_at": ts(1),
+                                                            "turn_attribution": attribution or None}},
+        {"timestamp": ts(2), "type": "turn_context", "payload": {"turn_id": turn, "model": "gpt-6.2-sol", "effort": "high"}},
+        {"timestamp": ts(3), "type": "token_usage_record", "payload": {"turn_id": turn, "response_id": "resp-" + turn,
+                                                                     "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}},
+    ]
+    if question:
+        rows.append({"timestamp": ts(4), "type": "response_item", "payload": {"type": "function_call", "name": question,
+                                                                            "call_id": "ask-" + turn, "arguments": SENTINEL}})
+    rows.append({"timestamp": ts(5), "type": "response_item", "payload": {"type": "function_call", "name": "shell",
+                                                                        "call_id": "call-" + turn, "arguments": SENTINEL}})
+    end = {"type": "turn_aborted", "turn_id": turn, "reason": "interrupted"} if aborted else {"type": "task_complete", "turn_id": turn, "duration_ms": 9000}
+    rows.append({"timestamp": ts(30), "type": "event_msg", "payload": end})
+    return rows
+
+
+def claude_tool_answer(message: str, ts: str, tool: str, *, sidechain: bool = False) -> dict[str, object]:
+    row = claude_answer(message, ts, sidechain=sidechain)
+    row["message"]["content"].append({"type": "tool_use", "id": "tool-" + message, "name": tool, "input": {"questions": SENTINEL}})  # type: ignore[index]
+    return row
+
+
+def claude_stop(uuid: str, ts: str, *, marker: str | None = "[Request interrupted by user]", as_block: bool = True,
+                cancel: bool = False, sidechain: bool = False) -> dict[str, object]:
+    """The record Claude writes when a person stops a turn: a fixed marker as the whole content, or interruptedByCancel."""
+    content: object = [{"type": "text", "text": marker}] if as_block else marker
+    row: dict[str, object] = {"type": "user", "uuid": uuid, "timestamp": ts, "sessionId": "s-claude", "isSidechain": sidechain,
+                              "userType": "external", "entrypoint": "claude-desktop", "cwd": "/fixture",
+                              "message": {"role": "user", "content": content if marker is not None else SENTINEL}}
+    if cancel:
+        row["interruptedByCancel"] = True
+    if sidechain:
+        row["agentId"] = "agent-1"
+    return row
+
+
+# The Codex rule before turn triggers, exactly as parser version 3 applied it.
+def _codex_origin_v3(session: dict[str, object], turn: dict[str, object]) -> tuple[str, str]:
+    if session.get("source_kind") == "subagent" or turn.get("parent_turn_id"):
+        return "subagent", "session_source" if session.get("source_kind") == "subagent" else "turn_attribution"
+    originator = session.get("originator")
+    if originator in signals.CODEX_OA_ORIGINATORS:
+        return "oa_managed", "originator"
+    if originator in signals.CODEX_AUTOMATION_ORIGINATORS or session.get("source_kind") == "exec":
+        return "automated", "originator" if originator in signals.CODEX_AUTOMATION_ORIGINATORS else "session_source"
+    if originator in signals.CODEX_INTERACTIVE_ORIGINATORS:
+        if turn.get("user_messages"):
+            return "human", "originator_user_message"
+        return "continuation", "originator_no_user_message"
+    return "unknown", "none"
+
+
+class InteractionSignalTests(unittest.TestCase):
+    """AT14: Codex turn triggers, Claude stop records and question tools, read from synthetic rollouts and transcripts."""
+
+    collect = SignalTests.collect
+    roots = SignalTests.roots
+
+    def test_codex_turn_trigger_decides_who_started_a_turn_after_the_earlier_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = fixture_config(root)
+            base = self.roots(config)["wsl_codex"] / "2026" / "11" / "20"
+            desktop = (codex_session("thread-desktop") + codex_trigger_turn("composer", 1, "composer", question="request_user_input_async")
+                       + codex_trigger_turn("phone", 2, "remote_ios") + codex_trigger_turn("queued", 3, "queue", question="request_user_input")
+                       + codex_trigger_turn("heartbeat", 4, "automation_heartbeat_scheduled")
+                       + codex_trigger_turn("resumed", 5, "resume_interrupted_task") + codex_trigger_turn("sent", 6, "app_tool_send_message")
+                       + codex_trigger_turn("created", 7, "app_tool_create_thread") + codex_trigger_turn("novel", 8, "brand_new_trigger")
+                       + codex_trigger_turn("silent", 9, None) + codex_trigger_turn("child", 10, "composer", parent="composer")
+                       + codex_trigger_turn("desktop-user", 11, "user"))
+            write_lines(base / "rollout-desktop.jsonl", desktop)
+            write_lines(base / "rollout-terminal.jsonl", codex_session("thread-terminal", originator="codex_cli_rs", source="cli")
+                        + codex_trigger_turn("typed", 12, "user"))
+            write_lines(base / "rollout-bridge.jsonl", codex_session("thread-bridge", originator="obsidian-agent-bridge") + codex_trigger_turn("bridged", 13, None))
+            write_lines(base / "rollout-sub.jsonl", codex_session("thread-sub", source={"subagent": {"thread_spawn": {}}}, fork="thread-desktop")
+                        + codex_trigger_turn("spawned", 14, "composer"))
+            write_lines(base / "rollout-exec.jsonl", codex_session("thread-exec", originator="codex_exec", source="exec") + codex_trigger_turn("ran", 15, "exec"))
+            connection = self.collect(config, dt.datetime(2026, 11, 20, 11, tzinfo=UTC))
+            turns = {row["native_turn_id"]: dict(row) for row in connection.execute("SELECT * FROM signal_turns")}
+            store_bytes = (root / "state" / observatory.STORE_NAME).read_bytes()
+            connection.close()
+        self.assertNotIn(SENTINEL.encode(), store_bytes)
+        expected = {
+            "composer": ("human", "turn_trigger"), "phone": ("human", "turn_trigger"), "queued": ("human", "turn_trigger"),
+            "heartbeat": ("scheduled", "turn_trigger"), "resumed": ("continuation", "turn_trigger"),
+            "sent": ("automated", "turn_trigger"), "created": ("automated", "turn_trigger"), "novel": ("other", "turn_trigger"),
+            "silent": ("continuation", "originator_no_user_message"),  # no trigger: the user_message rule stands
+            "child": ("subagent", "turn_attribution"), "desktop-user": ("other", "turn_trigger"),
+            "typed": ("human", "turn_trigger"), "bridged": ("oa_managed", "originator"), "spawned": ("subagent", "session_source"),
+            "ran": ("automated", "originator"),
+        }
+        self.assertEqual({turn: (row["origin"], row["origin_source"]) for turn, row in turns.items()}, expected)
+        self.assertEqual((turns["phone"]["client_trigger"], turns["silent"]["client_trigger"], turns["child"]["client_trigger"]),
+                         ("remote_ios", None, "composer"))
+        self.assertEqual({turn: row["agent_questions"] for turn, row in turns.items() if row["agent_questions"]}, {"composer": 1, "queued": 1})
+        self.assertEqual(turns["composer"]["tool_calls"], 2)  # the question call is still a tool call
+
+    def test_claude_stop_records_mark_the_open_turn_and_never_open_one(self) -> None:
+        rows = [
+            claude_prompt("u1", "2026-11-20T09:00:00Z"),
+            claude_tool_answer("m1", "2026-11-20T09:00:05Z", "AskUserQuestion"),
+            claude_stop("x1", "2026-11-20T09:01:00Z"),                                     # a marker on the main chain
+            claude_prompt("u2", "2026-11-20T09:02:00Z"),
+            claude_tool_answer("m2", "2026-11-20T09:02:05Z", "ExitPlanMode"),
+            claude_answer("m3", "2026-11-20T09:02:09Z", tool="t-bash"),
+            claude_prompt("us", "2026-11-20T09:03:00Z", origin=None, sidechain=True),
+            claude_answer("m4", "2026-11-20T09:03:05Z", sidechain=True),
+            claude_stop("x2", "2026-11-20T09:03:30Z", marker="[Request interrupted by user for tool use]", as_block=False, sidechain=True),
+            claude_prompt("u3", "2026-11-20T09:05:00Z"),
+            claude_answer("m5", "2026-11-20T09:05:05Z"),
+            claude_stop("x3", "2026-11-20T09:06:00Z", marker=None, cancel=True),         # the newer client's flag
+            claude_prompt("u4", "2026-11-20T09:07:00Z"),
+            claude_answer("m6", "2026-11-20T09:07:05Z"),
+        ]
+        rows[-2]["message"] = {"role": "user", "content": [{"type": "text", "text": "Before [Request interrupted by user] " + SENTINEL}]}  # type: ignore[index]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = fixture_config(root)
+            write_lines(self.roots(config)["wsl_claude"] / "project" / "77777777-7777-7777-7777-777777777777.jsonl", rows)
+            connection = self.collect(config, dt.datetime(2026, 11, 20, 10, tzinfo=UTC))
+            turns = {row["native_turn_id"]: dict(row) for row in connection.execute("SELECT * FROM signal_turns")}
+            session = dict(connection.execute("SELECT * FROM signal_sessions").fetchone())
+            store_bytes = (root / "state" / observatory.STORE_NAME).read_bytes()
+            connection.close()
+        self.assertNotIn(SENTINEL.encode(), store_bytes)
+        self.assertNotIn(b"Request interrupted", store_bytes)
+        self.assertEqual(set(turns), {"p-u1", "p-u2", "p-us", "p-u3", "p-u4"})  # no stop record opened a turn
+        stopped = {turn: (row["aborted"], row["abort_reason"]) for turn, row in turns.items()}
+        self.assertEqual(stopped, {"p-u1": (1, "interrupted"), "p-u2": (0, None), "p-us": (1, "interrupted"),
+                                   "p-u3": (1, "interrupted"), "p-u4": (0, None)})
+        self.assertEqual(turns["p-u4"]["origin"], "human")  # a prompt that merely contains a marker stays a prompt
+        self.assertEqual({turn: row["agent_questions"] for turn, row in turns.items()},
+                         {"p-u1": 1, "p-u2": 1, "p-us": 0, "p-u3": 0, "p-u4": 0})
+        self.assertEqual((turns["p-u2"]["tool_calls"], session["aborted_turns"]), (2, 3))
+
+    def test_a_codex_turn_from_a_deleted_file_read_by_the_old_parser_reads_unknown(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = fixture_config(root)
+            base = self.roots(config)["wsl_codex"] / "2026" / "11" / "20"
+            kept, gone = base / "rollout-kept.jsonl", base / "rollout-gone.jsonl"
+            write_lines(kept, codex_session("thread-kept") + codex_trigger_turn("kept-turn", 1, "composer"))
+            write_lines(gone, codex_session("thread-gone") + codex_trigger_turn("gone-turn", 2, "remote_ios"))
+            now = dt.datetime(2026, 11, 20, 11, tzinfo=UTC)
+            with mock.patch.object(signals, "PARSER_VERSION", 3), mock.patch.object(signals, "_codex_origin", _codex_origin_v3):
+                connection = self.collect(config, now)
+                old = {row["native_turn_id"]: (row["origin"], row["origin_source"]) for row in connection.execute("SELECT * FROM signal_turns")}
+                connection.close()
+            gone.unlink()
+            connection = self.collect(config, now + dt.timedelta(minutes=15))
+            run = json.loads(connection.execute("SELECT value FROM meta WHERE key='signals_last_run'").fetchone()[0])
+            files = sorted(tuple(row) for row in connection.execute("SELECT parser_version, status FROM signal_files"))
+            stored = {row["native_turn_id"]: (row["origin"], row["origin_source"]) for row in connection.execute("SELECT * FROM signal_turns")}
+            connection.close()
+            view = consumer.consumer_view(PROJECT_ROOT, root / "state", {"signals": {"days": "all"}}, now=now)["signals"]
+        self.assertEqual(old, {"kept-turn": ("continuation", "originator_no_user_message"), "gone-turn": ("continuation", "originator_no_user_message")})
+        # The backlog re-read the file still on disk at parser version 4; the deleted file's row keeps its recorded values.
+        self.assertEqual((run["parser_version"], run["counts"]), (4, {"ok": 1, "source_missing": 1}))
+        self.assertEqual(files, [(3, "source_missing"), (4, "ok")])
+        self.assertEqual(stored, {"kept-turn": ("human", "turn_trigger"), "gone-turn": ("continuation", "originator_no_user_message")})
+        # The read presents the old row as unknown, never continuation.
+        self.assertEqual(view["initiated_turns"]["by_vendor_origin"], {"openai:human": 1, "openai:unknown": 1})
+        self.assertEqual(view["initiated_turns"]["origin_source"], {"openai:parsed_before_turn_trigger": 1, "openai:turn_trigger": 1})
+        self.assertEqual((view["coverage"]["restated_before_turn_trigger"], view["coverage"]["by_parser_version"]), (1, {"3": 1, "4": 1}))
+
+    def test_an_older_store_gains_the_two_columns_in_place(self) -> None:
+        connection = sqlite3.connect(":memory:")
+        connection.executescript(signals.SCHEMA.replace("  client_trigger TEXT,\n  agent_questions INTEGER NOT NULL DEFAULT 0,\n", ""))
+        connection.execute("INSERT INTO signal_turns(file_id, turn_key, vendor, session_id, origin, origin_source) VALUES('f','k','openai','s','human','x')")
+        signals.ensure_schema(connection)
+        signals.ensure_schema(connection)  # idempotent
+        row = connection.execute("SELECT client_trigger, agent_questions FROM signal_turns").fetchone()
+        connection.close()
+        self.assertEqual(row, (None, 0))
+        self.assertEqual(signals.PARSER_VERSION, 4)
+
+
 class WorkflowSignalTests(unittest.TestCase):
     """AT03: observed client, model and effort come from transcripts; no signal implies a channel."""
 

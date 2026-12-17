@@ -304,6 +304,8 @@ def compatibility_bytes(expected: str, observed: str) -> str:
                 # AT13: a project row's additive filing keys.
                 additions.update(("resolutions", "activity", "last_session_at", "derived_roots"))
             if before.get("contract") == "weekly-attention-account-v1":
+                # AT14: the account's additive interaction section.
+                additions.add("interaction")
                 # Current advice is tested separately against owner outcomes, not legacy review evidence.
                 after = {**after, **{key: before[key] for key in ("next_adjustment", "other_adjustments", "unavailable")
                                      if key in after}}

@@ -26,7 +26,7 @@ local transcript; their usage is **unavailable** here.
 
 | Question | Claude Code | Codex | Unit / scope |
 |---|---|---|---|
-| Who initiated a turn | observed `turnOrigin` (`human`, `sdk`, `scheduled`, `task_notification`, `auto_continuation`) on recent client versions; else observed `origin.kind` (`human`, `task-notification`); else `promptSource` `typed`/`queued` (human) or `system`; derived from `entrypoint` otherwise (`sdk-cli` → sdk, interactive client → `interactive_unattributed`). `promptSource: sdk` is how the desktop app delivers typed prompts, so it never decides origin | derived: subagent thread or `turn_attribution.parent_turn_id` → subagent; `codex_exec` → automated; Obsidian Agent originator → `oa_managed`; interactive originator + `user_message` → human, without → continuation | one row per initiated turn |
+| Who initiated a turn | observed `turnOrigin` (`human`, `sdk`, `scheduled`, `task_notification`, `auto_continuation`) on recent client versions; else observed `origin.kind` (`human`, `task-notification`); else `promptSource` `typed`/`queued` (human) or `system`; derived from `entrypoint` otherwise (`sdk-cli` → sdk, interactive client → `interactive_unattributed`). `promptSource: sdk` is how the desktop app delivers typed prompts, so it never decides origin | derived: subagent thread or `turn_attribution.parent_turn_id` → subagent; `codex_exec` → automated; Obsidian Agent originator → `oa_managed`; then observed `task_started.turn_attribution.turn_trigger` (see below); with no trigger, interactive originator + `user_message` → human, without → continuation | one row per initiated turn |
 | Turn vs model call vs tool call | a turn starts at a non-tool-result user record; model call = distinct `message.id`; tool call = distinct `tool_use` id | a turn is `task_started.turn_id`; model call = distinct `token_usage_record.response_id` (counter changes only for older rollouts); tool call = distinct call id | turns, calls |
 | Subagent fan-out | observed `isSidechain` / `agentId`, separate subagent files | observed subagent `source`, `parent_thread_id`, `turn_attribution` | turns, links |
 | Client and platform | observed `entrypoint`, `version`, `clientPlatform` (`desktop_app`, `ios`) | observed `originator`, `source`, `cli_version` | per turn / transcript |
@@ -40,6 +40,69 @@ local transcript; their usage is **unavailable** here.
 | Resume, fork, mirror | resumed/forked transcripts replay original `message.id`s and prompt `uuid`s: usage and turns dedupe on them; `fork-context-ref` / `derived-from` give lineage | resume appends to the same rollout; forks carry `forked_from_id` and start a new counter (no copied usage) | links |
 | Compactions | observed `compact_boundary` with trigger (auto/manual) and pre/post token estimates | observed `compacted` windows; trigger unavailable | count |
 | Outcome links | observed `pr-link` count; receipts for managed runs | managed runs via receipts | count |
+
+### Turn trigger, stops and questions (parser version 4)
+
+Codex writes who started a turn as `task_started.turn_attribution.turn_trigger`.
+The value is kept on the turn as `client_trigger` and decides origin only after
+the subagent, Obsidian Agent originator and `codex_exec` rules, with
+`origin_source` `turn_trigger`:
+
+| Trigger | Origin |
+|---|---|
+| `composer`, `remote_ios`, `queue` | human |
+| `user` from the terminal client (`codex_cli_rs`) | human (`other` from any other client) |
+| `automation_heartbeat_scheduled` | scheduled |
+| `resume_interrupted_task` | continuation |
+| `app_tool_send_message`, `app_tool_create_thread` | automated |
+| any other value | other |
+| missing | the earlier `user_message` rule |
+
+A Claude record whose content is exactly `[Request interrupted by user]` or
+`[Request interrupted by user for tool use]` (a plain string or a single text
+block, compared for equality only), or that carries `interruptedByCancel: true`,
+marks the open turn on its chain stopped (`aborted` 1, `abort_reason`
+`interrupted`) and opens no turn. Codex stops come from `turn_aborted`.
+
+`agent_questions` counts tool calls named `AskUserQuestion`, `ExitPlanMode`,
+`request_user_input` or `request_user_input_async` (`signals.QUESTION_TOOLS`) per
+turn. Only the tool name is read; tool input is never read or kept.
+
+Raising `PARSER_VERSION` to 4 adds the two columns in place and re-reads every
+file still on disk through the normal backlog. A file already deleted keeps its
+version 3 rows: a Codex interactive-client turn that the old
+`originator_no_user_message` rule decided reads `unknown` with
+`origin_source` `parsed_before_turn_trigger`, and coverage reports turns by the
+parser version of their file. A Claude stop record from such a file stays its own
+unattributed turn.
+
+## Interaction read (AT14)
+
+The opt-in restricted consumer scope
+`python3 consumer.py --json --scope '{"interaction": {"weeks": 4}}'` returns, per
+project as AT13 files it (unfiled sessions in their own row) and per UTC ISO week
+(`weeks` closed weeks, 0–26, default 4, plus the current week marked `partial`):
+
+- `turns_started`: root turns with origin human, by `vendor:trigger`;
+- `turns_stopped`: the person's interactive root turns (`by_person`), with other
+  stops counted apart by reason;
+- `agent_questions`: client question tools by vendor and Obsidian Agent
+  `question.opened` receipts;
+- `oa_runs`: outcomes with a recorded request (AT02 lineage) verified delivered in
+  the week (AT05), split `without_jo` and `with_jo` (a question, or a human turn
+  in a bound session after the run started); a bound session with no transcribed
+  turns is `unknown`. Outcomes without a request are counted apart by declared
+  workflow kind.
+
+Beside them: tokens, API-equivalent cost, verified deliveries, commits (null
+without a code root), attempts, failed attempts, failed checks and repairs, with
+coverage per source. A missing source is `null` and named in `coverage.unknown`,
+never zero. The read makes one pass over deduplicated turns and one keyed pass
+over receipts, and reports its time and rows scanned under `cost`. An invalid
+request returns `{"status": "error", "error": ...}` naming the argument. The
+weekly account carries the same counts for its closed days under
+`weekly_account.interaction`. Counts are not attention, minutes, value or a
+productivity score.
 
 ## Storage and privacy
 
