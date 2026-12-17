@@ -350,8 +350,10 @@ class WeeklyAccountTests(StoreCase):
         self.assertEqual((account["contract"], account["revision"]), ("weekly-attention-account-v1", 2))
         self.assertEqual(account["period"], {"from": "2026-09-24", "to": "2026-09-30", "closed_utc": True})
         self.assertEqual(account["total_tokens"], 20 * 70 + 9)  # the same project rows revision 1 summed by class
-        for key in ("classes", "investment", "delivery", "corrections"):
+        for key in ("classes", "investment", "corrections"):
             self.assertIsNone(account[key], key)
+        delivery_fields = ("goal_delivered", "goal_human_accepted", "maintenance_delivered", "maintenance_human_accepted")
+        self.assertEqual(account["delivery"], dict.fromkeys(delivery_fields))
         self.assertEqual((account["performance"]["goal"], account["performance"]["maintenance"]), (None, None))
         self.assertEqual(account["performance"]["total"]["incomplete"], 1)
         self.assertEqual((account["rework"]["needs_changes"], account["rework"]["avoidable"]), (None, None))
@@ -365,7 +367,7 @@ class WeeklyAccountTests(StoreCase):
         self.assertEqual(kinds, ["pricing-coverage"])
         self.assertEqual(account["unavailable"], ["return_on_investment", "human_value"])
         retired = {entry["field"]: entry for entry in account["retired"]}
-        self.assertEqual(set(retired), {"classes", "investment", "delivery", "goal", "maintenance", "needs_changes", "avoidable",
+        self.assertEqual(set(retired), {"classes", "investment", *delivery_fields, "goal", "maintenance", "needs_changes", "avoidable",
                                         "recorded_attention_seconds", "authenticated_human_intents", "corrections"})
         self.assertEqual({(e["reason"], e["date"]) for e in retired.values()}, {("retired_manual_input", "2026-12-17")})
         self.assertIn("interaction section", account["qualification"])
