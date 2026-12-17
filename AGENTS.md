@@ -23,8 +23,8 @@ Use the surface that matches the question:
 - The dashboard masks project and feature labels with neutral display aliases;
   these are presentation labels, not replacement join keys. Existing approved
   public identities remain in the published datasets and browser payload.
-  Activity charts stay visible. Optional attention, recorded results, and frozen
-  loop panels appear only when the selected window has their evidence; null
+  Activity charts stay visible. Optional recorded results and frozen loop
+  panels appear only when the selected window has their evidence; null
   cards and empty rankings are omitted. Definitions remain in the metric catalog.
 - The [page payload](data/telemetry.js) is the compact browser input. The
   [verbose envelope](data/telemetry.json) preserves broader generated views for
@@ -75,7 +75,8 @@ hard-coding the current list.
   association (`unattributed`). Do not invent a project for a null key.
 - Active outcome counts use `outcomes.performance` and its UTC date and
   project association. Use linked task evidence or the exact OA Run proof.
-  Historical disposition and review fields retain their existing semantics.
+  Historical disposition and review fields retain their existing semantics in
+  public rows; restricted reads retire the review fields (below).
   See [Outcome reporting](docs/OUTCOME_ADAPTER.md#verified-outcome-reporting).
 - `tests`, `publications`, and `incidents` are independently identified
   observations; do not invent a project join when their schemas provide none.
@@ -161,6 +162,16 @@ PY
   Session spans, prompts, response latency, agent runtime, and inactivity never
   backfill it. Mode classifications are explicit, transitions are counts rather
   than fixed cognitive penalties, and completeness depends on timer use.
+- Measured human input is retired (2026-12-17, AT15). Restricted reads no longer
+  measure review verdicts and acceptance bases, benefit statements,
+  human-authenticated commands, the attention timer, investment classes or
+  scenario values, nor `human_interventions`, which called every command human.
+  Each such field keeps its key, reads null and is listed once under `retired`
+  with reason `retired_manual_input`. Read how much work needed the operator
+  from AT14's `interaction` section, and commands from `interventions_by_origin`
+  by sender. Public datasets keep their bytes, and the page no longer shows
+  recorded attention. See
+  [Retired manual-input measures](docs/OUTCOME_ADAPTER.md#retired-manual-input-measures-2026-12-17-at15).
 - Provider capacity is point-in-time and independent of historical windows.
   A reported reset and the snapshot observation time are distinct from page
   generation and collection cadence; retained-last-good values are not current.
@@ -453,7 +464,9 @@ The collector never calls the quota endpoint directly or handles Claude
 credentials; the installed authenticated CLI owns that request. Do not replace
 this with terminal scraping or direct access to undocumented endpoints.
 
-**Recorded attention.** The local content-free timer is:
+**Recorded attention.** The timer is kept, but since 2026-12-17 no read measures
+it: restricted reads retire recorded attention and the page no longer shows it.
+Closed published rows stay. The local content-free timer is:
 
 ```bash
 python3 tools/attention.py start --project-id PROJECT_ID --mode MODE
@@ -502,7 +515,8 @@ explicit read-only `observatory.code_roots` described in
 private provenance and prose never enter a public report or portfolio export.
 Later context revisions cannot replace immutable local daily report archives
 or admitted forecasts. Actual cash, dated subscription estimates, API-equivalent
-dollars, summed receipt elapsed time and recorded human attention are separate.
+dollars, summed receipt elapsed time and recorded human attention (retired from
+the reads on 2026-12-17) are separate.
 Code sources retain last-good metadata and never collect content, filenames,
 authors or commit messages. No Console write, new scheduler or probe is implied.
 

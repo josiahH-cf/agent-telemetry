@@ -88,7 +88,13 @@ class AttentionCatalogTests(unittest.TestCase):
             "openai_quota_remaining_percent": "observed",
         }
         self.assertEqual({metric_id: rows[metric_id]["evidence_class"] for metric_id in expected}, expected)
-        self.assertTrue(all(rows[metric_id]["surface"] == "page" for metric_id in expected))
+        # AT15 (2026-12-17): the attention and scenario rows are retired and machine-only; the quota rows stay on the page.
+        retired = {metric_id for metric_id in expected if not metric_id.endswith("_quota_remaining_percent")}
+        self.assertEqual({metric_id for metric_id in expected if rows[metric_id]["surface"] == "machine-only"}, retired)
+        for metric_id in retired:
+            self.assertIn("Retired 2026-12-17 (retired_manual_input)", rows[metric_id]["caveats"])
+            self.assertIn("AT14's interaction section replaces it", rows[metric_id]["caveats"])
+            self.assertTrue(rows[metric_id]["derivation"].startswith("Version 2. "), metric_id)
         self.assertNotIn("evidence_class", rows["lifetime_sessions"])
         self.assertIn("guide + review + rework", rows["recorded_stewardship_attention_hours"]["derivation"])
         self.assertIn("counterfactual_manual_hours - recorded_project_attention_hours", rows["scenario_attention_delta_hours"]["derivation"])

@@ -75,11 +75,14 @@ class WorkspaceAccountingTests(unittest.TestCase):
     def claude(self, session: str, cwd: str, rows: list[tuple[str, int]]) -> None:
         write_lines(root_path(self.config, "wsl_claude") / "p" / f"{session}.jsonl", claude_session(session, cwd, rows))
 
-    def accounting(self, reporting: dict[str, object], *, days: object = 7, detail: dict[str, object] | None = None, now: dt.datetime = NOW) -> dict[str, object]:
+    def accounting(self, reporting: dict[str, object], *, days: object = 7, detail: dict[str, object] | None = None, now: dt.datetime = NOW,
+                   computed: bool = False) -> dict[str, object]:
+        """The restricted accounting read; ``computed`` reads it before AT15 retires manual-input fields at the boundary."""
         scope: dict[str, object] = {"days": days, "reporting": reporting}
         if detail is not None:
             scope["accounting_detail"] = detail
-        return consumer.consumer_view(PROJECT_ROOT, state_of(self.config), scope, now=now)["accounting"]  # type: ignore[return-value]
+        read = consumer._consumer_view if computed else consumer.consumer_view
+        return read(PROJECT_ROOT, state_of(self.config), scope, now=now)["accounting"]  # type: ignore[return-value]
 
     @staticmethod
     def group(view: dict[str, object], key: str) -> dict[str, object]:
@@ -299,8 +302,13 @@ class WorkspaceAccountingTests(unittest.TestCase):
         collect(self.config)
         view = self.accounting(self.reporting())
         alpha = self.group(view, "workspace:alpha")["outcomes"]
-        self.assertEqual((alpha["delivered"], alpha["human_accepted"], alpha["reviewed"], alpha["delivered_unreviewed"]), (2, 1, 1, 1))
-        self.assertEqual(alpha["human_interventions"], 1)
+        # AT15: the restricted read retires the review counts and human_interventions; the command counts once by its sender.
+        self.assertEqual((alpha["delivered"], alpha["human_accepted"], alpha["reviewed"], alpha["delivered_unreviewed"]), (2, None, None, None))
+        self.assertEqual((alpha["human_interventions"], alpha["interventions_by_origin"]), (None, {"unknown": 1}))
+        # The computation under the boundary is unchanged: the replayed review and command still count once.
+        computed = self.group(self.accounting(self.reporting(), computed=True), "workspace:alpha")["outcomes"]
+        self.assertEqual((computed["human_accepted"], computed["reviewed"], computed["delivered_unreviewed"]), (1, 1, 1))
+        self.assertEqual(computed["human_interventions"], 1)
         self.assertEqual(alpha["run_wait_seconds"], 720)  # union of overlapping waits, closed only
         self.assertEqual(alpha["open_waits"], 1)
         beta = self.group(view, "workspace:beta")["outcomes"]
@@ -328,8 +336,10 @@ class WorkspaceAccountingTests(unittest.TestCase):
         self.assertFalse(cohort["comparable"])
         self.assertIn("not an efficiency comparison", cohort["reason"])
         alpha = self.group(view, "workspace:alpha")["outcomes"]
-        self.assertIsNone(alpha["acceptance_rate"])  # nothing explicitly reviewed
-        self.assertEqual(alpha["delivered_unreviewed"], 2)
+        self.assertIsNone(alpha["acceptance_rate"])  # retired by AT15; nothing explicitly reviewed either
+        self.assertIsNone(alpha["delivered_unreviewed"])  # retired by AT15
+        computed = self.group(self.accounting(self.reporting(), computed=True), "workspace:alpha")["outcomes"]
+        self.assertEqual((computed["acceptance_rate"], computed["delivered_unreviewed"]), (None, 2))
         shares = self.group(view, "workspace:alpha")["period"]
         self.assertEqual(shares["token_share"], 0.6)
         self.assertEqual(view["share_denominators"]["token_share"], "measured tokens in the selected period, Shared/Unassigned included")
@@ -493,7 +503,10 @@ def at06_store(base: Path, rows: list[dict[str, object]], sessions: dict[str, li
 
 
 def at06_feedback(config: dict[str, object], scope: dict[str, object] | None = None) -> dict[str, object]:
-    return consumer.consumer_view(PROJECT_ROOT, state_of(config), {"feedback": {**AT06_FEEDBACK, **(scope or {})}}, now=NOW)["feedback"]  # type: ignore[return-value]
+    """The feedback read as computed, before AT15 retires manual-input fields at the restricted boundary.
+
+    The AT06 link and benefit rules are unchanged and still computed; ManualInputRetirementTests covers the boundary."""
+    return consumer._consumer_view(PROJECT_ROOT, state_of(config), {"feedback": {**AT06_FEEDBACK, **(scope or {})}}, now=NOW)["feedback"]  # type: ignore[return-value]
 
 
 class CrossProjectAcquisitionTests(unittest.TestCase):

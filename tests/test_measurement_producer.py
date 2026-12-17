@@ -339,42 +339,51 @@ class WeeklyAccountTests(StoreCase):
                 "kind": "context", "entry_id": f"class-{code}", "revision": 1, "project_id": code, "effective_at": "2026-09-01T00:00:00Z",
                 "provenance": "operator classification", "status": "active", "goal": "PRIVATE_GOAL_SENTINEL", "investment_class": klass}, NOW)
 
-    def test_meta_versus_goal_effort_unknown_and_concrete_adjustment(self) -> None:
+    def test_revision_2_ignores_classes_and_keeps_measured_totals(self) -> None:
+        # AT15: the operator's investment classes above are recorded but no longer group the account.
         write(self.receipts / "a.jsonl", TrustedIntentTests.rows(self))
         self.ingest()
         value = economics_snapshot()
         goal_outcome = value["metrics"]["economics"]["outcomes"][0]["performance"]
         goal_outcome.update(status="incomplete", reason="missing_boundary")
         account = economics.weekly_account(self.store, self.state, NOW, value)
+        self.assertEqual((account["contract"], account["revision"]), ("weekly-attention-account-v1", 2))
         self.assertEqual(account["period"], {"from": "2026-09-24", "to": "2026-09-30", "closed_utc": True})
-        self.assertEqual(account["investment"], {"enabling_maintenance_tokens": 140, "goal_execution_tokens": 70,
-                                                 "unclassified_tokens": 17 * 70, "shared_unassigned_tokens": 9})
-        self.assertEqual(account["total_tokens"], 20 * 70 + 9)
-        self.assertEqual(account["delivery"]["goal_human_accepted"], 0)
-        self.assertEqual(account["delivery"]["maintenance_human_accepted"], 1)
-        self.assertEqual(account["performance"]["goal"]["incomplete"], 1)
-        self.assertEqual(account["performance"]["maintenance"]["verified_delivered"], 2)
-        self.assertEqual(account["next_adjustment"]["kind"], "rebalance-maintenance")
-        kinds = [a["kind"] for a in account["other_adjustments"]]
-        self.assertIn("classify-projects", kinds)
-        self.assertFalse({"review-rework", "record-reviews"}.intersection(kinds))
-        self.assertEqual(account["interventions"]["authenticated_human_intents"], 2)
-        self.assertIsNone(account["rework"]["avoidable"])
-        self.assertEqual(account["effort"]["status"], "recorded")
-        self.assertIn("return_on_investment", account["unavailable"])
+        self.assertEqual(account["total_tokens"], 20 * 70 + 9)  # the same project rows revision 1 summed by class
+        for key in ("classes", "investment", "delivery", "corrections"):
+            self.assertIsNone(account[key], key)
+        self.assertEqual((account["performance"]["goal"], account["performance"]["maintenance"]), (None, None))
+        self.assertEqual(account["performance"]["total"]["incomplete"], 1)
+        self.assertEqual((account["rework"]["needs_changes"], account["rework"]["avoidable"]), (None, None))
+        self.assertIsNotNone(account["rework"]["repairs"])
+        self.assertEqual(account["interventions"]["authenticated_human_intents"], None)
+        # Each command once by its declared sender: the replayed cmd-go once; cmd-x has no origin and cmd-conflict two, so both are unknown.
+        self.assertEqual(account["interventions"]["by_origin"], {"agent": 1, "coordinator": 2, "human-authenticated": 3, "unknown": 2, "watcher": 1})
+        self.assertEqual((account["effort"]["status"], account["effort"]["recorded_attention_seconds"]), ("retired", None))
+        # Revision 1 led with rebalance-maintenance and classify-projects here; only the two evidence rules remain.
+        kinds = [a["kind"] for a in [account["next_adjustment"], *account["other_adjustments"]]]
+        self.assertEqual(kinds, ["pricing-coverage"])
+        self.assertEqual(account["unavailable"], ["return_on_investment", "human_value"])
+        retired = {entry["field"]: entry for entry in account["retired"]}
+        self.assertEqual(set(retired), {"classes", "investment", "delivery", "goal", "maintenance", "needs_changes", "avoidable",
+                                        "recorded_attention_seconds", "authenticated_human_intents", "corrections"})
+        self.assertEqual({(e["reason"], e["date"]) for e in retired.values()}, {("retired_manual_input", "2026-12-17")})
+        self.assertIn("interaction section", account["qualification"])
         self.assertNotIn("PRIVATE_GOAL_SENTINEL", json.dumps(account))
 
     def test_unknown_effort_and_origin_stay_unavailable(self) -> None:
+        # Revision 2 has no timer or authenticated-intent measure to be unknown: both are retired, and commands stay by sender.
         value = economics_snapshot()
         value["metrics"]["attention"]["days"] = []
         write(self.receipts / "a.jsonl", [receipt(1, "outcome.started", "oc-x", measurement_version=2),
                                           receipt(2, "human.intervention", "oc-x", command_id="cmd-x", action="begin")])
         self.ingest()
         account = economics.weekly_account(self.store, self.state, NOW, value)
-        self.assertEqual(account["effort"], {**account["effort"], "recorded_attention_seconds": None, "status": "unknown"})
-        self.assertIn("human_attention_minutes", account["unavailable"])
+        self.assertEqual(account["effort"], {**account["effort"], "recorded_attention_seconds": None, "status": "retired"})
+        self.assertNotIn("human_attention_minutes", account["unavailable"])
         self.assertIsNone(account["interventions"]["authenticated_human_intents"])
-        self.assertIn("producer-actor-origin", [a["kind"] for a in [account["next_adjustment"], *account["other_adjustments"]]])
+        self.assertEqual(account["interventions"]["by_origin"], {"unknown": 1})
+        self.assertNotIn("producer-actor-origin", [a["kind"] for a in [account["next_adjustment"], *account["other_adjustments"]] if a])
 
     def test_investment_class_is_validated(self) -> None:
         with self.assertRaisesRegex(ValueError, "economics_investment_class_invalid"):
@@ -1691,7 +1700,9 @@ class InvolvementAttentionTests(InvolvementCase):
         for metric_id in involvement["metric_ids"].values():
             row = catalog[metric_id]
             self.assertEqual(row["surface"], "machine-only")
-            self.assertTrue(row["unit"] and row["sources"] and row["derivation"].startswith("Version 1.") and row["caveats"])
+            self.assertTrue(row["unit"] and row["sources"] and row["caveats"])
+            # AT15 retired the interventions and confirmed attention (version 2); observed timing stays version 1.
+            self.assertTrue(row["derivation"].startswith(f"Version {involvement['metric_versions'][metric_id]}."), metric_id)
         text = json.dumps(involvement, default=str)
         self.assertNotIn(str(self.state_root), text)
         self.assertNotIn(str(self.receipts), text)
@@ -3373,17 +3384,17 @@ class MatchedComparisonSeamTests(MatchedComparisonCase):
         rows, _anchor = self.delivery_pair()
         self.emit(rows)
         view = self.compare()
-        self.assertEqual(view["metric_versions"], {"feedback_matched_comparison": 3, "feedback_matched_token_efficiency": 1})
+        self.assertEqual(view["metric_versions"], {"feedback_matched_comparison": 4, "feedback_matched_token_efficiency": 1})  # AT15
         self.assertEqual(view["version"], 1)  # MATCHED_COMPARISON_VERSION, the request shape
         self.assertIn("One-way", view["pinned"]["rules"]["delivery"])
         self.assertIn("lineage as of as_of", view["pinned"]["rules"]["delivery"])  # membership is not frozen at the horizon
         self.assertIn("a task group naming it and no other outcome", view["pinned"]["rules"]["delivery"])
         # A consumer keyed by metric version sees a different comparison under the earlier metric version.
-        with mock.patch.dict(outcome_quality.MATCHED_COMPARISON_METRIC_VERSIONS, {"feedback_matched_comparison": 2}):
+        with mock.patch.dict(outcome_quality.MATCHED_COMPARISON_METRIC_VERSIONS, {"feedback_matched_comparison": 3}):
             self.assertNotEqual(self.compare()["comparison_key"], view["comparison_key"])
         catalog = {row["metric_id"]: row for row in metric_catalog.catalog_rows()}
         comparison = catalog["feedback_matched_comparison"]["derivation"]
-        self.assertTrue(comparison.startswith("Version 3. Comparison rules version 4."), comparison[:60])
+        self.assertTrue(comparison.startswith("Version 4. Comparison rules version 4."), comparison[:60])
         for phrase in ("One-way rule", "unknown to not_by_horizon, never back", "first seen after it never decides delivery",
                        "conflicting_link, ambiguous_attempts or invalid_boundary timed by the horizon stays unknown",
                        "For the delivery evidence", "follow AT02 lineage as of as_of", "Receipts timed after as_of never change a pinned read",
@@ -3459,7 +3470,7 @@ class MatchedComparisonSeamTests(MatchedComparisonCase):
         unfiltered = self.compare()
         self.assertEqual(unfiltered["counts"]["after"]["excluded_by_reason"]["no_outcome_by_horizon"], 0)
         # The rules text and the catalogue name the exclusion under the raised versions.
-        self.assertEqual((view["pinned"]["rules"]["version"], view["metric_versions"]["feedback_matched_comparison"]), (4, 3))
+        self.assertEqual((view["pinned"]["rules"]["version"], view["metric_versions"]["feedback_matched_comparison"]), (4, 4))
         self.assertIn("no_outcome_by_horizon", view["pinned"]["rules"]["exclusion"])
         catalog = {row["metric_id"]: row for row in metric_catalog.catalog_rows()}
         self.assertIn("excluded as no_outcome_by_horizon", catalog["feedback_matched_comparison"]["derivation"])
@@ -4007,7 +4018,9 @@ class FindingsContractTests(FindingsCase):
         view = consumer.consumer_view(PROJECT_ROOT, state, {"feedback": {"version": 1, "findings": {"version": 1}}}, now=self.now)
         feedback = view["feedback"]
         self.assertEqual(feedback["status"], "current", feedback["status_reasons"])
-        self.assertGreaterEqual(feedback["involvement"]["interventions"]["by_category"]["correction"], 1)
+        # AT15: intervention categories are retired; the correction command still counts once, by its sender.
+        self.assertIsNone(feedback["involvement"]["interventions"]["by_category"])
+        self.assertGreaterEqual(feedback["involvement"]["interventions"]["commands"]["by_origin"]["human-authenticated"], 1)
         self.assertGreaterEqual(feedback["result_evidence"]["totals"]["known_used"], 1)
         findings = feedback["findings"]
         join = self.cause(findings, JOIN)
@@ -4375,6 +4388,400 @@ class FindingsUnavailableCountTests(unittest.TestCase):
             with self.subTest(status=status):
                 section = consumer.feedback_unavailable(NOW, "no-store", {"version": 1, "findings": raw})["findings"]
                 self.assertEqual((section["status"], section["actionable"], section["evidence_gaps"]), (status, None, None))
+
+
+
+# --------------------------------------------------------------------------- AT15 retired manual-input measures
+import contextlib  # noqa: E402
+import io  # noqa: E402
+import re  # noqa: E402
+
+from tests.test_portfolio import NOW as AT15_NOW, state_of  # noqa: E402
+from tests.test_workspace_accounting import (AT06_FEEDBACK, AT06_SESSIONS, AT07_COMPARISON, AT07_SESSIONS, T as AT15_DAY,  # noqa: E402
+                                             at06_store, at07_rows, implementation_rows, owner_timing,
+                                             receipt as accounting_receipt, research_rows)
+
+AT15_INTERVAL = interval_id(15)
+AT15_SESSION = "55555555-5555-4555-8555-555555555555"  # run-manual's own session, so its run usage is read
+# Every sender of an operator command: two human-authenticated (one a correction), and one each from the others.
+AT15_SENDERS = {"agent": 1, "coordinator": 1, "human-authenticated": 2, "unknown": 1, "watcher": 1}
+AT15_REPORTING = {"interface": "workspace-reporting-v1", "repositories": [], "unclaimed": "own-group",
+                  "projects": {"project_impl": "workspace:impl", "project_research": "workspace:research"}}
+AT15_SCOPE = {"days": 7, "weekly_account": True, "reporting": AT15_REPORTING, "accounting_outcomes": ["run-manual", "run-rework"],
+              "feature_history": {"feature_ids": ["feat-m", "feat-n"]},
+              "experiment": {"feature_ids": ["feat-m", "feat-n"], "arms": {"A": {"effort": "low"}, "B": {"effort": "high"}}},
+              "feedback": {**AT06_FEEDBACK, "comparison": AT07_COMPARISON, "findings": {"version": 1}}}
+# The scopes OA's Usage and observation pages and its producer check send (read-only inventory of OA's readers).
+AT15_OA_SCOPES = {
+    "usage": {"days": 7, "top_sessions": {"day": "2026-09-15", "limit": 3}, "history": {"days": 7}, "weekly_account": True,
+              "feature_history": {"feature_ids": ["feat-m"]}, "accounting_outcomes": ["run-manual", "run-rework", "run-impl"],
+              "reporting": AT15_REPORTING, "accounting_detail": {"limit": 0}},
+    "drill_down": {"days": 7, "reporting": AT15_REPORTING, "accounting_detail": {"group": "workspace:impl", "offset": 0, "limit": 100}},
+    "observation": {"days": 7, "feature_history": {"feature_ids": ["feat-m"], "milestone_outcome_ids": ["ms-m"]}},
+    "producer_check": {"days": 7, "weekly_account": True, "feature_history": {"feature_ids": ["feat-m"], "milestone_outcome_ids": ["ms-m"]}},
+}
+# The keys those pages read (OA's readers, not changed here). A key under a container that reads null is not read.
+AT15_OA_KEYS = (
+    "economics.weekly_account.contract", "economics.weekly_account.period.from", "economics.weekly_account.period.to",
+    "economics.weekly_account.effort.status", "economics.weekly_account.effort.recorded_attention_seconds",
+    "economics.weekly_account.rework.repairs", "economics.weekly_account.rework.avoidable",
+    "economics.weekly_account.interventions.authenticated_human_intents", "economics.weekly_account.interventions.by_origin",
+    "economics.weekly_account.next_adjustment", "economics.weekly_account.qualification", "economics.weekly_account.as_of",
+    "feature_history.status", "feature_history.basis", "feature_history.not_observed", "feature_history.milestones[*].milestone_outcome_id",
+    "feature_history.milestones[*].usage.milestone_tokens", "feature_history.milestones[*].features[*].feature_id",
+    "feature_history.milestones[*].features[*].result.acceptance", "feature_history.milestones[*].features[*].attempts[*].outcome_ids",
+    "quality.basis", "quality.outcomes[*].verdict", "quality.outcomes[*].last_at", "quality.outcomes[*].outcome_id",
+    "quality.outcomes[*].project_id", "quality.outcomes[*].feedback_count",
+    *(f"quality.groups[*].{key}" for key in (
+        "environment", "model", "workflow_identity", "outcome_kind", "policy_revision", "delivered", "outcomes", "human_accepted",
+        "unclassified_reviews", "needs_changes", "feedback", "repairs", "human_interventions", "tokens", "api_equivalent_cost_usd",
+        "unpriced_tokens", "tool_calls", "tool_failures", "elapsed_seconds", "closed_waiting_seconds", "open_waits",
+        "usage_outcomes_observed", "tool_outcomes_observed", "measurement_outcomes_observed")),
+    "accounting.status", "accounting.basis", "accounting.period.days", "accounting.period.from_day", "accounting.period.to_day",
+    "accounting.previous_period", "accounting.metrics", "accounting.share_denominators.token_share",
+    "accounting.share_denominators.dollar_share", "accounting.coverage_gaps", "accounting.repositories", "accounting.shared.period.tokens",
+    "accounting.shared.lifetime.tokens", "accounting.totals.period.tokens", "accounting.totals.lifetime.tokens", "accounting.outcomes_total",
+    *(f"accounting.groups[*].{key}" for key in ("key", "period", "lifetime", "previous", "outcomes", "attention")),
+    *(f"accounting.groups[*].outcomes.{key}" for key in (
+        "outcomes", "delivered", "reviewed", "needs_changes", "human_accepted", "delivered_unreviewed", "acceptance_rate", "attempts",
+        "repairs", "human_interventions", "run_wait_seconds", "open_waits", "cost_cohort")),
+    *(f"accounting.run_usage.*.{key}" for key in (
+        "allocation", "tokens", "api_equivalent_cost_usd", "unpriced_tokens", "pricing", "session_tokens", "token_classes", "attempts",
+        "delivered", "verdict", "feedback_count", "repairs", "human_interventions", "project_id", "outcome_id", "last_at", "sessions")),
+    *(f"accounting.outcomes[*].{key}" for key in (
+        "outcome_id", "sessions", "project_id", "delivered", "verdict", "attempts", "repair_of", "attributed_tokens", "allocation",
+        "last_at", "outcome_kind", "workflow_identity", "model", "policy_revision", "environment")),
+    "attention",
+)
+
+
+def at15_rows() -> list[dict]:
+    """A review verdict each way, a benefit statement, commands from every sender, a timer binding and a request without one."""
+    lineage = lambda feature, attempt: {"feature_id": feature, "milestone_outcome_id": "ms-m", "attempt_id": attempt}
+    r = lambda seq, kind, oid, at, **extra: accounting_receipt(seq, kind, oid, "project_impl", session=None, at=AT15_DAY + at, **extra)
+    command = lambda seq, command_id, origin=None, **extra: r(seq, "human.intervention", "run-manual", f"06:{seq - 40:02d}:00Z",
+                                                            command_id=command_id, action="begin",
+                                                            **({"actor_origin": origin} if origin else {}), **extra)
+    return [
+        {**r(40, "outcome.started", "run-manual", "06:00:00Z", parent_intent_id="intent-manual", request_origin="manual",
+             workflow_kind="implementation", model="claude-opus-5", effort="high", **lineage("feat-m", "att-m1")),
+         "native_session_id": AT15_SESSION, "vendor": "anthropic", "linkage": "exact"},
+        command(41, "cmd-human", "human-authenticated", parent_intent_id="intent-manual"),
+        command(42, "cmd-coord", "coordinator", parent_intent_id="intent-manual"),
+        command(43, "cmd-watch", "watcher"),
+        command(44, "cmd-agent", "agent"),
+        command(45, "cmd-unknown"),
+        command(46, "cmd-fix", "human-authenticated", parent_intent_id="intent-manual-fix", intervention_category="correction"),
+        r(47, "outcome.disposition", "run-manual", "06:50:00Z", disposition="satisfied", stopped_interval_id=AT15_INTERVAL,
+          actor_origin="coordinator", parent_intent_id="intent-manual"),
+        r(48, "review.recorded", "run-manual", "06:55:00Z", verdict="accepted", acceptance_basis="human", actor_origin="human-authenticated",
+          **lineage("feat-m", "att-m1")),
+        r(49, "feedback.recorded", "run-manual", "06:56:00Z", feedback_id="fb-m", benefit="stated", actor_origin="human-authenticated"),
+        owner_timing(50, "run-manual", AT15_DAY + "06:00:00Z", AT15_DAY + "06:50:00Z"),
+        r(51, "outcome.started", "run-rework", "05:00:00Z", parent_intent_id="intent-rework", request_origin="manual",
+          workflow_kind="implementation", model="claude-opus-5", effort="low", **lineage("feat-n", "att-n1")),
+        r(52, "outcome.disposition", "run-rework", "05:30:00Z", disposition="satisfied"),
+        r(53, "review.recorded", "run-rework", "05:40:00Z", verdict="needs-changes", acceptance_basis="human",
+          actor_origin="human-authenticated", **lineage("feat-n", "att-n1")),
+        r(54, "outcome.started", "run-auto", "04:00:00Z", workflow_kind="source-promotion"),
+        r(55, "outcome.disposition", "run-auto", "04:30:00Z", disposition="satisfied"),
+        owner_timing(56, "run-auto", AT15_DAY + "04:00:00Z", AT15_DAY + "04:30:00Z"),
+    ]
+
+
+def at15_store(base: Path) -> Path:
+    """Collected through the real paths into isolated state, plus one stopped timer interval and one investment class."""
+    config = at06_store(base, research_rows() + implementation_rows() + at07_rows() + at15_rows(),
+                        sessions={**AT06_SESSIONS, **AT07_SESSIONS, AT15_SESSION: [(AT15_DAY + "06:20:00Z", 50)]})
+    state = state_of(config)
+    start = dt.datetime(2026, 9, 15, 6, 10, tzinfo=UTC)
+    attention_ledger.start_timer(PROJECT_ROOT, state, "obsidian-agent", "rework", now=start, event_id=AT15_INTERVAL)
+    attention_ledger.stop_timer(state, now=start + dt.timedelta(minutes=30))
+    economics.append_record(PROJECT_ROOT, state, {
+        "kind": "context", "entry_id": "class-oa", "revision": 1, "project_id": "obsidian-agent", "effective_at": "2026-09-01T00:00:00Z",
+        "provenance": "operator classification", "status": "active", "investment_class": "maintenance",
+        "goal_metric": "human_accepted", "goal_target": 1}, AT15_NOW)
+    return state
+
+
+def at15_values(node: object, path: str) -> list[object]:
+    """Every value at a dotted path ('[*]' each list item, '*' each mapping value); missing keys are skipped."""
+    values = [node]
+    for part in re.findall(r"[^.\[\]]+|\[\*\]", path):
+        found = []
+        for value in values:
+            if part == "[*]" and isinstance(value, list):
+                found.extend(value)
+            elif part == "*" and isinstance(value, dict):
+                found.extend(value.values())
+            elif isinstance(value, dict) and part in value:
+                found.append(value[part])
+        values = found
+    return values
+
+
+def at15_missing(node: object, path: str) -> list[str]:
+    """Containers on the path that lack the final key; a container that reads null holds nothing to read."""
+    head, _, last = path.rpartition(".")
+    containers = at15_values(node, head) if head else [node]
+    return [head for container in containers if isinstance(container, dict) and last not in container]
+
+
+class ManualInputRetirementTests(unittest.TestCase):
+    """AT15: what only the operator's input can supply reads null in every restricted read, each listed once under 'retired'."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.temporary = tempfile.TemporaryDirectory(dir="/tmp")  # the timer ledger needs native file modes
+        cls.state = at15_store(Path(cls.temporary.name))
+        cls.view = cls.read(AT15_SCOPE)
+        cls.unretired = cls.read(AT15_SCOPE, retire=False)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.temporary.cleanup()
+
+    @classmethod
+    def read(cls, scope: dict, *, retire: bool = True) -> dict:
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.ExitStack() as stack:
+            if not retire:
+                stack.enter_context(mock.patch.object(outcome_quality, "retire_manual_input", lambda view: view, create=True))
+            return consumer.consumer_view(PROJECT_ROOT, cls.state, scope, now=AT15_NOW)
+
+    def assertRetired(self, section: dict, fields: dict[str, str]) -> None:
+        """Each field is listed once with the reason, date and replacement, and every one of its paths reads null."""
+        entries = section.get("retired")
+        self.assertIsInstance(entries, list, "the read lists no retired fields")
+        names = [entry["field"] for entry in entries]
+        self.assertEqual(len(names), len(set(names)), "a retired field is listed more than once")
+        listed = {entry["field"]: entry for entry in entries}
+        for field, replacement in fields.items():
+            with self.subTest(field=field):
+                self.assertIn(field, listed)
+                entry = listed[field]
+                self.assertEqual((entry["reason"], entry["date"], entry["replacement"]), ("retired_manual_input", "2026-12-17", replacement))
+                for path in entry["paths"]:
+                    self.assertEqual({repr(value) for value in at15_values(section, path)} - {"None"}, set(), path)
+        for entry in entries:
+            self.assertEqual((entry["reason"], entry["date"]), ("retired_manual_input", "2026-12-17"))
+            self.assertIn(entry["replacement"], ("interaction", "interventions_by_origin", "repairs"))
+
+    def manual(self, rows: list[dict], key: str = "outcome_id") -> dict:
+        return next(row for row in rows if row[key] == "run-manual")
+
+    def test_the_unretired_read_presents_every_source_as_measured(self) -> None:
+        # The fixture itself: each of the five sources reaches a measured value when nothing is retired.
+        view = self.unretired
+        self.assertEqual(self.manual(view["quality"]["outcomes"])["verdict"], "accepted")
+        self.assertEqual(view["economics"]["report"]["totals"]["recorded_attention_seconds"], 1800)
+        self.assertEqual(view["economics"]["context"]["contexts"]["obsidian-agent"]["investment_class"], "maintenance")
+        self.assertEqual(view["feedback"]["result_evidence"]["totals"]["explicit_benefit"], 2)
+        self.assertEqual(view["feedback"]["involvement"]["interventions"]["numerator"], 1)
+        self.assertEqual(self.manual(view["quality"]["outcomes"])["interventions_by_origin"], AT15_SENDERS)
+
+    def test_quality_reads_retire_and_show_commands_by_sender(self) -> None:
+        quality = self.view["quality"]
+        self.assertRetired(quality, {"human_accepted": "interaction", "needs_changes": "repairs", "unclassified_reviews": "interaction",
+                                     "feedback": "interaction", "human_interventions": "interventions_by_origin",
+                                     "authenticated_human_intents": "interventions_by_origin", "verdict": "interaction",
+                                     "acceptance_basis": "interaction", "feedback_count": "interaction"})
+        row = self.manual(quality["outcomes"])
+        self.assertEqual({key: row[key] for key in ("verdict", "acceptance_basis", "feedback_count", "human_interventions",
+                                                     "authenticated_human_intents")}, dict.fromkeys(
+            ("verdict", "acceptance_basis", "feedback_count", "human_interventions", "authenticated_human_intents")))
+        self.assertEqual(row["interventions_by_origin"], AT15_SENDERS)
+        group = next(g for g in quality["groups"] if g["interventions_by_origin"])
+        self.assertEqual(group["interventions_by_origin"], AT15_SENDERS)
+        self.assertEqual((group["human_accepted"], group["needs_changes"], group["human_interventions"]), (None, None, None))
+
+    def test_accounting_retires_reviews_attention_and_human_counts(self) -> None:
+        for name, accounting in (("accounting", self.view["accounting"]), ("economics.workspace", self.view["economics"]["workspace"])):
+            with self.subTest(read=name):
+                self.assertRetired(accounting, {"human_accepted": "interaction", "reviewed": "interaction", "needs_changes": "repairs",
+                                                "delivered_unreviewed": "interaction", "acceptance_rate": "interaction",
+                                                "human_interventions": "interventions_by_origin", "attention": "interaction",
+                                                "attention_previous": "interaction", "attention_lifetime": "interaction",
+                                                "verdict": "interaction", "acceptance_basis": "interaction", "feedback_count": "interaction",
+                                                "authenticated_human_intents": "interventions_by_origin"})
+                period = accounting["totals"]["outcomes"]["period"]
+                self.assertEqual(period["interventions_by_origin"], AT15_SENDERS)
+                self.assertIsNone(accounting["totals"]["attention"])
+                self.assertTrue(all(group["attention"] is None for group in accounting["groups"]))
+        run = self.view["accounting"]["run_usage"]["run-manual"]
+        self.assertEqual((run["acceptance_basis"], run["human_interventions"], run["interventions_by_origin"]), (None, None, AT15_SENDERS))
+        # Stopped and reported: the OA-USAGE-003 contract test (outside this feature's impact map) pins the run verdict.
+        self.assertEqual(run["verdict"], "accepted")
+        self.assertNotIn("run_usage.*.verdict", [path for e in self.view["accounting"]["retired"] for path in e["paths"]])
+
+    def test_quality_and_accounting_split_outcomes_by_recorded_request(self) -> None:
+        # run-auto reaches no request; it stays without_request under its declared kind, never called automated.
+        self.assertIn("requests", self.view["accounting"]["totals"]["outcomes"]["period"], "outcomes are not split by recorded request")
+        self.assertEqual(self.view["accounting"].get("request_split_basis"), self.view["quality"].get("request_split_basis"))
+        period = self.view["accounting"]["totals"]["outcomes"]["period"]["requests"]
+        self.assertEqual(period["without_request"], {"total": 1, "by_workflow_kind": {"source-promotion": 1}})
+        self.assertEqual(period["with_request"]["by_workflow_kind"]["implementation"], 5)
+        self.assertEqual(period["with_request"]["total"] + period["without_request"]["total"] + period["unresolved"],
+                         self.view["accounting"]["totals"]["outcomes"]["period"]["outcomes"])
+        groups = self.view["quality"]["groups"]
+        self.assertEqual(sum(g["requests"]["without_request"]["total"] for g in groups), 1)
+        self.assertEqual(sum(g["requests"]["with_request"]["total"] + g["requests"]["without_request"]["total"]
+                             + g["requests"]["unresolved"] for g in groups), self.view["quality"]["outcomes_total"])
+        self.assertNotIn("automat", json.dumps({"q": groups, "a": period}))
+
+    def test_economics_retires_attention_acceptance_and_classification(self) -> None:
+        economics_view = self.view["economics"]
+        self.assertRetired(economics_view, {"recorded_attention_seconds": "interaction", "recorded_attention_hours": "interaction",
+                                            "mode_seconds": "interaction", "human_accepted": "interaction", "reviewed": "interaction",
+                                            "needs_changes": "repairs", "delivered_unreviewed": "interaction",
+                                            "human_interventions": "interventions_by_origin", "attention_hours": "interaction",
+                                            "coverage.attention": "interaction", "investment_class": "interaction",
+                                            "goal_assessment.observed": "interaction", "goal_assessment.met": "interaction"})
+        totals = economics_view["report"]["totals"]
+        self.assertEqual((totals["recorded_attention_seconds"], totals["results"]["human_accepted"]), (None, None))
+        context = economics_view["context"]["contexts"]["obsidian-agent"]
+        self.assertEqual((context["investment_class"], context["goal_assessment"]["observed"], context["goal_assessment"]["met"]),
+                         (None, None, None))
+        self.assertEqual(context["goal_assessment"]["target"], 1)  # the operator's goal itself stays
+        self.assertEqual(totals["results"]["delivered"], self.unretired["economics"]["report"]["totals"]["results"]["delivered"])
+
+    def test_the_weekly_account_is_revision_2_without_classes_or_timer(self) -> None:
+        account = self.view["economics"]["weekly_account"]
+        self.assertEqual((account["contract"], account.get("revision")), ("weekly-attention-account-v1", 2))
+        self.assertRetired(account, {"classes": "interaction", "investment": "interaction", "delivery": "interaction",
+                                     "goal": "interaction", "maintenance": "interaction", "needs_changes": "repairs",
+                                     "avoidable": "repairs", "recorded_attention_seconds": "interaction",
+                                     "authenticated_human_intents": "interventions_by_origin", "corrections": "interaction"})
+        self.assertEqual((account["effort"]["status"], account["effort"]["recorded_attention_seconds"]), ("retired", None))
+        self.assertEqual(account["interventions"]["by_origin"], AT15_SENDERS)
+        self.assertIsNotNone(account["rework"]["repairs"])
+        self.assertIsNotNone(account["total_tokens"])
+        self.assertIn("interaction section", account["qualification"])
+        for block in ("rework", "effort", "interventions"):
+            self.assertIn("interaction section", account[block]["basis"])
+        kinds = [a["kind"] for a in [account["next_adjustment"], *account["other_adjustments"]] if a]
+        self.assertFalse({"classify-projects", "rebalance-maintenance", "producer-actor-origin"} & set(kinds))
+        self.assertTrue(account["interaction"]["projects"])
+
+    def test_feature_history_and_experiment_retire_verdicts(self) -> None:
+        self.assertRetired(self.view["feature_history"], {"review_verdict": "interaction", "acceptance_basis": "interaction",
+                                                          "acceptance": "interaction",
+                                                          "authenticated_human_intents": "interventions_by_origin"})
+        features = {f["feature_id"]: f for m in self.view["feature_history"]["milestones"] for f in m["features"]}
+        self.assertEqual((features["feat-m"]["result"]["acceptance"], features["feat-m"]["result"]["delivered"]), (None, True))
+        self.assertEqual([a["interventions_by_origin"] for a in features["feat-m"]["attempts"] if a["interventions_by_origin"]], [AT15_SENDERS])
+        self.assertRetired(self.view["experiment"], {"verdicts": "interaction", "verdict_basis": "interaction"})
+        self.assertEqual(self.view["experiment"]["measures"]["B"]["delivered"], 1)
+
+    def test_feedback_sections_retire_acceptance_benefit_attention_and_interventions(self) -> None:
+        feedback = self.view["feedback"]
+        self.assertRetired(feedback["involvement"], {"interventions": "interventions_by_origin", "by_category": "interventions_by_origin",
+                                                     "attention": "interaction", "confirmed_attention_seconds": "interaction"})
+        self.assertEqual(feedback["involvement"]["interventions"]["commands"]["by_origin"], AT15_SENDERS)
+        self.assertEqual((feedback["involvement"]["version"], feedback["involvement"]["metric_versions"]),
+                         (2, {"feedback_human_interventions": 2, "feedback_confirmed_request_attention": 2,
+                              "feedback_request_observed_timing": 1}))
+        self.assertRetired(feedback["result_evidence"], {"accepted": "interaction", "needs_changes": "repairs", "benefit": "interaction",
+                                                         "verdicts": "interaction", "corrections": "repairs", "feedback": "interaction"})
+        self.assertEqual((feedback["result_evidence"]["version"], feedback["result_evidence"]["metric_versions"]),
+                         (2, {"feedback_result_stages": 2, "feedback_result_verdicts": 2}))
+        self.assertEqual(feedback["result_evidence"]["facts"]["delivered"], self.unretired["feedback"]["result_evidence"]["facts"]["delivered"])
+        self.assertRetired(feedback["downstream_use"], {"attested_benefit": "interaction", "benefit": "interaction"})
+        self.assertEqual(feedback["downstream_use"]["metric_versions"]["feedback_cross_project_links"], 2)
+        self.assertRetired(feedback["request_lineage"], {"reviews": "interaction", "manual": "interventions_by_origin",
+                                                         "benefit": "interaction", "stopped_interval_id": "interaction"})
+        origins = {row["request_id"]: row["origin"] for row in feedback["request_lineage"]["detail"]}
+        self.assertEqual((origins["intent-manual"], origins["intent-impl"]), (None, "unknown"))
+
+    def test_the_matched_comparison_retires_its_manual_metrics_and_review_gate(self) -> None:
+        comparison = self.view["feedback"]["matched_comparison"]
+        retired = ("accepted", "needs_changes", "review_coverage", "attention_coverage", "manual_touches", "corrections", "rework")
+        self.assertRetired(comparison, {**{name: "repairs" if name in ("needs_changes", "corrections", "rework") else
+                                           "interventions_by_origin" if name == "manual_touches" else "interaction" for name in retired},
+                                        "review_gate": "interaction"})
+        self.assertEqual({name: comparison["metrics"][name] for name in retired}, dict.fromkeys(retired))
+        self.assertIsNone(comparison["coverage"]["changes_pp"]["review"])
+        self.assertEqual(comparison["metrics"]["repairs"], self.unretired["feedback"]["matched_comparison"]["metrics"]["repairs"])
+        self.assertEqual(comparison["metric_versions"]["feedback_matched_comparison"], 4)
+        self.assertEqual(comparison["pinned"]["definitions"]["rules"], 4)
+
+    def test_findings_never_derive_a_cause_from_a_retired_measure(self) -> None:
+        causes_of = lambda findings: {f["cause_key"] for f in findings["findings"] + findings.get("below_threshold", [])}
+        findings = self.view["feedback"]["findings"]
+        unretired, causes = causes_of(self.unretired["feedback"]["findings"]), causes_of(findings)
+        listed = {entry["field"] for entry in findings.get("retired", [])}
+        self.assertIn("c1:human_feedback/delivered_unanswered", listed)
+        self.assertFalse(causes & listed)
+        self.assertEqual(causes, unretired - listed)
+
+    def test_the_default_read_retires_the_attention_block(self) -> None:
+        view = self.read({})
+        self.assertIsNone(view["attention"])
+        self.assertRetired(view, {"attention": "interaction"})
+        self.assertNotIn("1800", json.dumps(view["accounting"]["totals"]))
+
+    def test_only_retired_fields_change(self) -> None:
+        # Against the same read with nothing retired: every difference is a listed retired path or a retired list itself.
+        def patterns(entries: list[dict], prefix: str) -> list[re.Pattern]:
+            out = []
+            for entry in entries:
+                for path in entry["paths"]:
+                    pattern = re.escape(prefix + path).replace(r"\[\*\]", r"\[\d+\]").replace(r"\.\*", r"\.[^.]+")
+                    out.append(re.compile(pattern + r"(\..*|\[\d+\].*)?"))
+            return out
+
+        allowed = [re.compile(r"(.*\.)?retired(\[.*|\..*)?")]
+        for prefix, section in (("", self.view), ("quality.", self.view["quality"]), ("accounting.", self.view["accounting"]),
+                                ("economics.", self.view["economics"]), ("economics.workspace.", self.view["economics"]["workspace"]),
+                                ("feature_history.", self.view["feature_history"]), ("experiment.", self.view["experiment"]),
+                                *((f"feedback.{key}.", self.view["feedback"][key]) for key in (
+                                    "request_lineage", "involvement", "result_evidence", "downstream_use", "matched_comparison"))):
+            allowed += patterns(section.get("retired", []), prefix)
+        differences = []
+
+        def walk(before: object, after: object, path: str) -> None:
+            if isinstance(before, dict) and isinstance(after, dict):
+                for key in set(before) | set(after):
+                    walk(before.get(key, "<missing>"), after.get(key, "<missing>"), f"{path}.{key}" if path else key)
+            elif isinstance(before, list) and isinstance(after, list) and len(before) == len(after):
+                for index, (old, new) in enumerate(zip(before, after)):
+                    walk(old, new, f"{path}[{index}]")
+            elif before != after:
+                differences.append(path)
+
+        walk({k: v for k, v in self.unretired.items() if k != "economics"}, {k: v for k, v in self.view.items() if k != "economics"}, "")
+        walk({**self.unretired["economics"], "weekly_account": None}, {**self.view["economics"], "weekly_account": None}, "economics")
+        unexplained = sorted(path for path in differences if not any(p.fullmatch(path) for p in allowed))
+        self.assertTrue(differences)
+        self.assertEqual(unexplained, [])
+
+    def test_oa_pages_keep_every_key_and_the_producer_check_passes(self) -> None:
+        for name, scope in AT15_OA_SCOPES.items():
+            view = self.read(scope)
+            with self.subTest(scope=name):
+                for path in AT15_OA_KEYS:
+                    if path.split(".")[0] in view and not (path.startswith("economics.weekly_account") and not scope.get("weekly_account")):
+                        self.assertEqual(at15_missing(view, path), [], path)
+                # What makes OA's readers fail: a null list, a null list item or map value, a null mode or a null period.
+                self.assertIsInstance(view["quality"]["outcomes"], list)
+                for path in ("quality.groups[*]", "quality.outcomes[*]", "accounting.groups[*]", "accounting.repositories[*]",
+                             "accounting.coverage_gaps[*]", "accounting.run_usage.*", "feature_history.milestones[*]",
+                             "feature_history.milestones[*].features[*]", "feature_history.milestones[*].features[*].attempts[*]"):
+                    self.assertNotIn(None, at15_values(view, path), path)
+                for group in view["accounting"]["groups"]:
+                    self.assertIsNotNone(group["period"])
+                    self.assertTrue(group["attention"] is None or all(isinstance(v, int) for v in group["attention"]["by_mode"].values()))
+                if "weekly_account" in scope:
+                    self.assertEqual(view["economics"]["weekly_account"]["contract"], "weekly-attention-account-v1")
+                if "feature_history" in scope:
+                    history = view["feature_history"]
+                    self.assertEqual(history["requested"], {"feature_ids": scope["feature_history"]["feature_ids"],
+                                                            "milestone_outcome_ids": scope["feature_history"].get("milestone_outcome_ids", [])})
+                    self.assertEqual((history["contract"], history["status"]), ("telemetry-feature-history-v1", "observed"))
+                    self.assertIsInstance(history["milestones"], list)
+                self.assertEqual((view["contract"], view["producer"], view["status"]), ("telemetry-consumer-v1", "agent-telemetry", "current"))
+                self.assertEqual(view["pricing"]["basis"], "standard_api_list_price_equivalent")
+                self.assertEqual(view["freshness"]["contract"], "telemetry-freshness-v1")
+                self.assertEqual(view["freshness"]["stages"]["browser_adoption"]["status"], "not-observable")
 
 
 if __name__ == "__main__":

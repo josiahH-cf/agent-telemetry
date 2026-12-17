@@ -1426,3 +1426,156 @@ marked live. These producer gaps remain open:
   upstream reference (downstream use)
 
 Emission loss stays unestablished until a producer emits a creation count.
+
+## Retired manual-input measures (2026-12-17, AT15)
+
+Since 2026-12-17 the restricted reads no longer measure anything whose value can
+come only from the operator's input. Five sources are retired:
+
+- `review_verdict`: a review verdict or its acceptance basis
+- `benefit_statement`: a benefit statement
+- `authenticated_command`: a human-authenticated command or receipt (only OA's
+  Telegram bridge records these, so it counted the operator only there)
+- `attention_timer`: the attention timer
+- `operator_classification`: an operator `investment_class` or a user-entered
+  scenario value
+
+A sixth, `every_command_as_human`, retires `human_interventions`, which called
+every command human.
+
+### Where it applies
+
+The retirement happens at the restricted read boundary only:
+`consumer.consumer_view` computes the read as before and then calls
+`outcome_quality.retire_manual_input`. The shared computations are unchanged,
+so public machine datasets, `outcomes.jsonl` included, keep their bytes for the
+same store. The local economics report archive also keeps its closed-day files.
+No receipt, ledger record or timer interval is changed or removed, and the
+timer tool still works.
+
+### How a field retires
+
+A retired field keeps its key and reads `null`. Each read that holds one lists it
+once under `retired`:
+
+```json
+{"field": "human_accepted", "paths": ["groups[*].human_accepted"],
+ "sources": ["review_verdict"], "reason": "retired_manual_input",
+ "date": "2026-12-17", "replacement": "interaction"}
+```
+
+`paths` are relative to the section that holds the list: `.` separates keys,
+`[*]` is each list item and `*` each mapping value. `replacement` is one of:
+
+- `interaction`: AT14's interaction section
+  ([SIGNALS.md](SIGNALS.md#interaction-read-at14))
+- `interventions_by_origin`: operator commands by sender
+- `repairs`: recorded repair outcomes
+
+Wherever `human_interventions` retires, the existing `interventions_by_origin`
+shows the same commands by the sender the producer declared
+(`human-authenticated`, `coordinator`, `watcher`, `agent`, or `unknown`). Quality
+groups and accounting measure blocks now carry that by-sender sum too. No second
+count is added.
+
+### What retires, by read
+
+- **Top level** (default read): `attention`.
+- **`quality`**: in groups, `human_accepted`, `unclassified_reviews`,
+  `needs_changes`, `feedback` and `human_interventions`; in outcomes, `verdict`,
+  `acceptance_basis`, `feedback_count`, `human_interventions` and
+  `authenticated_human_intents`.
+- **`accounting`** and **`economics.workspace`**: in every measure block,
+  `reviewed`, `human_accepted`, `needs_changes`, `delivered_unreviewed`,
+  `acceptance_rate` and `human_interventions`; the group and total `attention`,
+  `attention_previous` and `attention_lifetime`; and in `run_usage` and
+  `outcomes`, the review, feedback and authenticated fields. One exception
+  stays measured: `run_usage.*.verdict` (see OA compatibility).
+- **`economics`**: report attention and mode seconds; results review fields;
+  `human_accepted` and `recorded_attention_hours` changes and trend values;
+  `coverage.attention`; each context's `investment_class`; and the
+  `goal_assessment.observed` and `.met` of a `human_accepted` goal. The goal
+  itself stays.
+- **`economics.weekly_account`**: see
+  [ATTENTION_ECONOMICS.md](ATTENTION_ECONOMICS.md#retired-manual-input-measures-2026-12-17-at15).
+- **`feature_history`**: each attempt's `review_verdict`, `acceptance_basis` and
+  `authenticated_human_intents`, and each result's `acceptance`.
+- **`experiment`**: `verdicts` and their basis.
+- **`feedback.request_lineage`**: review, benefit and timer-binding counts, and
+  the `manual` origin count and label. These are beyond the named minimum: each
+  can come only from a retired source.
+- **`feedback.involvement`** (version 2): the intervention counts and
+  categories, the confirmed-attention block and each request's confirmed seconds.
+  The command counts by sender, the denominator and the eligible requests stay.
+- **`feedback.result_evidence`** (version 2): the `accepted`, `needs_changes`
+  and `benefit` facts; the reviewed, unanswered, accepted, needs-changes,
+  explicit-benefit, delivered-unanswered, feedback and correction totals;
+  `verdicts`; verdict history; benefit producer support; and project-scope
+  review counts.
+- **`feedback.downstream_use`**: attested benefit.
+- **`feedback.matched_comparison`** (`feedback_matched_comparison` version 4,
+  rules still 4): the `accepted`, `needs_changes`, `review_coverage`,
+  `attention_coverage`, `manual_touches`, `corrections` and `rework` metrics;
+  the `review` coverage gate; unreviewed and attention-unknown coverage; and the
+  attention block. `repairs` replaces `rework`.
+- **`feedback.findings`**: a cause that needs a retired measure is never derived.
+  These are `human_feedback/delivered_unanswered`,
+  `comparison/{accepted,needs_changes,manual_touches,corrections,rework}_regression`
+  and `measurement/review_coverage_changed`. They are listed under `retired`
+  with no paths, and a recovery check on one reads `incompatible` with reason
+  `cause_retired`.
+
+### Outcomes by recorded request
+
+Quality groups and every accounting measure block add `requests`:
+
+```json
+{"with_request": {"total": 5, "by_workflow_kind": {"implementation": 5}},
+ "without_request": {"total": 1, "by_workflow_kind": {"source-promotion": 1}},
+ "unresolved": 0}
+```
+
+The split uses the AT02 lineage at the read's `as_of`. `with_request` counts
+outcomes that belong to a recorded original request; `without_request` counts
+those that reach none. Neither is ever read as automated, scheduled or manual.
+`by_workflow_kind` is the `workflow_kind` OA declared on the outcome's receipts:
+one value, `multiple` or `not_declared`. `unresolved` counts an outcome id that
+more than one producer holds. `request_split_basis` states the rule. The split
+reuses the memoized receipt pass, so it adds no store query.
+
+### Versions
+
+`telemetry-consumer-v1`, `FEEDBACK_VERSION` 1, the baseline metric versions and
+`REPORTING_INTERFACE` are unchanged. The following rise:
+
+- `INVOLVEMENT_VERSION` 2: `feedback_human_interventions` 2,
+  `feedback_confirmed_request_attention` 2
+- `RESULT_EVIDENCE_VERSION` 2: `feedback_result_stages` 2,
+  `feedback_result_verdicts` 2
+- `feedback_cross_project_links` 2
+- `feedback_matched_comparison` 4, so a `comparison_key`, pinned definitions or
+  findings definitions taken earlier read as changed definitions
+
+`REQUEST_LINEAGE_VERSION` and `DOWNSTREAM_USE_VERSION` stay 1: no lineage
+metric changes meaning, and only the link metric's version rises. In the
+catalogue every row stays, with a raised `Version N.` derivation, a caveat that
+states the retirement, and `machine-only` for rows the page no longer shows.
+
+### OA compatibility
+
+Every key OA's Usage and observation pages and its producer check read is still
+present, no list or list item becomes null, and the producer check's contract,
+pricing, freshness, weekly contract and feature-history conditions still hold.
+`run_usage.*.verdict` is not retired. The OA-USAGE-003 Usage-input contract
+test pins it, and that test lies outside this feature's impact map, so the
+retirement stopped there and is reported for a decision.
+OA renders some retired nulls as if they were measured: a review count as `0`,
+an acceptance rate as having no verdicts, a verdict as not reviewed. That is an
+OA-side reader change, drafted for the operator and not made here.
+
+### Rollback
+
+Revert the AT15 commit forward on current main. Nothing is stored or migrated,
+so no data needs repair. The next collection regenerates the catalogue rows.
+Reads then return the retired values again, and keys taken under the raised
+versions read as a different comparison.

@@ -138,17 +138,10 @@ const AgentTelemetryUI = (() => {
   }
 
   function sectionVisibility(windowValue) {
+    // Recorded attention is no longer shown (AT15, 2026-12-17: it needs the operator's timer); the payload keeps its fields.
     const value = windowValue || {};
-    const attention = value.attention_economics || {};
-    const totals = attention.totals || {};
-    const blocked = attention.publication_enabled === false
-      || ["disabled", "error", "capture_error", "invalid"].includes(attention.status);
-    const hasRecords = attention.has_records !== false
-      && Number.isFinite(numericValue(totals.recorded_attention_hours));
-    const hasDropoff = numericValue(totals.dropoff_projects) > 0;
     const report = value.investment_results || {};
     return {
-      attention:!blocked && (hasRecords || hasDropoff),
       results:numericValue(report.totals?.results?.performance?.outcomes ?? report.totals?.results?.outcomes) > 0
         || numericValue((report.totals || {}).code?.revisions) > 0,
       loop:numericValue((value.outcomes || {}).rounds) > 0
@@ -727,50 +720,6 @@ if (typeof module === "object" && module.exports) module.exports = AgentTelemetr
     ranked("model-chart", "tokens_by_model", point.top_models || [], "tokens", "All-time · top six + Other", value => fmt(value, "tokens"), colors[1]);
   }
 
-  function attentionHours(value) {
-    return finite(value) ? `${full.format(value)}h` : '<span class="empty">n/a</span>';
-  }
-
-  function modeCompositionMarkup(rows) {
-    return (Array.isArray(rows) ? rows : []).filter(row => finite(row.seconds)).slice(0, 5).map(row => {
-      const share = numeric(row.share);
-      const width = share === null ? 0 : Math.max(0, Math.min(1, share)) * 100;
-      return `<div class="mode-row"><span class="mode-name">${esc(row.mode)}</span><span class="mode-track" aria-hidden="true"><span class="mode-fill" style="width:${width}%"></span></span><span class="mode-value">${full.format(row.seconds / 3600)}h${share === null ? "" : ` · ${percentNumber.format(share * 100)}%`}</span></div>`;
-    }).join("");
-  }
-
-  function renderAttention() {
-    const attention = active.attention_economics || {};
-    const totals = attention.totals || {};
-    if (!sectionVisibility(active).attention) {
-      $("attention-cards").replaceChildren();
-      $("attention-modes").replaceChildren();
-      $("attention-projects").replaceChildren();
-      return;
-    }
-    const comparison = attention.dropoff_comparison || {};
-    let closedTo = active.to;
-    if (attention.finalization_status === "current_date_pending_utc_close") {
-      const date = new Date(`${active.to}T00:00:00Z`);
-      if (Number.isFinite(date.valueOf())) {
-        date.setUTCDate(date.getUTCDate() - 1);
-        closedTo = date.toISOString().slice(0, 10);
-      }
-    }
-    $("attention-state").textContent = `${active.from} → ${closedTo} UTC${attention.status === "source_error_retained_last_good" ? " · source unavailable; last recorded values" : ""}`;
-    $("attention-cards").innerHTML = [
-      card("recorded_operator_attention_hours", attentionHours(numeric(totals.recorded_attention_hours))),
-      card("recorded_stewardship_attention_hours", attentionHours(numeric(totals.stewardship_attention_hours))),
-      card("recorded_project_transitions", fmt(numeric(totals.recorded_project_transitions))),
-      card("recorded_attention_dropoff_projects", fmt(numeric(totals.dropoff_projects)), comparison.from && comparison.to ? `${esc(comparison.from)} → ${esc(comparison.to)} UTC` : ""),
-    ].join("");
-    $("attention-modes").innerHTML = modeCompositionMarkup(attention.mode_composition);
-    $("attention-modes").closest(".chart-card").hidden = !$("attention-modes").children.length;
-    const rows = (attention.project_ledger || []).filter(row => finite(row.recorded_attention_hours)).slice(0, 7)
-      .map(row => ({...row, label:displayAlias(row, projectAliases)}));
-    ranked("attention-projects", "attention_project_ledger", rows, "recorded_attention_hours", "Recorded hours · top six + Other", attentionHours, colors[2]);
-  }
-
   function renderEconomics() {
     if (!sectionVisibility(active).results) {
       $("economics-cards").replaceChildren();
@@ -786,7 +735,6 @@ if (typeof module === "object" && module.exports) module.exports = AgentTelemetr
     $("economics-period").innerHTML = `${esc(period.from)} → ${esc(period.to)} · closed UTC dates${evidence} ${metricButton("economics_investment_results")} · investment changes ${metricButton("economics_period_change")}`;
     $("economics-cards").innerHTML = [
       card("economics_api_equivalent_usd", fmt(numeric(totals.api_equivalent_cost_usd), "money"), esc(context.investment), changeText(change.api_equivalent_cost_usd, "money")),
-      card("economics_attention_hours", attentionHours(numeric(totals.recorded_attention_hours)), "", changeText(change.recorded_attention_hours, "hours")),
       context.outcomes > 0 ? card("outcome_verified_delivery", fmt(numeric(context.results.verified_delivered)), esc(context.delivered)) : "",
       context.outcomes > 0 ? card("economics_project_association", fmt(context.linked), esc(context.association)) : "",
       context.outcomes > 0 ? card("outcome_incomplete", fmt(numeric(context.results.incomplete)), esc(context.incomplete)) : "",
@@ -1119,13 +1067,12 @@ if (typeof module === "object" && module.exports) module.exports = AgentTelemetr
     renderOverview();
     renderActivity();
     renderMix();
-    renderAttention();
     renderEconomics();
     renderTiming();
     renderOutcomes();
     renderReliability();
     const visible = sectionVisibility(active);
-    [["investment", visible.results], ["attention", visible.attention], ["outcomes", visible.loop]].forEach(([id, show]) => {
+    [["investment", visible.results], ["outcomes", visible.loop]].forEach(([id, show]) => {
       $(id).hidden = !show;
       const link = document.querySelector(`nav a[href="#${id}"]`);
       if (link) link.hidden = !show;

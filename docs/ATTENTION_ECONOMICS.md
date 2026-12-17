@@ -73,6 +73,10 @@ Elapsed receipt spans and waits are not human attention. A code revision or line
 count establishes a recorded change, not quality, usefulness or causality.
 Missing timer/cash/context evidence remains unknown. Frozen loop results remain
 their own historical cohort and are not added to successor receipt counts.
+Since 2026-12-17 the restricted reads retire recorded attention, human
+acceptance, investment classes and scenario values, because only the operator's
+input can supply them; see
+[Retired manual-input measures](#retired-manual-input-measures-2026-12-17-at15).
 
 Implementation/interface details and verification evidence are recorded below
 as the work is completed.
@@ -313,6 +317,9 @@ required; missing effort stays unknown, never inferred from tokens, runtime,
 latency or churn. The account is evidence for the operator's own judgement, not
 human acceptance of usefulness.
 
+Revision 1, above, was replaced on 2026-12-17 by revision 2 (see
+[Retired manual-input measures](#retired-manual-input-measures-2026-12-17-at15)).
+
 ## Human involvement and rework (2026-12-16, AT04)
 
 The opt-in `feedback` scope of `telemetry-consumer-v1` (see
@@ -324,6 +331,9 @@ memoized receipt pass. Its `eligible` count and `requests_digest` equal those of
 children and repairs add no request. Without the scope the consumer does not read it, and the
 no-store response carries `involvement: null`. Three blocks stay apart:
 interventions, confirmed attention and observed timing.
+Since 2026-12-17 (version 2) the restricted read retires the intervention counts
+and the confirmed attention; see
+[Retired manual-input measures](#retired-manual-input-measures-2026-12-17-at15).
 
 ### Interventions
 
@@ -918,3 +928,74 @@ from the returned strata rows alone.
   version 2 and `feedback_matched_comparison` to version 1, so keys taken under
   version 3 read as a different comparison again. Nothing is stored, so no data
   needs repair; the next collection regenerates the catalog row.
+
+## Retired manual-input measures (2026-12-17, AT15)
+
+Recorded attention, human acceptance, benefit, human-authenticated commands and
+operator investment classes can come only from the operator's own input: a
+timer started and stopped by hand, a review, a statement, a Telegram command or
+a classification. Since 2026-12-17 the restricted reads no longer present them
+as measured. Each such field keeps its key, reads `null` and is listed once under
+`retired` with reason `retired_manual_input`, the date and its replacement. The
+full inventory and the field shape are in
+[OUTCOME_ADAPTER.md](OUTCOME_ADAPTER.md#retired-manual-input-measures-2026-12-17-at15).
+How much of the work needed the operator is read from AT14's `interaction`
+section ([SIGNALS.md](SIGNALS.md#interaction-read-at14)), as counts of turns,
+stops and questions, never minutes.
+
+### Weekly account, revision 2
+
+`economics.weekly_account` keeps `contract` `weekly-attention-account-v1` and
+adds `revision: 2`. Projects are no longer grouped by `investment_class`. The
+account keeps every key OA's weekly panel reads:
+
+- `total_tokens`: the same project rows revision 1 summed by class
+- `performance.total`: verified, incomplete, failed and repaired outcomes with
+  their gaps
+- `rework.repairs`: recorded repair outcomes
+- `interventions.by_origin`: operator commands by sender
+- `interaction`, `next_adjustment`, `other_adjustments` and `unavailable`
+
+These read `null` and are listed under `retired`: `classes`, `investment`,
+`delivery`, `performance.goal`, `performance.maintenance`,
+`rework.needs_changes`, `rework.avoidable`, `effort.recorded_attention_seconds`,
+`interventions.authenticated_human_intents` and `corrections`.
+`effort.status` is `retired`. `qualification` and the `rework`, `effort` and
+`interventions` bases point to the interaction section. The adjustments are
+`delivery-evidence` then `pricing-coverage`. `classify-projects`,
+`rebalance-maintenance` and `producer-actor-origin` are dropped: each needed a
+classification or an authenticated sender.
+
+### Page and catalogue
+
+The page no longer shows the Recorded attention section, its nav link or the
+recorded-attention card under Delivery outcomes. The page payload and the
+public `attention_days` dataset keep their fields and closed rows. The timer
+tool, the context/cash ledger and every stored receipt are kept.
+The catalogue keeps every row. A retired metric's derivation version rises, and
+its caveats state the retirement, date, reason and replacement. The attention
+and scenario rows the page no longer renders are `machine-only`.
+`weekly_attention_account`, `economics_investment_results`,
+`economics_period_change`, `feedback_result_stages`,
+`feedback_cross_project_links` and `feedback_matched_comparison` are restated at
+raised versions. So are `successor_effort_and_repairs`,
+`economics_effort_results`, `feature_attempt_history` and
+`effort_experiment_comparison`, because their restricted values hold retired
+fields too.
+
+### Preservation, gaps and rollback
+
+- Public datasets, `outcomes.jsonl` included, keep their bytes for the same
+  store. Only `metrics.jsonl` changes, in derivation, caveats and surface. The
+  local economics report archive keeps its closed-day files, which still show
+  attention and acceptance as they were computed.
+- `actual_cash` is kept: it is a recorded spending fact, not one of the retired
+  sources.
+- `run_usage.*.verdict` stays measured: the OA-USAGE-003 Usage-input contract
+  test pins it outside this feature's impact map, so its retirement waits for a
+  decision.
+- With corrections, manual touches and rework retired, the matched comparison's
+  origin gate guards no remaining metric, so `measurement/origin_coverage_changed`
+  cannot fire.
+- Rollback: revert the AT15 commit forward on current main. Nothing is stored
+  or migrated; the next collection regenerates the catalogue rows.

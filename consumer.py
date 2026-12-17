@@ -787,6 +787,12 @@ def _collector_paused() -> Any:
 
 
 def consumer_view(project_root: Path, state_root: Path, scope: dict[str, Any] | None = None, *, now: dt.datetime | None = None) -> dict[str, Any]:
+    # AT15: the restricted read boundary. Every block is computed first; then each measure that needs the operator's input keeps its key,
+    # reads null and is listed under its read's 'retired'. Nothing shared with public output changes.
+    return outcome_quality.retire_manual_input(_consumer_view(project_root, state_root, scope, now=now))
+
+
+def _consumer_view(project_root: Path, state_root: Path, scope: dict[str, Any] | None = None, *, now: dt.datetime | None = None) -> dict[str, Any]:
     now = now or utc_now()
     scope = dict(scope or {})
     store = state_root / observatory.STORE_NAME

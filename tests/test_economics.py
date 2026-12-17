@@ -501,8 +501,13 @@ class NativeAccountingTests(unittest.TestCase):
         view = consumer.consumer_view(PROJECT_ROOT, state, {'days': 7, 'reporting': reporting}, now=NOW)
         workspace = view['economics']['workspace']
         group = next(r for r in workspace['groups'] if r['key'] == 'workspace')
-        self.assertEqual(group['attention']['recorded_seconds'], 1800)
-        self.assertEqual(workspace['totals']['attention']['period']['recorded_seconds'], 1800)
+        # AT15: the restricted read retires timer attention; the shared computation under it is unchanged.
+        self.assertIsNone(group['attention'])
+        self.assertIsNone(workspace['totals']['attention'])
+        self.assertIn('attention', {entry['field'] for entry in workspace['retired']})
+        computed = consumer._consumer_view(PROJECT_ROOT, state, {'days': 7, 'reporting': reporting}, now=NOW)['economics']['workspace']
+        self.assertEqual(next(r for r in computed['groups'] if r['key'] == 'workspace')['attention']['recorded_seconds'], 1800)
+        self.assertEqual(computed['totals']['attention']['period']['recorded_seconds'], 1800)
         self.assertEqual(group['outcomes_period']['delivered'], 1)
         self.assertEqual(sum(r['period']['tokens'] for r in workspace['groups'])+workspace['shared']['period']['tokens'], workspace['totals']['period']['tokens'])
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)
@@ -630,7 +635,10 @@ class NativeAccountingTests(unittest.TestCase):
             self.assertEqual(view[key], baseline[key])
         self.assertEqual(view['economics']['report'], baseline['economics']['report'])
         self.assertEqual(view['accounting']['totals'], baseline['accounting']['totals'])
-        attention_block = view['feedback']['involvement']['attention']
+        # AT15: the restricted read retires confirmed attention; the AT04 computation under it is unchanged.
+        self.assertIsNone(view['feedback']['involvement']['attention'])
+        computed = consumer._consumer_view(PROJECT_ROOT, state_of(self.config), {'days': 7, 'feedback': feedback}, now=NOW)
+        attention_block = computed['feedback']['involvement']['attention']
         self.assertEqual(attention_block['confirmed'], {'seconds': 600, 'intervals': 1, 'requests': 1})
         self.assertEqual(attention_block['project_scope']['intervals'], 0)
         con = observatory.connect_store(state_of(self.config)/observatory.STORE_NAME)

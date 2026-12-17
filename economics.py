@@ -34,6 +34,8 @@ GOAL_METRICS = {'delivered', 'human_accepted', 'verified_delivered', 'owner_veri
 INVESTMENT_CLASSES = ('maintenance', 'client', 'personal', 'other')
 GOAL_CLASSES = ('client', 'personal', 'other')
 WEEKLY_CONTRACT = 'weekly-attention-account-v1'
+# Revision 2 (AT15): the same contract with every measure that needed the operator's input retired (see weekly_account).
+WEEKLY_REVISION = 2
 RESULT_FIELDS = ('outcomes', 'delivered', 'reviewed', 'human_accepted', 'needs_changes', 'delivered_unreviewed',
                  'verified_delivered', 'verification_observed', 'checks_passed', 'checks_failed',
                  'attempts', 'repairs', 'human_interventions', 'refinement_observed', 'refinement_complete',
@@ -693,88 +695,43 @@ def _adjustment(kind, summary, **evidence):
 
 
 def weekly_account(connection, state_root, now, snapshot):
-    """Lightweight qualitative account of the latest closed UTC week, from recorded evidence only.
+    """Lightweight qualitative account of the latest closed UTC week, from passive recorded evidence only.
 
-    Maintenance versus goal execution follows the operator's ``investment_class`` context entries;
-    an unclassified project stays unclassified. Recorded attention comes only from the timer. No
-    productivity score, inferred minutes, value or ROI is produced.
-    The suggested adjustment is a deterministic reading of this evidence for the operator to judge.
+    Revision 2 (AT15): every measure that needed the operator's input is retired. Projects are no longer grouped by
+    investment_class; review verdicts, the timer, authenticated human intents and context corrections read null, and the
+    account lists them under 'retired'. Operator commands stay by sender, and the AT14 interaction section is how much of
+    the week needed the operator. No productivity score, inferred minutes, value or ROI is produced. The suggested
+    adjustment is a deterministic reading of this evidence for the operator to judge. ``state_root`` is kept for callers;
+    revision 2 reads nothing from it.
     """
     bounds = _bounds(snapshot, '7')
     coverage = _coverage(snapshot, bounds)
     rows, total = _aggregate(snapshot, bounds, coverage)
-    context = local_context(state_root, bounds, iso(now), rows)
     selected = lambda day: day and bounds['from'] <= day <= bounds['to']
     public_to_code = {r['project_id']: r.get('project_code', r['project_id']) for r in snapshot['metrics']['observatory'].get('projects', [])}
     tokens = Counter()
     for r in snapshot['metrics']['observatory'].get('daily', []):
         if selected(r['date']) and r.get('tokens') is not None:
             tokens[public_to_code.get(r['project_id'], r['project_id'])] += r['tokens']
-    classes = {name: {'projects': [], 'tokens': 0, 'api_equivalent_cost_usd': None, 'unpriced_tokens': None,
-                      'recorded_attention_seconds': None, 'results': dict.fromkeys(('outcomes', 'delivered', 'human_accepted', 'needs_changes', 'delivered_unreviewed', 'repairs'))}
-               for name in INVESTMENT_CLASSES + ('unclassified', 'Shared/Unassigned')}
-    for row in rows:
-        code = row['project_code']
-        klass = 'Shared/Unassigned' if code == 'Shared/Unassigned' else (context['contexts'].get(code) or {}).get('investment_class') or 'unclassified'
-        target = classes[klass]
-        target['projects'].append(code)
-        target['tokens'] += tokens.get(code, 0) if code != 'Shared/Unassigned' else sum(v for k, v in tokens.items() if k not in {r['project_code'] for r in rows if r['project_code'] != 'Shared/Unassigned'})
-        for key in ('api_equivalent_cost_usd', 'unpriced_tokens', 'recorded_attention_seconds'):
-            if row.get(key) is not None:
-                target[key] = round((target[key] or 0) + row[key], 6)
-        for key in target['results']:
-            if row['results'].get(key) is not None:
-                target['results'][key] = (target['results'][key] or 0) + row['results'][key]
-    class_by_project = {project: name for name, group in classes.items() for project in group['projects']}
-    performance_by_class = defaultdict(list)
-    for row in snapshot['metrics']['economics'].get('outcomes', []):
-        fact = row.get('performance')
-        if fact and selected(fact['date']):
-            performance_by_class[class_by_project.get(fact['project_id'], 'Shared/Unassigned')].append(fact)
-    for name, group in classes.items():
-        group['performance'] = outcome_quality.performance_summary(performance_by_class[name])
-    goal_performance = outcome_quality.performance_summary(
-        fact for name in GOAL_CLASSES for fact in performance_by_class[name])
-    total_tokens = sum(c['tokens'] for c in classes.values())
-    goal = {key: sum(classes[c]['results'][key] or 0 for c in GOAL_CLASSES) for key in ('delivered', 'human_accepted')}
-    goal_tokens = sum(classes[c]['tokens'] for c in GOAL_CLASSES)
-    # Interventions by trusted origin, with one genuine parent intent counted once across fan-out.
+    # The measured total over the same project rows revision 1 summed by class: each project's own tokens, and for the
+    # Shared/Unassigned row every token of a project without its own row.
+    codes = [row['project_code'] for row in rows]
+    named = {code for code in codes if code != 'Shared/Unassigned'}
+    total_tokens = sum(tokens.get(code, 0) for code in codes if code != 'Shared/Unassigned') + (
+        sum(value for key, value in tokens.items() if key not in named) if 'Shared/Unassigned' in codes else 0)
+    # Interventions by trusted origin: operator commands by sender, as the producer declared it.
     by_outcome, _owners = outcome_quality._receipts(connection)
-    by_origin, intents, origin_observed = Counter(), set(), False
+    by_origin = Counter()
     for rows_ in by_outcome.values():
         if not selected((rows_[-1].get('at') or '')[:10]):
             continue
-        origins = outcome_quality._intervention_origins(rows_)
-        by_origin.update(origins['by_origin'])
-        intents.update(origins['intents'])
-        origin_observed = origin_observed or origins['observed']
-    records, _status = load_ledger(state_root)
-    corrections = [r for r in records if r['kind'] == 'context' and r['revision'] > 1 and bounds['from'] <= r['recorded_at'][:10] <= bounds['to']]
+        by_origin.update(outcome_quality._intervention_origins(rows_)['by_origin'])
     results_total = total['results']
-    attention_seconds = total['recorded_attention_seconds']
     unavailable = ['return_on_investment', 'human_value']
-    if attention_seconds is None:
-        unavailable.append('human_attention_minutes')
     performance = results_total['performance']
     if performance['status'] == 'not-observed':
         unavailable.append('outcome_performance')
-    if not origin_observed:
-        unavailable.append('authenticated_human_intents')
     adjustments = []
-    classified_maintenance = classes['maintenance']['tokens']
-    if classified_maintenance > goal_tokens and goal_performance['outcomes'] and not (
-            goal_performance['verified_delivered'] or goal_performance['unknown']):
-        adjustments.append(_adjustment('rebalance-maintenance',
-            'Maintenance used most classified measured tokens and no recorded goal outcome reached verified delivery. Choose one goal outcome for next week or record why the maintenance is intended.',
-            maintenance_tokens=classified_maintenance, goal_tokens=goal_tokens, goal_verified_delivered=0))
-    if classes['unclassified']['tokens']:
-        adjustments.append(_adjustment('classify-projects',
-            'Record an investment_class context revision for measured unclassified projects so maintenance and goal work separate.',
-            projects=sorted(classes['unclassified']['projects']), tokens=classes['unclassified']['tokens']))
-    if by_origin.get('unknown') and not origin_observed:
-        adjustments.append(_adjustment('producer-actor-origin',
-            'Intervention commands carry no trusted origin; the execution producer should send actor_origin and parent_intent_id so genuine human intent is countable.',
-            unknown_origin_commands=by_origin['unknown']))
     if performance['unknown'] or performance['unverified_repairs']:
         adjustments.append(_adjustment('delivery-evidence',
             'Some recorded outcomes lack a usable owner delivery boundary or a verifiable repair link.',
@@ -782,26 +739,45 @@ def weekly_account(connection, state_root, now, snapshot):
     if total.get('unpriced_tokens'):
         adjustments.append(_adjustment('pricing-coverage',
             'Some measured tokens have no exact official rate; API-equivalent dollars exclude them.', unpriced_tokens=total['unpriced_tokens']))
+    entry = outcome_quality.retired_entry
     return {
-        'contract': WEEKLY_CONTRACT, 'period': bounds, 'as_of': iso(now), 'classes': classes, 'total_tokens': total_tokens,
-        'investment': {'enabling_maintenance_tokens': classes['maintenance']['tokens'], 'goal_execution_tokens': goal_tokens,
-                       'unclassified_tokens': classes['unclassified']['tokens'], 'shared_unassigned_tokens': classes['Shared/Unassigned']['tokens']},
-        'delivery': {'goal_delivered': goal['delivered'], 'goal_human_accepted': goal['human_accepted'],
-                     'maintenance_delivered': classes['maintenance']['results']['delivered'],
-                     'maintenance_human_accepted': classes['maintenance']['results']['human_accepted']},
-        'performance': {'total': performance, 'goal': goal_performance, 'maintenance': classes['maintenance']['performance']},
-        'rework': {'repairs': results_total.get('repairs'), 'needs_changes': results_total.get('needs_changes'), 'avoidable': None,
-                   'basis': 'Necessary versus avoidable rework needs a human review; recorded repairs and needs-changes verdicts are counts only.'},
-        'effort': {'recorded_attention_seconds': attention_seconds, 'status': 'recorded' if attention_seconds is not None else 'unknown',
-                   'basis': 'Explicit timer intervals only; never inferred from tokens, runtime, latency or code churn. No timer is required.'},
-        'interventions': {'by_origin': dict(sorted(by_origin.items())), 'authenticated_human_intents': len(intents) if origin_observed else None,
-                          'basis': 'Only producer-declared human-authenticated commands are human; each parent intent counts once across automated fan-out, retries and replays.'},
-        'corrections': {'context_revisions': len(corrections),
-                        'basis': 'Operator corrections are later context revisions; they explain or reclassify, never rewrite measurements.'},
+        'contract': WEEKLY_CONTRACT, 'revision': WEEKLY_REVISION, 'period': bounds, 'as_of': iso(now), 'classes': None, 'total_tokens': total_tokens,
+        'investment': None, 'delivery': None,
+        'performance': {'total': performance, 'goal': None, 'maintenance': None},
+        'rework': {'repairs': results_total.get('repairs'), 'needs_changes': None, 'avoidable': None,
+                   'basis': 'Recorded repairs (repair_of links) only. Needs-changes verdicts and the necessary-versus-avoidable split needed '
+                            'a human review and are retired (retired_manual_input, 2026-12-17); the interaction section shows how much '
+                            'of the week needed the operator.'},
+        'effort': {'recorded_attention_seconds': None, 'status': 'retired',
+                   'basis': 'The attention timer needed the operator to start and stop it and is retired (retired_manual_input, '
+                            '2026-12-17). The interaction section counts turns started and stopped by the operator, agent questions '
+                            'and OA runs with and without the operator from passive evidence; counts, never minutes.'},
+        'interventions': {'by_origin': dict(sorted(by_origin.items())), 'authenticated_human_intents': None,
+                          'basis': 'Operator commands by sender: each command once, by the actor_origin the producer declared '
+                                   '(human-authenticated, coordinator, watcher, agent, or unknown when none). Authenticated human intents '
+                                   'are retired (retired_manual_input, 2026-12-17): only OA\'s Telegram bridge authenticates a person, '
+                                   'so they counted the operator only there. The interaction section is the replacement.'},
+        'corrections': None,
         'next_adjustment': adjustments[0] if adjustments else None, 'other_adjustments': adjustments[1:],
         'unavailable': unavailable,
         'interaction': interaction_section(connection, bounds, now, snapshot['metrics']['economics'].get('code_coverage')),
-        'qualification': 'A machine-generated account is not human usefulness or acceptance; the operator decides whether the suggested adjustment is right.',
+        'qualification': 'A machine-generated account from passive evidence only; it is not human usefulness or acceptance. Measures '
+                         'that needed the operator\'s input (review verdicts, benefit statements, authenticated commands, the attention '
+                         'timer and investment classes) were retired on 2026-12-17; the interaction section shows how much of this '
+                         'week needed the operator. The operator decides whether the suggested adjustment is right.',
+        'retired': [
+            entry('classes', ['classes'], ['operator_classification'], 'interaction'),
+            entry('investment', ['investment'], ['operator_classification'], 'interaction'),
+            entry('delivery', ['delivery'], ['operator_classification', 'review_verdict'], 'interaction'),
+            entry('goal', ['performance.goal'], ['operator_classification'], 'interaction'),
+            entry('maintenance', ['performance.maintenance'], ['operator_classification'], 'interaction'),
+            entry('needs_changes', ['rework.needs_changes'], ['review_verdict'], 'repairs'),
+            entry('avoidable', ['rework.avoidable'], ['review_verdict'], 'repairs'),
+            entry('recorded_attention_seconds', ['effort.recorded_attention_seconds'], ['attention_timer'], 'interaction'),
+            entry('authenticated_human_intents', ['interventions.authenticated_human_intents'], ['authenticated_command'],
+                  'interventions_by_origin'),
+            entry('corrections', ['corrections'], ['operator_classification'], 'interaction'),
+        ],
     }
 
 

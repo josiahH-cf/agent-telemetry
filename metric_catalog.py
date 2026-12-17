@@ -1009,6 +1009,119 @@ CATALOG: tuple[dict[str, Any], ...] = (
 )
 
 
+
+# AT15 (2026-12-17): what only the operator's input can supply is retired from the restricted reads (the reason
+# retired_manual_input, as outcome_quality.RETIRED_REASON). Every row stays with its id, label, definition, sources, unit
+# and evidence class; its derivation version rises, its caveats state the retirement and its replacement, and a row the
+# page no longer renders becomes machine-only. Public datasets keep their bytes.
+RETIRED_ON = "2026-12-17"
+RETIRED_REASON = "retired_manual_input"
+_VERDICT = "a review verdict and its acceptance basis"
+_BENEFIT = "a benefit statement"
+_COMMAND = "a human-authenticated command, which only OA's Telegram bridge records"
+_TIMER = "the attention timer"
+_SCENARIO = "the attention timer and user-entered scenario values"
+_INTERACTION = "AT14's interaction section"
+_BY_ORIGIN = "interventions_by_origin, the operator commands by sender"
+_REPAIRS = "repairs"
+RETIRED_METRICS: dict[str, tuple[str, str]] = {
+    "economics_accepted": (_VERDICT, _INTERACTION),
+    "successor_human_acceptance": (_VERDICT, _INTERACTION),
+    "review_acceptance_rate": (_VERDICT, _INTERACTION),
+    "feedback_result_verdicts": (_VERDICT, _INTERACTION),
+    "authenticated_human_intents": (_COMMAND, _BY_ORIGIN),
+    "feedback_human_interventions": (_COMMAND, _BY_ORIGIN),
+    "feedback_confirmed_request_attention": (_TIMER, _INTERACTION),
+    **dict.fromkeys(("economics_attention_hours", "recorded_operator_attention_hours", "recorded_stewardship_attention_hours",
+                     "recorded_rework_attention_hours", "recorded_rework_share", "recorded_project_transitions",
+                     "recorded_attention_dropoff_projects", "attention_top_project_share", "attention_mode_composition",
+                     "attention_project_ledger"), (_TIMER, _INTERACTION)),
+    **dict.fromkeys(("scenario_attention_delta_hours", "scenario_attention_equivalent_hours", "scenario_opportunity_cost_usd"),
+                    (_SCENARIO, _INTERACTION)),
+}
+# Rows that stay measured but are restated: (derivation sentence, caveat sentence). The last four are beyond the
+# feature's named list; their restricted values hold retired fields too.
+RESTATED_METRICS: dict[str, tuple[str, str]] = {
+    "weekly_attention_account": (
+        "Revision 2 of weekly-attention-account-v1: no project is grouped by investment_class; total_tokens sums the same "
+        "project rows, performance.total counts verified outcomes, rework.repairs counts recorded repairs and "
+        "interventions.by_origin counts operator commands by sender. classes, investment, delivery, performance.goal, "
+        "performance.maintenance, rework.needs_changes, rework.avoidable, effort.recorded_attention_seconds, "
+        "interventions.authenticated_human_intents and corrections read null and are listed under retired; effort.status is "
+        "retired. The interaction section carries the observed interaction. Adjustments are delivery-evidence then "
+        "pricing-coverage; rebalance-maintenance, classify-projects and producer-actor-origin are dropped.",
+        f"The investment classes, review verdicts, timer seconds and authenticated intents of revision 1 are retired; "
+        f"{_INTERACTION}, {_BY_ORIGIN} and {_REPAIRS} replace them, and every key OA's weekly panel reads stays present."),
+    "economics_investment_results": (
+        "In restricted reads recorded attention, mode seconds, human acceptance, review counts, human interventions and the "
+        "operator investment class read null and are listed under retired; the public page payload keeps its fields.",
+        f"Recorded attention ({_TIMER}), human acceptance ({_VERDICT}) and investment classes are retired; {_INTERACTION} "
+        "replaces them. The page no longer shows recorded attention."),
+    "economics_period_change": (
+        "In restricted reads the recorded_attention_hours and human_accepted changes read null and are listed under retired.",
+        f"Changes in recorded attention ({_TIMER}) and human acceptance ({_VERDICT}) are retired; {_INTERACTION} replaces them."),
+    "feedback_result_stages": (
+        "In restricted reads the accepted, needs_changes and benefit facts, the reviewed, unanswered, accepted, needs_changes, "
+        "explicit_benefit, delivered_unanswered, feedback and corrections totals, verdict history and the project-scope review "
+        "counts read null and are listed under retired; produced, delivered, verified and used stay.",
+        f"Acceptance and needs-changes ({_VERDICT}), benefit ({_BENEFIT}) and corrections ({_COMMAND}) are retired; "
+        f"{_INTERACTION} and {_REPAIRS} replace them."),
+    "feedback_cross_project_links": (
+        "In restricted reads attested benefit reads null and is listed under retired; links and enablement stay.",
+        f"Attested benefit ({_BENEFIT}) is retired; {_INTERACTION} replaces it."),
+    "feedback_matched_comparison": (
+        "The accepted, needs_changes, review_coverage, attention_coverage, manual_touches, corrections and rework metrics, the "
+        "review coverage gate and the attention coverage read null and are listed under retired; repairs replaces rework, and "
+        "no finding is derived from a retired metric or gate.",
+        f"Review verdicts, {_TIMER} and human-authenticated commands are retired; {_REPAIRS}, {_BY_ORIGIN} and {_INTERACTION} "
+        "replace them. A comparison_key from an earlier version does not match."),
+    "successor_effort_and_repairs": (
+        "In restricted reads human_interventions, authenticated_human_intents, human acceptance and review counts read null and "
+        "are listed under retired; interventions_by_origin carries the same commands by sender.",
+        f"human_interventions called every command human and is retired with human acceptance ({_VERDICT}); {_BY_ORIGIN} and "
+        f"{_INTERACTION} replace them."),
+    "economics_effort_results": (
+        "In restricted reads human interventions read null and are listed under retired; public outcome rows keep them.",
+        f"human_interventions called every command human and is retired; {_BY_ORIGIN} replaces it."),
+    "feature_attempt_history": (
+        "In restricted reads each result's acceptance, review verdict, acceptance basis and authenticated human intents read "
+        "null and are listed under retired; interventions_by_origin stays.",
+        f"Acceptance ({_VERDICT}) and authenticated intents ({_COMMAND}) are retired; {_INTERACTION} and {_BY_ORIGIN} replace them."),
+    "effort_experiment_comparison": (
+        "In restricted reads review verdicts and their basis read null and are listed under retired; the decision rule never "
+        "used them.",
+        f"Review verdicts ({_VERDICT}) are retired; {_INTERACTION} replaces them."),
+}
+
+
+def _raised_version(derivation: str) -> str:
+    """Raise a leading 'Version N.' by one; a derivation without one was version 1 and becomes 'Version 2.'."""
+    match = re.match(r"Version (\d+)\. ", derivation)
+    if match is None:
+        return f"Version 2. {derivation}"
+    return f"Version {int(match.group(1)) + 1}. {derivation[match.end():]}"
+
+
+def _retire_row(row: dict[str, Any]) -> dict[str, Any]:
+    metric_id = row["metric_id"]
+    if metric_id in RETIRED_METRICS:
+        source, replacement = RETIRED_METRICS[metric_id]
+        shown = " The page no longer shows it." if row["surface"] == "page" else ""
+        return {**row, "derivation": _raised_version(row["derivation"]),
+                "caveats": f"{row['caveats']} Retired {RETIRED_ON} ({RETIRED_REASON}): its value can come only from {source}. "
+                           f"Restricted reads keep the key, read null and list it under retired; {replacement} replaces it.{shown} "
+                           "Public datasets are unchanged.",
+                "surface": "machine-only"}
+    if metric_id in RESTATED_METRICS:
+        derivation, caveat = RESTATED_METRICS[metric_id]
+        return {**row, "derivation": f"{_raised_version(row['derivation'])} {derivation}",
+                "caveats": f"{row['caveats']} Restated {RETIRED_ON} ({RETIRED_REASON}): {caveat}"}
+    return row
+
+
+assert set(RETIRED_METRICS) | set(RESTATED_METRICS) <= {row["metric_id"] for row in CATALOG}
+CATALOG = tuple(_retire_row(row) for row in CATALOG)
+
 PAGE_METRIC_IDS = frozenset(row["metric_id"] for row in CATALOG if row["surface"] == "page")
 
 

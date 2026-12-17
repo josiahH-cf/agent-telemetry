@@ -72,8 +72,14 @@ class DashboardPresentationTests(unittest.TestCase):
         self.assertNotIn('class="historical-activity"', INDEX)
         self.assertIn('id="activity-history"', INDEX)
         self.assertIn('id="evidence"', INDEX)
-        for name in ('investment', 'attention', 'outcomes'):
+        for name in ('investment', 'outcomes'):
             self.assertRegex(INDEX, rf'<section[^>]+id="{name}"[^>]+hidden>')
+        # AT15: the Recorded attention section, its nav link and its cards are gone; only an empty, never-shown anchor stays.
+        self.assertIn('<section id="attention" aria-hidden="true" hidden></section>', INDEX)
+        for removed in ('href="#attention"', 'Recorded attention</h2>', 'attention-cards', 'attention-modes', 'attention-projects'):
+            self.assertNotIn(removed, INDEX)
+        for removed in ('renderAttention', '"attention-', '["attention", visible.attention]'):
+            self.assertNotIn(removed, DASHBOARD)
         self.assertIn('link.hidden = !show', DASHBOARD)
         self.assertIn('[hidden] { display:none!important; }', INDEX)
 
@@ -133,16 +139,17 @@ class DashboardPresentationTests(unittest.TestCase):
 
 
 class PresentationHelperTests(unittest.TestCase):
-    def test_visibility_distinguishes_missing_disabled_error_observed_zero_and_dropoff(self) -> None:
-        result = node_result("(()=>{const f=(a)=>ui.sectionVisibility({attention_economics:a}).attention;return {missing:f({}),empty:f({has_records:false,totals:{recorded_attention_hours:null,dropoff_projects:0}}),disabled:f({publication_enabled:false,has_records:true,totals:{recorded_attention_hours:1}}),error:f({status:'error',has_records:true,totals:{recorded_attention_hours:1}}),zero:f({has_records:true,totals:{recorded_attention_hours:0}}),dropoff:f({has_records:false,totals:{recorded_attention_hours:null,dropoff_projects:2}}),retained:f({status:'source_error_retained_last_good',has_records:true,totals:{recorded_attention_hours:1}})}})()")
-        self.assertEqual(result, dict(missing=False, empty=False, disabled=False, error=False, zero=True, dropoff=True, retained=True))
+    def test_recorded_attention_never_makes_a_section_visible(self) -> None:
+        # AT15 (2026-12-17): recorded attention needs the operator's timer and is retired; any attention evidence shows nothing.
+        result = node_result("(()=>{const f=(a)=>ui.sectionVisibility({attention_economics:a});return {observed:f({has_records:true,totals:{recorded_attention_hours:1}}),dropoff:f({has_records:false,totals:{recorded_attention_hours:null,dropoff_projects:2}})}})()")
+        self.assertEqual(result, dict(observed=dict(results=False, loop=False), dropoff=dict(results=False, loop=False)))
 
     def test_results_and_frozen_history_have_independent_evidence_gates(self) -> None:
         result = node_result("({empty:ui.sectionVisibility({}),receipts:ui.sectionVisibility({investment_results:{totals:{results:{outcomes:2}}}}),code:ui.sectionVisibility({investment_results:{totals:{code:{revisions:3}}}}),loop:ui.sectionVisibility({outcomes:{rounds:1}})})")
-        self.assertEqual(result['empty'], dict(attention=False, results=False, loop=False))
-        self.assertEqual(result['receipts'], dict(attention=False, results=True, loop=False))
-        self.assertEqual(result['code'], dict(attention=False, results=True, loop=False))
-        self.assertEqual(result['loop'], dict(attention=False, results=False, loop=True))
+        self.assertEqual(result['empty'], dict(results=False, loop=False))
+        self.assertEqual(result['receipts'], dict(results=True, loop=False))
+        self.assertEqual(result['code'], dict(results=True, loop=False))
+        self.assertEqual(result['loop'], dict(results=False, loop=True))
 
     def test_refresh_accepts_changing_gaps_and_rejects_inconsistent_outcome_counts(self) -> None:
         result = node_result("""(()=>{
@@ -194,7 +201,8 @@ class PresentationHelperTests(unittest.TestCase):
         self.assertEqual(result["none"], "")
 
     def test_recorded_results_render_catalog_investment_association_and_denominators(self) -> None:
-        for metric in ("economics_api_equivalent_usd", "economics_attention_hours", "outcome_verified_delivery", "economics_project_association",
+        self.assertNotIn('card("economics_attention_hours"', DASHBOARD)  # AT15: the attention-hours card is removed
+        for metric in ("economics_api_equivalent_usd", "outcome_verified_delivery", "economics_project_association",
                        "outcome_incomplete", "outcome_failed", "outcome_repaired", "outcome_unknown", "outcome_attempts",
                        "economics_code_changes", "economics_subscription_estimate"):
             self.assertIn(f'card("{metric}"', DASHBOARD)

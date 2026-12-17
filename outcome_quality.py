@@ -284,7 +284,8 @@ No scan, provider call, prompt body or source path is returned. The receipt
 range bounds elapsed/wait evidence; it is not a human-attention measurement.
 """
     now = now or dt.datetime.now(dt.timezone.utc)
-    legacy = _quality(_selected_items(_all_outcome_items(connection), project_id=project_id, days=days, now=now))
+    legacy = _quality(_selected_items(_all_outcome_items(connection), project_id=project_id, days=days, now=now),
+                      split=_request_split(connection, now))
     facts = performance_rows(connection, now)
     from_day = (now.astimezone(dt.timezone.utc).date() - dt.timedelta(days=days - 1)).isoformat() if days else None
     active = []
@@ -438,10 +439,12 @@ def _outcome_items(connection, by_outcome, native_owners, *, project_id=None, da
     return items
 
 
-def _quality(items):
+def _quality(items, split=None):
     grouped={}
+    members=defaultdict(list)
     for i in items:
         key=(i['outcome_kind'],i['workflow_identity'],i['model'],i['policy_revision'],i['environment'])
+        members[key].append(i)
         g=grouped.setdefault(key,{'outcome_kind':key[0],'workflow_identity':key[1],'model':key[2],'policy_revision':key[3], 'environment':key[4],
             'outcomes':0,'delivered':0,'human_accepted':0,'needs_changes':0,'unclassified_reviews':0,'feedback':None,'repairs':None,'human_interventions':None,'measurement_outcomes_observed':0,
             'tokens':None,'api_equivalent_cost_usd':None,'usage_outcomes_observed':0,'unpriced_tokens':None,'tool_calls':None,'tool_failures':None,'tool_outcomes_observed':0,'elapsed_seconds':0,'closed_waiting_seconds':None,'open_waits':0})
@@ -468,14 +471,73 @@ def _quality(items):
             g['origin_outcomes_observed']=g.get('origin_outcomes_observed',0)+1
         g['usage_outcomes_observed']+=int(i['api_equivalent_cost_usd'] is not None)
         g['tool_outcomes_observed']+=int(i['tool_calls'] is not None)
-    for g in grouped.values():
+    for key, g in grouped.items():
         # One parent intent fanned out across several outcomes of a group is still one human intent.
         intents=g.pop('_human_intents',None)
         g['authenticated_human_intents']=len(intents) if intents is not None else None
         g.setdefault('interventions_by_origin',None)
         g.setdefault('origin_outcomes_observed',0)
-    return {'status':'current' if items else 'not-observed','groups':list(grouped.values()),'outcomes':[{k:v for k,v in i.items() if not k.startswith('_')} for i in items[-100:]],'outcomes_total':len(items),
+        if split is not None:
+            g['requests']=_request_counts(members[key], split)
+    view={'status':'current' if items else 'not-observed','groups':list(grouped.values()),'outcomes':[{k:v for k,v in i.items() if not k.startswith('_')} for i in items[-100:]],'outcomes_total':len(items),
         'basis':'Whole outcomes by last receipt; groups match work kind, workflow, actual model and policy revision. Cost includes only exclusive fully observed session joins; missing/shared attribution is unknown. Waiting counts closed recorded intervals only. Receipt span is elapsed time, not human attention.'}
+    if split is not None:
+        view['request_split_basis']=REQUEST_SPLIT_BASIS
+    return view
+
+
+# AT15: OA outcomes split by recorded request (AT02 lineage), with the workflow kind OA declared. Never inferred.
+REQUEST_SPLIT_BASIS = ('requests: each outcome by AT02 request lineage at the read\'s as_of. with_request: it belongs to a recorded '
+                       'original request; without_request: it reaches none, which is never read as automated, scheduled or manual. '
+                       'by_workflow_kind is the workflow_kind OA declared on the outcome\'s receipts (one value), multiple, or not_declared. '
+                       'unresolved: the outcome id is held by more than one producer or has no receipt at as_of.')
+
+
+def _request_split(connection, as_of):
+    """AT15: outcome id -> (with_request or without_request, declared workflow kind) from this read's AT02 lineage at ``as_of``.
+
+    Memoized per cutoff over the shared receipt pass, so it adds no store query. An outcome id that several producers hold is left
+    out (unresolved): the outcome items merge producers by id, and the split never picks one.
+    """
+    def build():
+        found, decided = lineage(connection, as_of)
+        owners = defaultdict(list)
+        for key in found:
+            owners[key[1]].append(key)
+        split = {}
+        for oid, keys in owners.items():
+            if len(keys) != 1:
+                continue
+            kinds = found[keys[0]]['workflow_kinds']
+            kind = next(iter(kinds)) if len(kinds) == 1 else WORKFLOW_MULTIPLE if kinds else 'not_declared'
+            split[oid] = ('with_request' if decided.get(keys[0], (None, None))[0] is not None else 'without_request', kind)
+        return split
+    return read_memo(connection, ('request_split', as_of), build)
+
+
+def _request_counts(items, split):
+    """The AT15 request split of ``items``: totals and declared workflow kinds with and without a recorded request."""
+    counts = {'with_request': Counter(), 'without_request': Counter()}
+    unresolved = 0
+    for item in items:
+        entry = split.get(item['outcome_id'])
+        if entry is None:
+            unresolved += 1
+        else:
+            counts[entry[0]][entry[1]] += 1
+    return {**{bucket: {'total': sum(counter.values()), 'by_workflow_kind': dict(sorted(counter.items()))}
+               for bucket, counter in counts.items()}, 'unresolved': unresolved}
+
+
+def _origin_sum(items):
+    """The items' existing interventions_by_origin summed: operator commands by sender. Null when no item measured commands."""
+    measured = [i['interventions_by_origin'] for i in items if i.get('interventions_by_origin') is not None]
+    if not measured:
+        return None
+    total = Counter()
+    for by_origin in measured:
+        total.update(by_origin)
+    return dict(sorted(total.items()))
 
 
 # --------------------------------------------------------------------------- OA-USAGE-002
@@ -985,7 +1047,7 @@ def _metrics(cells, totals=None):
     return value
 
 
-def _measures(items, active_items=None):
+def _measures(items, active_items=None, split=None):
     known = lambda key: [i[key] for i in items if i.get(key) is not None]
     total = lambda key: sum(known(key)) if known(key) else None
     delivered = sum(bool(i['delivered']) for i in items)
@@ -1004,7 +1066,9 @@ def _measures(items, active_items=None):
         'acceptance_rate': round(accepted / reviewed, 4) if reviewed else None,
         'acceptance_denominator': 'outcomes with an explicit review verdict',
         'attempts': total('attempts'), 'repairs': total('repairs'), 'human_interventions': total('human_interventions'),
+        'interventions_by_origin': _origin_sum(items),
         'measurement_outcomes_observed': sum(i['human_interventions'] is not None for i in items),
+        **({'requests': _request_counts(items, split)} if split is not None else {}),
         'run_wait_seconds': total('closed_waiting_seconds'), 'open_waits': sum(i['open_waits'] or 0 for i in items),
         'cost_cohort': {'outcomes': len(items), 'attributed': len(attributed), 'tokens': tokens if attributed else None,
                         'tokens_per_delivered': round(tokens / delivered, 1) if complete else None,
@@ -1051,7 +1115,7 @@ def accounting_view(connection, *, reporting=None, days=None, now=None, registry
     import portfolio
     now = now or dt.datetime.now(dt.timezone.utc)
     base = {'status': 'unavailable', 'run_usage': {}, 'previous_period': None, 'metrics': dict(ACCOUNTING_METRICS), 'groups': [], 'shared': None, 'totals': None, 'repositories': [], 'sessions': [], 'sessions_total': 0, 'outcomes': [], 'outcomes_total': 0,
-            'share_denominators': dict(SHARE_DENOMINATORS), 'basis': ACCOUNTING_BASIS, 'coverage_gaps': []}
+            'share_denominators': dict(SHARE_DENOMINATORS), 'basis': ACCOUNTING_BASIS, 'coverage_gaps': [], 'request_split_basis': REQUEST_SPLIT_BASIS}
     if not portfolio._table_exists(connection, 'portfolio_daily') or portfolio.period_bounds(days, now) is None:
         return {**base, 'detail_code': 'store_schema_before_portfolio' if portfolio.period_bounds(days, now) else 'unsupported_window'}
     reporting = _reporting(reporting)
@@ -1091,6 +1155,7 @@ def accounting_view(connection, *, reporting=None, days=None, now=None, registry
     # Fresh copies: this view adds fields to each item, and the read shares the items themselves.
     performance_as_of = performance_as_of or now
     active_facts = performance_rows(connection, performance_as_of)
+    split = _request_split(connection, performance_as_of)
     receipt_rows = _receipts(connection)[0]
     items = [dict(item, performance=active_facts.get(item['outcome_id'])) for item in _all_outcome_items(connection)]
     facts = _run_facts(connection)
@@ -1146,7 +1211,7 @@ def accounting_view(connection, *, reporting=None, days=None, now=None, registry
             return None
         active_members = members if active_members is None else active_members
         return _measures([i for i in members if in_period(i['last_at'][:10], period)],
-                         [i for i in active_members if i['performance'] and in_period(i['performance']['date'], period)])
+                         [i for i in active_members if i['performance'] and in_period(i['performance']['date'], period)], split)
 
     def timed(intervals, period):
         selected_intervals = [i for i in intervals if in_period(i.get('day'), period)]
@@ -1170,7 +1235,7 @@ def accounting_view(connection, *, reporting=None, days=None, now=None, registry
         recorded = attention_by_owner.get(('group', key), [])
         groups.append({'key': key, 'period': _metrics(mine(period_cells), totals['period']), 'lifetime': _metrics(mine(lifetime_cells), totals['lifetime']),
                        'previous': _metrics(mine(previous_cells), totals['previous']) if previous_cells is not None else None,
-                       'outcomes': _measures(members, active_members),
+                       'outcomes': _measures(members, active_members, split),
                        'outcomes_period': period_measures(members, bounds, active_members),
                        'outcomes_previous': period_measures(members, previous_bounds, active_members),
                        'attention': timed(recorded, bounds), 'attention_previous': timed(recorded, previous_bounds),
@@ -2861,13 +2926,17 @@ def workflow_comparison_view(connection, parsed):
 
 
 # --------------------------------------------------------------------------- AT04 human involvement and rework
-INVOLVEMENT_VERSION = 1
+# Version 2 (AT15): the authenticated intervention counts and the confirmed timer attention are retired from the restricted
+# read (RETIRED_REASON); commands.by_origin stays as operator commands by sender. Observed timing is unchanged.
+INVOLVEMENT_VERSION = 2
 INVOLVEMENT_DEFINITION = 'docs/ATTENTION_ECONOMICS.md#human-involvement-and-rework-2026-12-16-at04'
 INVOLVEMENT_METRICS = {
     'interventions': 'feedback_human_interventions',
     'attention': 'feedback_confirmed_request_attention',
     'observed': 'feedback_request_observed_timing',
 }
+INVOLVEMENT_METRIC_VERSIONS = {'feedback_human_interventions': 2, 'feedback_confirmed_request_attention': 2,
+                               'feedback_request_observed_timing': 1}
 INTERVENTION_CATEGORIES = ('correction', 'repeated-explanation', 'manual-transfer', 'intervention', 'stop', 'resume')
 INTERVENTION_UNKNOWN = ('no_category', 'declared_unknown', 'conflicting_category')
 # Only the operator's authenticated command or the owning coordinator may attest that a stopped interval belongs to a request.
@@ -3120,7 +3189,7 @@ def involvement_view(connection, parsed, *, attention=None):
     confirmed = totals['requests_with_confirmed_attention']
     return {
         'status': 'observed', 'version': INVOLVEMENT_VERSION, 'definition': INVOLVEMENT_DEFINITION,
-        'metric_ids': dict(INVOLVEMENT_METRICS), 'metric_versions': {metric: 1 for metric in INVOLVEMENT_METRICS.values()},
+        'metric_ids': dict(INVOLVEMENT_METRICS), 'metric_versions': dict(INVOLVEMENT_METRIC_VERSIONS),
         'population': population, 'eligible': len(eligible), 'excluded': sum(excluded.values()), 'excluded_by_reason': dict(sorted(excluded.items())),
         'requests_digest': _digest(f'{request[0]}\x1f{request[1]}' for request, _keys, _anchor in eligible),
         'interventions': {
@@ -3168,9 +3237,12 @@ def involvement_view(connection, parsed, *, attention=None):
 
 
 # --------------------------------------------------------------------------- AT05 result evidence
-RESULT_EVIDENCE_VERSION = 1
+# Version 2 (AT15): the accepted, needs-changes and benefit stages, the verdicts, corrections and feedback counts are retired from
+# the restricted read (RETIRED_REASON); produced, delivered, verified and used are unchanged.
+RESULT_EVIDENCE_VERSION = 2
 RESULT_EVIDENCE_DEFINITION = 'docs/OUTCOME_ADAPTER.md#result-evidence-2026-12-16-at05'
 RESULT_EVIDENCE_METRICS = {'stages': 'feedback_result_stages', 'verdicts': 'feedback_result_verdicts'}
+RESULT_EVIDENCE_METRIC_VERSIONS = {'feedback_result_stages': 2, 'feedback_result_verdicts': 2}
 RESULT_EVIDENCE_KINDS = frozenset({'result.produced', 'check.result', 'publication.result', 'review.recorded', 'feedback.recorded'})
 RESULT_FACTS = ('produced', 'delivered', 'verified', 'used', 'accepted', 'needs_changes', 'benefit')
 # Every state a fact can take, and the ones that are evidence (the rest are unknown for coverage).
@@ -3475,7 +3547,7 @@ def result_evidence_view(connection, parsed, *, performance=None):
     support = {field: evidence.get(field, 0) for field in ('result_version', 'observed_use', 'use_id', 'benefit')}
     return {
         'status': 'observed', 'version': RESULT_EVIDENCE_VERSION, 'definition': RESULT_EVIDENCE_DEFINITION,
-        'metric_ids': dict(RESULT_EVIDENCE_METRICS), 'metric_versions': {metric: 1 for metric in RESULT_EVIDENCE_METRICS.values()},
+        'metric_ids': dict(RESULT_EVIDENCE_METRICS), 'metric_versions': dict(RESULT_EVIDENCE_METRIC_VERSIONS),
         'basis': RESULT_EVIDENCE_BASIS, 'funnel_inferred': False,
         'population': population, 'eligible': count, 'excluded': sum(excluded.values()), 'excluded_by_reason': dict(sorted(excluded.items())),
         'requests_digest': _digest(f'{row["producer"]}\x1f{row["request_id"]}' for row in rows),
@@ -3520,6 +3592,9 @@ def result_evidence_view(connection, parsed, *, performance=None):
 DOWNSTREAM_USE_VERSION = 1
 DOWNSTREAM_USE_DEFINITION = 'docs/ATTENTION_ECONOMICS.md#cross-project-enablement-2026-12-16-at06'
 DOWNSTREAM_USE_METRICS = {'links': 'feedback_cross_project_links', 'acquisition': 'feedback_cross_project_acquisition'}
+# feedback_cross_project_links version 2 (AT15): link benefit (an authenticated benefit statement) is retired from the restricted
+# read (RETIRED_REASON). The section version and the acquisition metric are unchanged.
+DOWNSTREAM_USE_METRIC_VERSIONS = {'feedback_cross_project_links': 2, 'feedback_cross_project_acquisition': 1}
 LINK_STATES = ('verified', 'possible', 'rejected')
 # A link takes the first reason that applies, tested in this order (receiving side, then upstream, then version, use and delivery).
 LINK_REJECTED = ('self_link', 'downstream_failed', 'declared_not_used', 'unsupported_attribution', 'same_project', 'upstream_failed',
@@ -3943,7 +4018,7 @@ def downstream_use_view(connection, parsed, *, managed=None, portfolio=None):
                     'by_project': [], 'reconciliation': None, 'spans': None})
     return {
         'status': 'observed', 'version': DOWNSTREAM_USE_VERSION, 'definition': DOWNSTREAM_USE_DEFINITION,
-        'metric_ids': dict(DOWNSTREAM_USE_METRICS), 'metric_versions': {metric: 1 for metric in DOWNSTREAM_USE_METRICS.values()},
+        'metric_ids': dict(DOWNSTREAM_USE_METRICS), 'metric_versions': dict(DOWNSTREAM_USE_METRIC_VERSIONS),
         'basis': DOWNSTREAM_USE_BASIS, 'transitive_value_inferred': False,
         'population': population, 'eligible': len(eligible), 'excluded': sum(excluded.values()),
         'excluded_by_reason': dict(sorted(excluded.items())),
@@ -3994,9 +4069,11 @@ MATCHED_COMPARISON_VERSION = 1
 MATCHED_COMPARISON_DEFINITION = 'docs/ATTENTION_ECONOMICS.md#matched-period-comparison-2026-12-16-at07'
 MATCHED_COMPARISON_METRICS = {'comparison': 'feedback_matched_comparison', 'tokens': 'feedback_matched_token_efficiency'}
 # feedback_matched_comparison version 2 (AT12): its delivery values follow COMPARISON_RULES version 3. Version 3 (AT16): a
-# request with no outcome first seen by its horizon is excluded as no_outcome_by_horizon (COMPARISON_RULES version 4). The
+# request with no outcome first seen by its horizon is excluded as no_outcome_by_horizon (COMPARISON_RULES version 4). Version 4
+# (AT15): the accepted, needs_changes, review_coverage, attention_coverage, manual_touches, corrections and rework metrics and the
+# review gate are retired from the restricted read (RETIRED_REASON); repairs replaces rework. The rules stay at version 4. The
 # request shape (MATCHED_COMPARISON_VERSION) and the token efficiency metric are unchanged.
-MATCHED_COMPARISON_METRIC_VERSIONS = {'feedback_matched_comparison': 3, 'feedback_matched_token_efficiency': 1}
+MATCHED_COMPARISON_METRIC_VERSIONS = {'feedback_matched_comparison': 4, 'feedback_matched_token_efficiency': 1}
 COMPARISON_FIELDS = frozenset({'version', 'change_at', 'changed_dimension', 'before', 'after', 'dates', 'horizon_hours'})
 COMPARISON_DEFAULT_DATES = 28
 COMPARISON_MAX_DATES = 91
@@ -4993,6 +5070,14 @@ FINDINGS_CAUSES = {
 COMPARISON_ADVERSE = {'verified_results': 'lower', 'verified_given_evidence': 'lower', 'accepted': 'lower', 'known_use': 'lower',
                       'downstream_use': 'lower', 'rework': 'higher', 'repairs': 'higher', 'corrections': 'higher',
                       'needs_changes': 'higher', 'manual_touches': 'higher'}
+# AT15: the matched-comparison metrics and the gate whose values can come only from the operator's input (a review verdict, an authenticated
+# command or correction, the attention timer) are retired from the restricted read, and no finding is derived from them.
+COMPARISON_RETIRED_METRICS = ('accepted', 'needs_changes', 'review_coverage', 'attention_coverage', 'manual_touches', 'corrections',
+                              'rework')
+COMPARISON_RETIRED_GATES = ('review',)
+FINDINGS_RETIRED_CAUSES = frozenset({'human_feedback/delivered_unanswered',
+                                     *(f'comparison/{name}_regression' for name in COMPARISON_RETIRED_METRICS if name in COMPARISON_ADVERSE),
+                                     *(f'measurement/{gate}_coverage_changed' for gate in COMPARISON_RETIRED_GATES)})
 COMPARISON_BOUNDARY = {'verified_results': 'delivery', 'verified_given_evidence': 'delivery', 'accepted': 'human_feedback',
                        'known_use': 'verified_use', 'downstream_use': 'verified_use', 'rework': 'human_feedback', 'repairs': 'delivery',
                        'corrections': 'human_feedback', 'needs_changes': 'human_feedback', 'manual_touches': 'human_feedback',
@@ -5395,6 +5480,8 @@ def findings_view(connection, raw, *, view, parsed, starts, sources, read_error=
     scopes = {}
 
     def add(reason, count, denominator, *, items=None, extra=None, scope=None, population=None, affected_scope=None):
+        if reason in FINDINGS_RETIRED_CAUSES:
+            return  # AT15: evidence that only the operator's input can supply is never a finding
         causes[reason] = {'count': count, 'denominator': denominator, 'items': items or [], 'extra': extra or {}, 'scope': scope or {}}
         denominators[reason] = denominator
         if population is not None:
@@ -5489,6 +5576,8 @@ def findings_view(connection, raw, *, view, parsed, starts, sources, read_error=
     elif comparison.get('status') in ('comparable', 'descriptive'):
         gates = Counter()
         for name, metric in comparison['metrics'].items():
+            if name in COMPARISON_RETIRED_METRICS:
+                continue  # AT15: a retired metric is neither a regression nor withheld by a gate
             for reason in metric['withheld_reasons']:
                 if reason.startswith('coverage_changed:'):
                     gates[reason.split(':', 1)[1]] += 1
@@ -5704,6 +5793,8 @@ def _recovery_result(check, why, current, denominators, inputs, parsed, *, healt
                 'detail': {'check': check['definitions'], 'reader': _findings_definitions()}, 'next_step': FINDINGS_NEXT_STEP}
     if check['timezone'] != parsed['timezone'] or check['filters'] != parsed['filters']:
         return {**base, 'status': 'incompatible', 'reason': 'scope_changed', 'next_step': FINDINGS_NEXT_STEP}
+    if reason in FINDINGS_RETIRED_CAUSES:
+        return {**base, 'status': 'incompatible', 'reason': 'cause_retired', 'next_step': FINDINGS_NEXT_STEP}
     if reason.startswith(('comparison/', 'measurement/')) or reason not in FINDINGS_CAUSES:
         return {**base, 'status': 'not_demonstrated', 'reason': 'no_recovery_rule_for_cause'}
     if current is None:
@@ -5794,3 +5885,253 @@ def _recovery_result(check, why, current, denominators, inputs, parsed, *, healt
                 'scope_shortfall': short[:FINDINGS_RULES['group_rows']], 'scope_shortfall_omitted': max(0, len(short) - FINDINGS_RULES['group_rows'])}
     return {**base, 'status': 'recovered', 'reason': 'cause_absent_with_equivalent_coverage', 'denominator': observed,
             'required_denominator': required, 'generation_run_id': run_id, 'window_start_at': _feedback_iso(parsed['start_at'])}
+
+
+# --------------------------------------------------------------------------- AT15 retired manual-input measures
+# A measure whose value can come only from the operator's input is retired from every restricted read: a review verdict or acceptance basis
+# (review.recorded), a benefit statement, a human-authenticated command or receipt (only OA's Telegram bridge records one), the
+# attention timer, or an operator classification (investment_class) or user-entered scenario value. human_interventions retires
+# with them: it calls every command human. The computations behind them are unchanged (public datasets keep their bytes and the
+# timer, economics ledger and receipts stay); at the consumer boundary each retired field keeps its key, reads null, and each read
+# lists its retired fields once under 'retired' with the reason, the date and the passive replacement.
+RETIRED_REASON = 'retired_manual_input'
+RETIRED_ON = '2026-12-17'
+RETIRED_SOURCES = {
+    'review_verdict': 'a review verdict or acceptance basis (review.recorded, feedback.recorded)',
+    'benefit_statement': 'a benefit statement',
+    'authenticated_command': 'a human-authenticated command or receipt; only OA\'s Telegram bridge records one',
+    'attention_timer': 'the attention timer',
+    'operator_classification': 'an operator classification (investment_class) or a user-entered scenario value',
+    'every_command_as_human': 'every recorded command counted as human, whoever sent it',
+}
+RETIRED_REPLACEMENTS = {
+    'interaction': 'the AT14 interaction section (consumer scope interaction; economics.weekly_account.interaction)',
+    'interventions_by_origin': 'interventions_by_origin: operator commands by sender, as the producer declared it',
+    'repairs': 'repairs: recorded repair_of links',
+}
+
+
+def retired_entry(field, paths, sources, replacement):
+    """One 'retired' list entry: the field, where it was, why, when and what replaces it."""
+    return {'field': field, 'paths': list(paths), 'sources': list(sources), 'reason': RETIRED_REASON, 'date': RETIRED_ON,
+            'replacement': replacement}
+
+
+def _rule(field, paths, sources, replacement, when=None):
+    assert set(sources) <= set(RETIRED_SOURCES) and replacement in RETIRED_REPLACEMENTS
+    return field, tuple(paths), tuple(sources), replacement, when
+
+
+_REVIEW, _BENEFIT, _AUTH, _TIMER, _CLASS, _EVERY = (
+    ('review_verdict',), ('benefit_statement',), ('authenticated_command',), ('attention_timer',), ('operator_classification',),
+    ('every_command_as_human',))
+_ITEM_RULES = lambda prefix, kept=(): tuple(rule for rule in (  # quality and accounting outcome rows, and accounting run usage
+    _rule('verdict', [f'{prefix}.verdict'], _REVIEW, 'interaction'),
+    _rule('acceptance_basis', [f'{prefix}.acceptance_basis'], _REVIEW, 'interaction'),
+    _rule('feedback_count', [f'{prefix}.feedback_count'], _REVIEW, 'interaction'),
+    _rule('human_interventions', [f'{prefix}.human_interventions'], _EVERY, 'interventions_by_origin'),
+    _rule('authenticated_human_intents', [f'{prefix}.authenticated_human_intents'], _AUTH, 'interventions_by_origin'),
+) if rule[0] not in kept)
+
+
+def _merge_rules(*groups):
+    """Rules naming one field are merged into one entry: each read lists a retired field once."""
+    merged = {}
+    for field, paths, sources, replacement, when in (rule for group in groups for rule in group):
+        if field in merged:
+            old = merged[field]
+            assert old[3] == replacement and old[4] is when, field
+            merged[field] = (field, old[1] + paths, tuple(dict.fromkeys(old[2] + sources)), replacement, when)
+        else:
+            merged[field] = (field, paths, sources, replacement, when)
+    return tuple(merged.values())
+
+
+RETIRED_TOP = (_rule('attention', ['attention'], _TIMER, 'interaction'),)
+RETIRED_QUALITY = _merge_rules((
+    _rule('human_accepted', ['groups[*].human_accepted'], _REVIEW, 'interaction'),
+    _rule('needs_changes', ['groups[*].needs_changes'], _REVIEW, 'repairs'),
+    _rule('unclassified_reviews', ['groups[*].unclassified_reviews'], _REVIEW, 'interaction'),
+    _rule('feedback', ['groups[*].feedback'], _REVIEW, 'interaction'),
+    _rule('human_interventions', ['groups[*].human_interventions'], _EVERY, 'interventions_by_origin'),
+    _rule('authenticated_human_intents', ['groups[*].authenticated_human_intents'], _AUTH, 'interventions_by_origin'),
+), _ITEM_RULES('outcomes[*]'))
+_MEASURE_BLOCKS = ('totals.outcomes.period', 'totals.outcomes.previous', 'totals.outcomes.lifetime', 'groups[*].outcomes',
+                   'groups[*].outcomes_period', 'groups[*].outcomes_previous', 'shared.outcomes_period', 'shared.outcomes_previous',
+                   'shared.outcomes_lifetime')
+RETIRED_ACCOUNTING = _merge_rules(
+    tuple(_rule(field, [f'{block}.{field}' for block in _MEASURE_BLOCKS], sources, replacement) for field, sources, replacement in (
+        ('human_accepted', _REVIEW, 'interaction'), ('reviewed', _REVIEW, 'interaction'), ('needs_changes', _REVIEW, 'repairs'),
+        ('delivered_unreviewed', _REVIEW, 'interaction'), ('acceptance_rate', _REVIEW, 'interaction'),
+        ('human_interventions', _EVERY, 'interventions_by_origin'))),
+    (_rule('attention', ['totals.attention', 'groups[*].attention', 'shared.attention'], _TIMER, 'interaction'),
+     _rule('attention_previous', ['groups[*].attention_previous', 'shared.attention_previous'], _TIMER, 'interaction'),
+     _rule('attention_lifetime', ['groups[*].attention_lifetime', 'shared.attention_lifetime'], _TIMER, 'interaction')),
+    # Stopped and reported, not retired: run_usage.*.verdict is pinned by the OA-USAGE-003 Usage-input contract test
+    # (tests/test_usage_insight_inputs.py), which is outside this feature's impact map; the spec stops on a contract OA checks.
+    _ITEM_RULES('run_usage.*', kept=('verdict',)), _ITEM_RULES('outcomes[*]'))
+_ECONOMICS_BLOCKS = ('report.totals', 'report.previous', 'report.shared', 'report.shared.previous', 'report.projects[*]',
+                     'report.projects[*].previous', 'projects[*]')
+_ECONOMICS_CHANGES = ('report.change', 'report.shared.change', 'report.projects[*].change')
+_CONTEXTS = ('context.contexts.*', 'context.previous.contexts.*', 'current_context.*')
+
+
+def _goal_on_acceptance(assessment):
+    return assessment.get('metric') == 'human_accepted'
+
+
+RETIRED_ECONOMICS = _merge_rules(
+    tuple(_rule(field, [f'{block}.{field}' for block in _ECONOMICS_BLOCKS], _TIMER, 'interaction')
+          for field in ('recorded_attention_seconds', 'recorded_attention_hours', 'mode_seconds')),
+    tuple(_rule(field, [f'{block}.results.{field}' for block in _ECONOMICS_BLOCKS], sources, replacement) for field, sources, replacement in (
+        ('reviewed', _REVIEW, 'interaction'), ('human_accepted', _REVIEW, 'interaction'), ('needs_changes', _REVIEW, 'repairs'),
+        ('delivered_unreviewed', _REVIEW, 'interaction'), ('human_interventions', _EVERY, 'interventions_by_origin'))),
+    (_rule('human_accepted', [f'{block}.{part}.human_accepted' for block in _ECONOMICS_CHANGES
+                              for part in ('values', 'observed_values', 'reasons')] + ['report.trend[*].human_accepted'],
+           _REVIEW, 'interaction'),
+     _rule('recorded_attention_hours', [f'{block}.{part}.recorded_attention_hours' for block in _ECONOMICS_CHANGES
+                                        for part in ('values', 'observed_values', 'reasons')], _TIMER, 'interaction'),
+     _rule('attention_hours', ['report.trend[*].attention_hours'], _TIMER, 'interaction'),
+     _rule('coverage.attention', ['report.coverage.attention'], _TIMER, 'interaction'),
+     _rule('investment_class', [f'{block}.investment_class' for block in _CONTEXTS], _CLASS, 'interaction')),
+    # A goal on human acceptance reads its observed value and verdict from review verdicts.
+    (_rule('goal_assessment.observed', [f'{block}.goal_assessment.observed' for block in _CONTEXTS], _REVIEW, 'interaction',
+           when=_goal_on_acceptance),
+     _rule('goal_assessment.met', [f'{block}.goal_assessment.met' for block in _CONTEXTS], _REVIEW, 'interaction',
+           when=_goal_on_acceptance)))
+_FEATURES = 'milestones[*].features[*]'
+RETIRED_FEATURE_HISTORY = _merge_rules((
+    _rule('review_verdict', [f'{_FEATURES}.attempts[*].review_verdict', f'{_FEATURES}.result.review_verdict'], _REVIEW, 'interaction'),
+    _rule('acceptance_basis', [f'{_FEATURES}.attempts[*].acceptance_basis', f'{_FEATURES}.result.acceptance_basis'], _REVIEW,
+          'interaction'),
+    _rule('acceptance', [f'{_FEATURES}.result.acceptance'], _REVIEW, 'interaction'),
+    _rule('authenticated_human_intents', [f'{_FEATURES}.attempts[*].authenticated_human_intents'], _AUTH, 'interventions_by_origin'),
+))
+RETIRED_EXPERIMENT = (
+    _rule('verdicts', ['measures.*.verdicts'], _REVIEW, 'interaction'),
+    _rule('verdict_basis', ['measures.*.verdict_basis'], _REVIEW, 'interaction'),
+)
+
+
+def _manual_origin(row):
+    return row.get('origin') == 'manual'
+
+
+RETIRED_REQUEST_LINEAGE = (
+    _rule('reviews', ['identities.reviews'], _REVIEW, 'interaction'),
+    _rule('benefit', ['optional_evidence.receipts_with.benefit'], _BENEFIT, 'interaction'),
+    _rule('stopped_interval_id', ['optional_evidence.receipts_with.stopped_interval_id'], _TIMER, 'interaction'),
+    # A manual origin needs a human-authenticated command; automation, scheduled-promotion and unknown stay.
+    _rule('manual', ['origin.by_origin.manual'], _AUTH, 'interventions_by_origin'),
+    _rule('origin', ['detail[*].origin'], _AUTH, 'interventions_by_origin', when=_manual_origin),
+)
+RETIRED_INVOLVEMENT = (
+    _rule('interventions', [f'interventions.{key}' for key in (
+        'numerator', 'per_measured_request', 'requests_with_interventions', 'requests_measured_zero', 'interventions_in_multiple_requests',
+        'categories_on_request_intent', 'categories_without_authenticated_owner', 'unknown_reason')] + ['detail[*].interventions'],
+        _AUTH, 'interventions_by_origin'),
+    _rule('by_category', ['interventions.by_category', 'detail[*].by_category'], _AUTH, 'interventions_by_origin'),
+    _rule('unknown_by_reason', ['interventions.unknown_by_reason'], _AUTH, 'interventions_by_origin'),
+    _rule('attention', ['attention'], _TIMER, 'interaction'),
+    _rule('confirmed_attention_seconds', ['detail[*].confirmed_attention_seconds'], _TIMER, 'interaction'),
+    _rule('confirmed_intervals', ['detail[*].confirmed_intervals'], _TIMER, 'interaction'),
+)
+RETIRED_RESULT_EVIDENCE = (
+    _rule('accepted', ['facts.accepted', 'totals.accepted', 'detail[*].accepted'], _REVIEW, 'interaction'),
+    _rule('needs_changes', ['facts.needs_changes', 'totals.needs_changes', 'detail[*].needs_changes'], _REVIEW, 'repairs'),
+    _rule('benefit', ['facts.benefit', 'producer_support.receipts_with.benefit', 'producer_support.status.benefit', 'detail[*].benefit'],
+          _BENEFIT, 'interaction'),
+    _rule('explicit_benefit', ['totals.explicit_benefit'], _BENEFIT, 'interaction'),
+    _rule('reviewed', ['totals.reviewed'], _REVIEW, 'interaction'),
+    _rule('unanswered', ['totals.unanswered'], _REVIEW, 'interaction'),
+    _rule('delivered_unanswered', ['totals.delivered_unanswered'], _REVIEW, 'interaction'),
+    _rule('feedback', ['totals.feedback', 'detail[*].feedback'], _REVIEW, 'interaction'),
+    _rule('corrections', ['totals.corrections', 'detail[*].corrections'], _AUTH, 'repairs'),
+    _rule('corrections_in_multiple_requests', ['totals.corrections_in_multiple_requests'], _AUTH, 'repairs'),
+    _rule('verdicts', ['verdicts'], _REVIEW, 'interaction'),
+    _rule('verdict_history', ['detail[*].verdict_history', 'detail[*].verdict_history_omitted'], _REVIEW, 'interaction'),
+    _rule('project_scope', ['project_scope.reviews', 'project_scope.feedback', 'project_scope.authenticated_verdicts'], _REVIEW,
+          'interaction'),
+)
+RETIRED_DOWNSTREAM_USE = (
+    _rule('attested_benefit', ['totals.attested_benefit', 'enablement.attested_benefit'], _BENEFIT, 'interaction'),
+    _rule('benefit', ['benefit', 'detail[*].benefit'], _BENEFIT, 'interaction'),
+)
+_COMPARISON_SOURCES = {'accepted': (_REVIEW, 'interaction'), 'needs_changes': (_REVIEW, 'repairs'),
+                       'review_coverage': (_REVIEW, 'interaction'), 'attention_coverage': (_TIMER, 'interaction'),
+                       'manual_touches': (_AUTH, 'interventions_by_origin'), 'corrections': (_AUTH, 'repairs'),
+                       'rework': (_REVIEW + _AUTH, 'repairs')}
+RETIRED_MATCHED_COMPARISON = _merge_rules(
+    tuple(_rule(name, [f'metrics.{name}', f'strata[*].metrics.{name}'], *_COMPARISON_SOURCES[name]) for name in COMPARISON_RETIRED_METRICS),
+    (_rule('rework', ['detail[*].rework'], _REVIEW + _AUTH, 'repairs'),
+     _rule('touches', ['detail[*].touches'], _AUTH, 'interventions_by_origin'),
+     _rule('review_gate', [f'coverage.changes_pp.{gate}' for gate in COMPARISON_RETIRED_GATES], _REVIEW, 'interaction'),
+     _rule('unreviewed', ['coverage.missing.*.unreviewed'], _REVIEW, 'interaction'),
+     _rule('attention_unknown', ['coverage.missing.*.attention_unknown'], _TIMER, 'interaction'),
+     _rule('attention_ledger', ['coverage.attention_ledger'], _TIMER, 'interaction'),
+     _rule('attention', ['attention'], _TIMER, 'interaction')))
+# A retired cause is never returned as a finding, so it has no path; its sources and replacement follow its metric or gate.
+RETIRED_FINDINGS = tuple(_rule(f'c1:{cause}', [], *(_COMPARISON_SOURCES[cause.split('/', 1)[1].rsplit('_regression', 1)[0]]
+                                                    if cause.startswith('comparison/') else (_REVIEW, 'interaction')))
+                         for cause in sorted(FINDINGS_RETIRED_CAUSES))
+RETIRED_FEEDBACK_SECTIONS = (('request_lineage', RETIRED_REQUEST_LINEAGE), ('involvement', RETIRED_INVOLVEMENT),
+                             ('result_evidence', RETIRED_RESULT_EVIDENCE), ('downstream_use', RETIRED_DOWNSTREAM_USE),
+                             ('matched_comparison', RETIRED_MATCHED_COMPARISON))
+
+
+def _retire_path(node, parts, when):
+    """Null the field at ``parts`` under ``node`` wherever it exists: '[*]' is every list item, '*' every mapping value."""
+    if not parts:
+        return
+    head, rest = parts[0], parts[1:]
+    if head == '[*]':
+        for item in node if isinstance(node, list) else ():
+            _retire_path(item, rest, when)
+        return
+    if not isinstance(node, dict):
+        return
+    for key in (list(node) if head == '*' else [head] if head in node else []):
+        if rest:
+            _retire_path(node[key], rest, when)
+        elif when is None or when(node):
+            node[key] = None
+
+
+def _split_path(path):
+    return [part for piece in path.split('.') for part in (['[*]'] if piece == '[*]' else
+            [piece[:-3], '[*]'] if piece.endswith('[*]') else [piece])]
+
+
+def retire(section, rules):
+    """Retire ``rules`` in one read in place: every key is kept and reads null; the read lists its retired fields once."""
+    if not isinstance(section, dict):
+        return section
+    for _field, paths, _sources, _replacement, when in rules:
+        for path in paths:
+            _retire_path(section, _split_path(path), when)
+    section['retired'] = [retired_entry(field, paths, sources, replacement) for field, paths, sources, replacement, _when in rules]
+    return section
+
+
+def retire_manual_input(view):
+    """AT15: the restricted read boundary. Call once on the assembled consumer view, after every block is computed.
+
+    Only restricted reads pass here; the computations they share with public output are not touched. The weekly account retires
+    its own fields (economics.weekly_account revision 2), and findings never derive a cause from a retired measure.
+    """
+    if not isinstance(view, dict):
+        return view
+    retire(view, RETIRED_TOP)
+    for key, rules in (('quality', RETIRED_QUALITY), ('accounting', RETIRED_ACCOUNTING), ('feature_history', RETIRED_FEATURE_HISTORY),
+                       ('experiment', RETIRED_EXPERIMENT)):
+        retire(view.get(key), rules)
+    economics = view.get('economics')
+    if isinstance(economics, dict):
+        retire(economics, RETIRED_ECONOMICS)
+        retire(economics.get('workspace'), RETIRED_ACCOUNTING)
+    feedback = view.get('feedback')
+    if isinstance(feedback, dict):
+        for key, rules in RETIRED_FEEDBACK_SECTIONS:
+            retire(feedback.get(key), rules)
+        retire(feedback.get('findings'), RETIRED_FINDINGS)
+    return view
