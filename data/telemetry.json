@@ -726,7 +726,7 @@
     "sources_available": 3,
     "sources_enabled": 5
   },
-  "generated_at": "2026-12-18T20:00:05+00:00",
+  "generated_at": "2026-12-18T20:07:05+00:00",
   "history": [
     {
       "accept_commits": 7,
@@ -57299,7 +57299,7 @@
       "accept_commits": 0,
       "accepted_steps": 0,
       "builder_models": {},
-      "collected_at": "2026-12-18T20:00:05+00:00",
+      "collected_at": "2026-12-18T20:07:05+00:00",
       "coverage_corrections": [
         {
           "date": "2026-08-02",
@@ -99020,7 +99020,7 @@
               "unattributed": 0
             }
           },
-          "collected_at": "2026-12-18T20:00:05+00:00",
+          "collected_at": "2026-12-18T20:07:05+00:00",
           "date": "2026-12-18",
           "schema_version": 2,
           "vendors": {
@@ -99410,7 +99410,7 @@
           "age_hours": 0.0,
           "capture_status": "automatic_success",
           "freshness_max_age_hours": 1.0,
-          "observed_at": "2026-12-18T20:00:04.241000+00:00",
+          "observed_at": "2026-12-18T20:07:04.142000+00:00",
           "provider": "anthropic",
           "quota_status": "available",
           "quota_windows": [
@@ -99419,7 +99419,7 @@
               "capture_status": "automatic_success",
               "display_label": "Seven-day window",
               "freshness_status": "available",
-              "observed_at": "2026-12-18T20:00:04.241000+00:00",
+              "observed_at": "2026-12-18T20:07:04.142000+00:00",
               "provider": "anthropic",
               "remaining_percent": 43.0,
               "resets_at": "2026-12-22T17:00:00+00:00",
@@ -99434,7 +99434,7 @@
           "source": "claude_slash_usage_local_snapshot"
         },
         "openai": {
-          "age_hours": 8.5,
+          "age_hours": 8.6,
           "capture_status": "observed",
           "freshness_max_age_hours": 2.0,
           "observed_at": "2026-12-18T11:31:32+00:00",
@@ -99442,7 +99442,7 @@
           "quota_status": "stale",
           "quota_windows": [
             {
-              "age_hours": 8.5,
+              "age_hours": 8.6,
               "capture_status": "observed",
               "display_label": "Primary window",
               "freshness_status": "stale",
@@ -466685,7 +466685,7 @@
       ]
     },
     "execution_timing": {
-      "as_of": "2026-12-18T20:00:05.000000Z",
+      "as_of": "2026-12-18T20:07:05.000000Z",
       "windows": {
         "30": {
           "contract": "telemetry-execution-timing-v1",
@@ -611425,7 +611425,7 @@
           "status": "historical"
         },
         "spec_corpus": {
-          "last_collected_at": "2026-12-18T20:00:05+00:00",
+          "last_collected_at": "2026-12-18T20:07:05+00:00",
           "status": "partial"
         },
         "suite_state": {
@@ -611443,21 +611443,21 @@
       "current": {
         "date": "2026-12-18",
         "first_observed_at": "2026-12-18T00:00:06+00:00",
-        "last_observed_at": "2026-12-18T20:00:05+00:00",
+        "last_observed_at": "2026-12-18T20:07:05+00:00",
         "latest": {
           "accepted_features": 59,
-          "observed_at": "2026-12-18T20:00:05+00:00",
+          "observed_at": "2026-12-18T20:07:05+00:00",
           "publish": {
             "last_success_at": "2026-12-18T19:48:40+00:00",
-            "reason": "pushed",
-            "status": "success"
+            "reason": "fetch_failed",
+            "status": "failure"
           },
           "reliability": {
             "cadence_status": "gap",
             "clock_status": "ok",
             "disk_headline": "windows_drive_shorter_runway_12_5_years_upper_bound",
             "doctor_status": "warn",
-            "last_start_at": "2026-12-18T20:00:03+00:00",
+            "last_start_at": "2026-12-18T20:07:03+00:00",
             "missed_intervals": 40
           },
           "rounds": 803
@@ -611471,12 +611471,13 @@
           "source_spec_corpus_partial",
           "source_suite_state_historical"
         ],
-        "observations": 78,
+        "observations": 79,
         "publish_status_counts": {
+          "failure": 1,
           "success": 78
         },
         "reliability_status_counts": {
-          "warn": 78
+          "warn": 79
         },
         "schema_version": 2,
         "sources": {
@@ -611488,13 +611489,13 @@
             },
             "latest_status": "historical",
             "skip_counts": {
-              "cached_last_good": 78,
-              "models_policy_absent": 78,
-              "roster_policy_absent": 78,
-              "source_shrunk": 78
+              "cached_last_good": 79,
+              "models_policy_absent": 79,
+              "roster_policy_absent": 79,
+              "source_shrunk": 79
             },
             "status_counts": {
-              "historical": 78
+              "historical": 79
             }
           },
           "anthropic_usage": {
@@ -611505,11 +611506,11 @@
             },
             "latest_status": "partial",
             "skip_counts": {
-              "cached_source_missing": 575016,
-              "partial_trailing_line": 936
+              "cached_source_missing": 582388,
+              "partial_trailing_line": 948
             },
             "status_counts": {
-              "partial": 78
+              "partial": 79
             }
           },
           "openai_usage": {
@@ -611520,11 +611521,11 @@
             },
             "latest_status": "partial",
             "skip_counts": {
-              "cached_source_missing": 149112,
-              "compaction_usage_unavailable": 1565
+              "cached_source_missing": 151025,
+              "compaction_usage_unavailable": 1591
             },
             "status_counts": {
-              "partial": 78
+              "partial": 79
             }
           },
           "provider_usage": {
@@ -611535,10 +611536,10 @@
             },
             "latest_status": "disabled",
             "skip_counts": {
-              "source_disabled": 78
+              "source_disabled": 79
             },
             "status_counts": {
-              "disabled": 78
+              "disabled": 79
             }
           },
           "spec_corpus": {
@@ -611549,11 +611550,11 @@
             },
             "latest_status": "partial",
             "skip_counts": {
-              "active_specs_absent": 78,
-              "frontmatter_missing_feature_id": 234
+              "active_specs_absent": 79,
+              "frontmatter_missing_feature_id": 237
             },
             "status_counts": {
-              "partial": 78
+              "partial": 79
             }
           },
           "suite_state": {
@@ -611564,28 +611565,28 @@
             },
             "latest_status": "historical",
             "skip_counts": {
-              "cached_last_good": 78,
-              "debt_register_absent": 78,
-              "round_in_flight": 5382,
-              "source_shrunk": 78,
-              "test_results_absent": 78,
-              "unknown_event_kind": 8892
+              "cached_last_good": 79,
+              "debt_register_absent": 79,
+              "round_in_flight": 5451,
+              "source_shrunk": 79,
+              "test_results_absent": 79,
+              "unknown_event_kind": 9006
             },
             "status_counts": {
-              "historical": 78
+              "historical": 79
             }
           }
         },
         "vendors": {
           "anthropic": {
             "capture_status_counts": {
-              "automatic_success": 78
+              "automatic_success": 79
             },
             "latest": {
               "capture_status": "automatic_success",
               "estimate_status": "available",
               "quota_age_hours": 0.0,
-              "quota_observed_at": "2026-12-18T20:00:04.241000+00:00",
+              "quota_observed_at": "2026-12-18T20:07:04.142000+00:00",
               "quota_source": "claude_slash_usage_local_snapshot",
               "quota_status": "available",
               "remaining_percent": 43.0,
@@ -611596,20 +611597,20 @@
               "usd": 34677.438
             },
             "quota_status_counts": {
-              "available": 78
+              "available": 79
             },
             "remaining_status_counts": {
-              "available": 78
+              "available": 79
             }
           },
           "openai": {
             "capture_status_counts": {
-              "observed": 78
+              "observed": 79
             },
             "latest": {
               "capture_status": "observed",
               "estimate_status": "available",
-              "quota_age_hours": 8.5,
+              "quota_age_hours": 8.6,
               "quota_observed_at": "2026-12-18T11:31:32+00:00",
               "quota_source": "rollout_token_count",
               "quota_status": "stale",
@@ -611622,11 +611623,11 @@
             },
             "quota_status_counts": {
               "available": 37,
-              "stale": 41
+              "stale": 42
             },
             "remaining_status_counts": {
               "available": 37,
-              "stale": 41
+              "stale": 42
             }
           }
         }
@@ -634602,21 +634603,21 @@
         {
           "date": "2026-12-18",
           "first_observed_at": "2026-12-18T00:00:06+00:00",
-          "last_observed_at": "2026-12-18T20:00:05+00:00",
+          "last_observed_at": "2026-12-18T20:07:05+00:00",
           "latest": {
             "accepted_features": 59,
-            "observed_at": "2026-12-18T20:00:05+00:00",
+            "observed_at": "2026-12-18T20:07:05+00:00",
             "publish": {
               "last_success_at": "2026-12-18T19:48:40+00:00",
-              "reason": "pushed",
-              "status": "success"
+              "reason": "fetch_failed",
+              "status": "failure"
             },
             "reliability": {
               "cadence_status": "gap",
               "clock_status": "ok",
               "disk_headline": "windows_drive_shorter_runway_12_5_years_upper_bound",
               "doctor_status": "warn",
-              "last_start_at": "2026-12-18T20:00:03+00:00",
+              "last_start_at": "2026-12-18T20:07:03+00:00",
               "missed_intervals": 40
             },
             "rounds": 803
@@ -634630,12 +634631,13 @@
             "source_spec_corpus_partial",
             "source_suite_state_historical"
           ],
-          "observations": 78,
+          "observations": 79,
           "publish_status_counts": {
+            "failure": 1,
             "success": 78
           },
           "reliability_status_counts": {
-            "warn": 78
+            "warn": 79
           },
           "schema_version": 2,
           "sources": {
@@ -634647,13 +634649,13 @@
               },
               "latest_status": "historical",
               "skip_counts": {
-                "cached_last_good": 78,
-                "models_policy_absent": 78,
-                "roster_policy_absent": 78,
-                "source_shrunk": 78
+                "cached_last_good": 79,
+                "models_policy_absent": 79,
+                "roster_policy_absent": 79,
+                "source_shrunk": 79
               },
               "status_counts": {
-                "historical": 78
+                "historical": 79
               }
             },
             "anthropic_usage": {
@@ -634664,11 +634666,11 @@
               },
               "latest_status": "partial",
               "skip_counts": {
-                "cached_source_missing": 575016,
-                "partial_trailing_line": 936
+                "cached_source_missing": 582388,
+                "partial_trailing_line": 948
               },
               "status_counts": {
-                "partial": 78
+                "partial": 79
               }
             },
             "openai_usage": {
@@ -634679,11 +634681,11 @@
               },
               "latest_status": "partial",
               "skip_counts": {
-                "cached_source_missing": 149112,
-                "compaction_usage_unavailable": 1565
+                "cached_source_missing": 151025,
+                "compaction_usage_unavailable": 1591
               },
               "status_counts": {
-                "partial": 78
+                "partial": 79
               }
             },
             "provider_usage": {
@@ -634694,10 +634696,10 @@
               },
               "latest_status": "disabled",
               "skip_counts": {
-                "source_disabled": 78
+                "source_disabled": 79
               },
               "status_counts": {
-                "disabled": 78
+                "disabled": 79
               }
             },
             "spec_corpus": {
@@ -634708,11 +634710,11 @@
               },
               "latest_status": "partial",
               "skip_counts": {
-                "active_specs_absent": 78,
-                "frontmatter_missing_feature_id": 234
+                "active_specs_absent": 79,
+                "frontmatter_missing_feature_id": 237
               },
               "status_counts": {
-                "partial": 78
+                "partial": 79
               }
             },
             "suite_state": {
@@ -634723,28 +634725,28 @@
               },
               "latest_status": "historical",
               "skip_counts": {
-                "cached_last_good": 78,
-                "debt_register_absent": 78,
-                "round_in_flight": 5382,
-                "source_shrunk": 78,
-                "test_results_absent": 78,
-                "unknown_event_kind": 8892
+                "cached_last_good": 79,
+                "debt_register_absent": 79,
+                "round_in_flight": 5451,
+                "source_shrunk": 79,
+                "test_results_absent": 79,
+                "unknown_event_kind": 9006
               },
               "status_counts": {
-                "historical": 78
+                "historical": 79
               }
             }
           },
           "vendors": {
             "anthropic": {
               "capture_status_counts": {
-                "automatic_success": 78
+                "automatic_success": 79
               },
               "latest": {
                 "capture_status": "automatic_success",
                 "estimate_status": "available",
                 "quota_age_hours": 0.0,
-                "quota_observed_at": "2026-12-18T20:00:04.241000+00:00",
+                "quota_observed_at": "2026-12-18T20:07:04.142000+00:00",
                 "quota_source": "claude_slash_usage_local_snapshot",
                 "quota_status": "available",
                 "remaining_percent": 43.0,
@@ -634755,20 +634757,20 @@
                 "usd": 34677.438
               },
               "quota_status_counts": {
-                "available": 78
+                "available": 79
               },
               "remaining_status_counts": {
-                "available": 78
+                "available": 79
               }
             },
             "openai": {
               "capture_status_counts": {
-                "observed": 78
+                "observed": 79
               },
               "latest": {
                 "capture_status": "observed",
                 "estimate_status": "available",
-                "quota_age_hours": 8.5,
+                "quota_age_hours": 8.6,
                 "quota_observed_at": "2026-12-18T11:31:32+00:00",
                 "quota_source": "rollout_token_count",
                 "quota_status": "stale",
@@ -634781,11 +634783,11 @@
               },
               "quota_status_counts": {
                 "available": 37,
-                "stale": 41
+                "stale": 42
               },
               "remaining_status_counts": {
                 "available": 37,
-                "stale": 41
+                "stale": 42
               }
             }
           }
@@ -635042,15 +635044,15 @@
     "now": {
       "current_row": null,
       "current_state": "idle",
-      "last_collect_at": "2026-12-18T20:00:05+00:00",
+      "last_collect_at": "2026-12-18T20:07:05+00:00",
       "last_driver_event_at": "2026-09-01T01:17:26+00:00",
       "last_publish_at": "2026-12-18T19:48:40+00:00",
-      "last_publish_attempt_at": "2026-12-18T19:48:40+00:00",
-      "minutes_since_driver": 156642.6,
-      "publish_age_hours": 0.2,
-      "publish_reason": "pushed",
+      "last_publish_attempt_at": "2026-12-18T20:03:10+00:00",
+      "minutes_since_driver": 156649.6,
+      "publish_age_hours": 0.3,
+      "publish_reason": "fetch_failed",
       "publish_stale": false,
-      "publish_status": "success",
+      "publish_status": "failure",
       "stall_threshold_minutes": 90,
       "stalled": false,
       "today": {
@@ -690374,12 +690376,12 @@
           "files_changed": 0,
           "files_reused": 2658,
           "host_os": "windows",
-          "last_scan_at": "2026-12-18T20:00:05+00:00",
-          "last_success_at": "2026-12-18T20:00:05+00:00",
+          "last_scan_at": "2026-12-18T20:07:05+00:00",
+          "last_success_at": "2026-12-18T20:07:05+00:00",
           "missing_cached": 0,
           "partial_files": 1,
           "root_id": "windows_claude",
-          "scan_seconds": 1.294281,
+          "scan_seconds": 1.369275,
           "status": "partial",
           "strategy": "known_claude_paths",
           "vendor": "anthropic"
@@ -690391,12 +690393,12 @@
           "files_changed": 0,
           "files_reused": 154,
           "host_os": "windows",
-          "last_scan_at": "2026-12-18T20:00:05+00:00",
-          "last_success_at": "2026-12-18T20:00:05+00:00",
+          "last_scan_at": "2026-12-18T20:07:05+00:00",
+          "last_success_at": "2026-12-18T20:07:05+00:00",
           "missing_cached": 0,
           "partial_files": 26,
           "root_id": "windows_codex",
-          "scan_seconds": 11.024938,
+          "scan_seconds": 12.188703,
           "status": "partial",
           "strategy": "known_plus_four_day_partitions",
           "vendor": "openai"
@@ -690408,12 +690410,12 @@
           "files_changed": 0,
           "files_reused": 2807,
           "host_os": "wsl",
-          "last_scan_at": "2026-12-18T20:00:05+00:00",
-          "last_success_at": "2026-12-18T20:00:05+00:00",
+          "last_scan_at": "2026-12-18T20:07:05+00:00",
+          "last_success_at": "2026-12-18T20:07:05+00:00",
           "missing_cached": 7372,
           "partial_files": 12,
           "root_id": "wsl_claude",
-          "scan_seconds": 0.286532,
+          "scan_seconds": 0.289723,
           "status": "partial",
           "strategy": "full_tree",
           "vendor": "anthropic"
@@ -690425,12 +690427,12 @@
           "files_changed": 0,
           "files_reused": 3912,
           "host_os": "wsl",
-          "last_scan_at": "2026-12-18T20:00:05+00:00",
-          "last_success_at": "2026-12-18T20:00:05+00:00",
+          "last_scan_at": "2026-12-18T20:07:05+00:00",
+          "last_success_at": "2026-12-18T20:07:05+00:00",
           "missing_cached": 0,
           "partial_files": 0,
           "root_id": "wsl_codex",
-          "scan_seconds": 0.391526,
+          "scan_seconds": 0.394067,
           "status": "ok",
           "strategy": "known_plus_four_day_partitions",
           "vendor": "openai"
@@ -691161,12 +691163,12 @@
           }
         ],
         "last_finish_at": "2026-12-18T19:48:40+00:00",
-        "last_start_at": "2026-12-18T20:00:03+00:00",
+        "last_start_at": "2026-12-18T20:07:03+00:00",
         "longest_gap_minutes": 232.2,
         "malformed_log_records": 0,
         "missed_intervals": 40,
         "observed_finishes": 1104,
-        "observed_starts": 1116,
+        "observed_starts": 1117,
         "status": "gap"
       },
       "checks": [
@@ -691191,9 +691193,9 @@
           "status": "ok"
         },
         {
-          "detail": "last_success_age_hours_0.2",
+          "detail": "status_failure_reason_fetch_failed_stage_publish_last_success_age_hours_0.3",
           "name": "publish",
-          "status": "ok"
+          "status": "warn"
         },
         {
           "detail": "latest_check_http_200_title_match",
@@ -691281,32 +691283,32 @@
           "status": "ok"
         },
         {
-          "detail": "status_fresh_minutes_15.0",
+          "detail": "status_fresh_minutes_7.0",
           "name": "collection_age",
           "status": "ok"
         },
         {
-          "detail": "free_percent_27.5_windows_drive_shorter_runway_12_5_years_upper_bound_retention_store_mib_1683_lookup_ms_0_git_mib_1168",
+          "detail": "free_percent_27.5_windows_drive_shorter_runway_12_5_years_upper_bound_retention_store_mib_1683_lookup_ms_0_git_mib_1170",
           "name": "disk",
           "status": "ok"
         }
       ],
       "clock": {
         "last_anomaly_at": null,
-        "last_success_at": "2026-12-18T19:45:06+00:00",
+        "last_success_at": "2026-12-18T20:00:05+00:00",
         "schema_version": 2,
         "skew_seconds": 0.0,
         "status": "ok"
       },
       "disk": {
-        "free_bytes": 296782938112,
+        "free_bytes": 296781164544,
         "free_percent": 0.2745,
         "headline": "windows_drive_shorter_runway_12_5_years_upper_bound",
         "measured_at": "2026-08-20T12:59:05+00:00",
         "projected_annual_growth_bytes": 79400738504,
         "runway_years": 12.489
       },
-      "observed_at": "2026-12-18T20:00:05+00:00",
+      "observed_at": "2026-12-18T20:07:05+00:00",
       "price_age_days": 17,
       "schema_version": 2,
       "status": "warn",
@@ -700547,7 +700549,7 @@
       },
       "high_water": {
         "accept_commit_count": 62,
-        "cached_last_good_age_hours": 2408.5,
+        "cached_last_good_age_hours": 2408.6,
         "cached_last_good_at": "2026-09-09T11:30:04+00:00",
         "head": "ab282bcecc766b827364a1e538750b9185b3d9ff",
         "last_accept_sha": "27c16a6dc3e141f70bda5243095009d3222c8689",
@@ -700682,7 +700684,7 @@
         "to": "2026-08-31T20:17:26-05:00"
       },
       "high_water": {
-        "cached_last_good_age_hours": 2409.2,
+        "cached_last_good_age_hours": 2409.4,
         "cached_last_good_at": "2026-09-09T10:45:54+00:00",
         "driver_last_ts": "2026-08-31T20:17:26-05:00",
         "driver_lines": 5093,
