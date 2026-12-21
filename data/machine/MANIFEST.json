@@ -3,26 +3,26 @@
     {
       "coverage": {
         "from": "2026-02-28T12:19:02+00:00",
-        "to": "2026-12-21T11:30:23+00:00"
+        "to": "2026-12-21T11:45:09+00:00"
       },
       "dataset": "projects",
       "path": "data/machine/projects.jsonl",
       "rows": 49,
       "schema": "data/schema/projects.schema.json",
       "semantics": "One public project identity or bulk bucket with lifetime totals and per-OS coverage.",
-      "sha256": "516ddba0ec46747ae878123da3247279e69e0e78b3761224f914a9eba8aa7c21"
+      "sha256": "9987b48e9abdd565e0d5cdac7269730631be6fca28b9d48c87986255a3427263"
     },
     {
       "coverage": {
         "from": "2026-02-28T12:19:02+00:00",
-        "to": "2026-12-21T11:30:23+00:00"
+        "to": "2026-12-21T11:45:09+00:00"
       },
       "dataset": "sessions",
       "path": "data/machine/sessions.jsonl",
       "rows": 17014,
       "schema": "data/schema/sessions.schema.json",
       "semantics": "One provider session after cross-source event deduplication; working directories are excluded.",
-      "sha256": "ff7c10c2fec97d440184d09e94ca61e786964f153464505d87ccee595211a145"
+      "sha256": "8c0c20f4dc8c9d904924bd6af9471138741d20b922b789baf93ef8cdfc4638ed"
     },
     {
       "coverage": {
@@ -34,7 +34,7 @@
       "rows": 1050,
       "schema": "data/schema/days.schema.json",
       "semantics": "UTC daily usage by public project identity, vendor, and host operating system.",
-      "sha256": "079cf6b13371f1ffe18147f36270ef7c31d8fac728ca7c7a17f8f5266c44c646"
+      "sha256": "1bdb0a63b8586e714c07e905d70aa2dc8c6f57f3c091cb72cfca466199d021d2"
     },
     {
       "coverage": {
@@ -119,10 +119,10 @@
       },
       "dataset": "code_changes",
       "path": "data/machine/code_changes.jsonl",
-      "rows": 3615,
+      "rows": 3616,
       "schema": "data/schema/code_changes.schema.json",
       "semantics": "Deduplicated explicitly configured read-only Git first-parent revisions and numeric shortstat, joined by projects.project_code. No filenames, code, author, message or native revision; never a quality or productivity score.",
-      "sha256": "0aa9ed0c12141b2ab9f6aa48982714c2f1f4dc064be562b6346713aa9967fcfd",
+      "sha256": "2d6e8b7f08e5da826a7c20b92eb2841aa532fbd55b09623cfc3e5f0ee16ee41a",
       "source_coverage": {
         "by_project": {
           "obsidian-agent": {
@@ -130,8 +130,8 @@
             "status": "current"
           },
           "proj-02a9b771": {
-            "from": "1970-01-01",
-            "status": "current"
+            "from": null,
+            "status": "partial"
           },
           "proj-3e9f3dff": {
             "from": "1970-01-01",
@@ -160,14 +160,15 @@
         },
         "from": null,
         "reasons": [
+          "code_history_rewritten",
           "code_root_unavailable"
         ],
-        "rewrites_resumed": 20,
+        "rewrites_resumed": 21,
         "sources": 9,
         "states": {
-          "current": 8,
+          "current": 7,
           "disabled": 0,
-          "partial": 0,
+          "partial": 1,
           "retained-last-good": 0,
           "unavailable": 1
         },
@@ -207,7 +208,7 @@
       "dataset": "execution_timing",
       "path": "data/machine/execution_timing.jsonl",
       "report": {
-        "as_of": "2026-12-21T11:30:06.000000Z",
+        "as_of": "2026-12-21T11:45:06.000000Z",
         "windows": {
           "30": {
             "contract": "telemetry-execution-timing-v1",
@@ -972,6 +973,6 @@
       "sha256": "9df64fe7e902feb0f13a9a4d828167dff653452107b4914aeaa23b7f5b3457d1"
     }
   ],
-  "generated_at": "2026-12-21T11:30:06+00:00",
+  "generated_at": "2026-12-21T11:45:06+00:00",
   "schema_version": 1
 }
