@@ -1,12 +1,12 @@
 {
   "date": "2026-12-25",
   "first_observed_at": "2026-12-25T00:00:21+00:00",
-  "last_observed_at": "2026-12-25T15:30:21+00:00",
+  "last_observed_at": "2026-12-25T15:45:12+00:00",
   "latest": {
     "accepted_features": 59,
-    "observed_at": "2026-12-25T15:30:21+00:00",
+    "observed_at": "2026-12-25T15:45:12+00:00",
     "publish": {
-      "last_success_at": "2026-12-25T15:24:52+00:00",
+      "last_success_at": "2026-12-25T15:39:54+00:00",
       "reason": "pushed",
       "status": "success"
     },
@@ -15,26 +15,26 @@
       "clock_status": "ok",
       "disk_headline": "windows_drive_shorter_runway_12_5_years_upper_bound",
       "doctor_status": "warn",
-      "last_start_at": "2026-12-25T15:30:03+00:00",
+      "last_start_at": "2026-12-25T15:45:04+00:00",
       "missed_intervals": 36
     },
     "rounds": 803
   },
   "latest_gaps": [
     "collection_cadence_gap",
-    "quota_openai_retained_last_good",
+    "quota_openai_stale",
     "source_agent_repo_historical",
     "source_anthropic_usage_partial",
     "source_openai_usage_partial",
     "source_spec_corpus_partial",
     "source_suite_state_historical"
   ],
-  "observations": 61,
+  "observations": 62,
   "publish_status_counts": {
-    "success": 61
+    "success": 62
   },
   "reliability_status_counts": {
-    "warn": 61
+    "warn": 62
   },
   "schema_version": 2,
   "sources": {
@@ -46,44 +46,44 @@
       },
       "latest_status": "historical",
       "skip_counts": {
-        "cached_last_good": 61,
-        "models_policy_absent": 61,
-        "roster_policy_absent": 61,
-        "source_shrunk": 61
+        "cached_last_good": 62,
+        "models_policy_absent": 62,
+        "roster_policy_absent": 62,
+        "source_shrunk": 62
       },
       "status_counts": {
-        "historical": 61
+        "historical": 62
       }
     },
     "anthropic_usage": {
       "latest_available": true,
       "latest_coverage": {
         "from": "2026-07-22T07:23:27+00:00",
-        "to": "2026-12-25T15:30:17+00:00"
+        "to": "2026-12-25T15:45:14+00:00"
       },
       "latest_status": "partial",
       "skip_counts": {
-        "cached_source_missing": 454740,
-        "partial_trailing_line": 732
+        "cached_source_missing": 462195,
+        "partial_trailing_line": 744
       },
       "status_counts": {
-        "partial": 61
+        "partial": 62
       }
     },
     "openai_usage": {
       "latest_available": true,
       "latest_coverage": {
         "from": "2026-02-28T12:19:02+00:00",
-        "to": "2026-12-22T11:13:14+00:00"
+        "to": "2026-12-25T11:09:50+00:00"
       },
       "latest_status": "partial",
       "skip_counts": {
-        "cached_source_missing": 71985,
-        "compaction_usage_unavailable": 2959,
+        "cached_source_missing": 74041,
+        "compaction_usage_unavailable": 3032,
         "source_timeout_cached_last_good": 25
       },
       "status_counts": {
-        "partial": 61
+        "partial": 62
       }
     },
     "provider_usage": {
@@ -94,10 +94,10 @@
       },
       "latest_status": "disabled",
       "skip_counts": {
-        "source_disabled": 61
+        "source_disabled": 62
       },
       "status_counts": {
-        "disabled": 61
+        "disabled": 62
       }
     },
     "spec_corpus": {
@@ -108,14 +108,14 @@
       },
       "latest_status": "partial",
       "skip_counts": {
-        "active_specs_absent": 60,
+        "active_specs_absent": 61,
         "cached_last_good": 1,
-        "frontmatter_missing_feature_id": 180,
+        "frontmatter_missing_feature_id": 183,
         "source_timeout": 1
       },
       "status_counts": {
         "historical": 1,
-        "partial": 60
+        "partial": 61
       }
     },
     "suite_state": {
@@ -126,58 +126,58 @@
       },
       "latest_status": "historical",
       "skip_counts": {
-        "cached_last_good": 61,
-        "debt_register_absent": 61,
-        "round_in_flight": 4209,
-        "source_shrunk": 61,
-        "test_results_absent": 61,
-        "unknown_event_kind": 6954
+        "cached_last_good": 62,
+        "debt_register_absent": 62,
+        "round_in_flight": 4278,
+        "source_shrunk": 62,
+        "test_results_absent": 62,
+        "unknown_event_kind": 7068
       },
       "status_counts": {
-        "historical": 61
+        "historical": 62
       }
     }
   },
   "vendors": {
     "anthropic": {
       "capture_status_counts": {
-        "automatic_success": 61
+        "automatic_success": 62
       },
       "latest": {
         "capture_status": "automatic_success",
         "estimate_status": "available",
         "quota_age_hours": 0.0,
-        "quota_observed_at": "2026-12-25T15:30:05.640000+00:00",
+        "quota_observed_at": "2026-12-25T15:45:04.953000+00:00",
         "quota_source": "claude_slash_usage_local_snapshot",
         "quota_status": "available",
         "remaining_percent": 64.0,
         "remaining_status": "available",
-        "sessions": 10839,
-        "tokens": 73165929665,
-        "unpriced_tokens": 12926079854,
+        "sessions": 10847,
+        "tokens": 73231065909,
+        "unpriced_tokens": 12991216098,
         "usd": 34813.491
       },
       "quota_status_counts": {
-        "available": 61
+        "available": 62
       },
       "remaining_status_counts": {
-        "available": 61
+        "available": 62
       }
     },
     "openai": {
       "capture_status_counts": {
-        "observed": 36,
+        "observed": 37,
         "source_timeout_cached_last_good": 25
       },
       "latest": {
-        "capture_status": "source_timeout_cached_last_good",
+        "capture_status": "observed",
         "estimate_status": "available",
-        "quota_age_hours": 4.4,
+        "quota_age_hours": 4.6,
         "quota_observed_at": "2026-12-25T11:09:50+00:00",
         "quota_source": "rollout_token_count",
-        "quota_status": "retained_last_good",
+        "quota_status": "stale",
         "remaining_percent": 51.0,
-        "remaining_status": "retained_last_good",
+        "remaining_status": "stale",
         "sessions": 5365,
         "tokens": 72015668381,
         "unpriced_tokens": 15955822102,
@@ -186,12 +186,12 @@
       "quota_status_counts": {
         "available": 22,
         "retained_last_good": 25,
-        "stale": 14
+        "stale": 15
       },
       "remaining_status_counts": {
         "available": 22,
         "retained_last_good": 25,
-        "stale": 14
+        "stale": 15
       }
     }
   }
