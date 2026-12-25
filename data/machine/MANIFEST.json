@@ -3,26 +3,26 @@
     {
       "coverage": {
         "from": "2026-02-28T12:19:02+00:00",
-        "to": "2026-12-25T18:46:28+00:00"
+        "to": "2026-12-25T19:31:01+00:00"
       },
       "dataset": "projects",
       "path": "data/machine/projects.jsonl",
       "rows": 50,
       "schema": "data/schema/projects.schema.json",
       "semantics": "One public project identity or bulk bucket with lifetime totals and per-OS coverage.",
-      "sha256": "18ea1c03eb4354d2e919c0f397f637b824fc5b390caf109f2502971a3fba66c4"
+      "sha256": "a5352099af932c0c8d46f54b93190b53e3f23fc1b27ef95f7fb84c7cd1890b5c"
     },
     {
       "coverage": {
         "from": "2026-02-28T12:19:02+00:00",
-        "to": "2026-12-25T18:46:28+00:00"
+        "to": "2026-12-25T19:31:01+00:00"
       },
       "dataset": "sessions",
       "path": "data/machine/sessions.jsonl",
-      "rows": 17762,
+      "rows": 17775,
       "schema": "data/schema/sessions.schema.json",
       "semantics": "One provider session after cross-source event deduplication; working directories are excluded.",
-      "sha256": "520eed27062fbed5a00e54c43ae151fc48a21b4a4fdd61401e48e88074f5baec"
+      "sha256": "f7c86efa7a9f624a5bb0b9d2e534a03123ac0702a61cadba967ca2480a37e025"
     },
     {
       "coverage": {
@@ -34,7 +34,7 @@
       "rows": 1088,
       "schema": "data/schema/days.schema.json",
       "semantics": "UTC daily usage by public project identity, vendor, and host operating system.",
-      "sha256": "95cd6d035cdba74e01b2e712000653e63ac8b77a377ecee26deeda648b6e157b"
+      "sha256": "12fafe36bd0a1b0ab52957b85c6ca58b7307c08edac1cb8af8fd14142099c339"
     },
     {
       "coverage": {
@@ -99,7 +99,7 @@
     {
       "coverage": {
         "from": "2026-09-09T03:18:25+00:00",
-        "to": "2026-12-25T18:41:09+00:00"
+        "to": "2026-12-25T19:30:40+00:00"
       },
       "dataset": "outcomes",
       "path": "data/machine/outcomes.jsonl",
@@ -107,10 +107,10 @@
         "from": "2026-09-09",
         "to": "2026-12-25"
       },
-      "rows": 7277,
+      "rows": 7278,
       "schema": "data/schema/outcomes.schema.json",
       "semantics": "Successor outcome receipts: original counts, dispositions, review and check fields, and optional performance classified by exact task timing or single-attempt OA delivery evidence. No native task identities or receipt content.",
-      "sha256": "ad7c079d2a8d391d413b8882515350c114ec1f5f518386a8c0cc0625deca1781"
+      "sha256": "fa29ce28158d521798fce240038f91732c9c12148f01b77ed8237f7bbd4edc57"
     },
     {
       "coverage": {
@@ -207,7 +207,7 @@
       "dataset": "execution_timing",
       "path": "data/machine/execution_timing.jsonl",
       "report": {
-        "as_of": "2026-12-25T18:45:28.000000Z",
+        "as_of": "2026-12-25T19:30:15.000000Z",
         "windows": {
           "30": {
             "contract": "telemetry-execution-timing-v1",
@@ -322,7 +322,7 @@
                 "exclusions": {},
                 "incomplete": 0,
                 "invalid": 0,
-                "mean_seconds": 16574.723464253395,
+                "mean_seconds": 16587.980450678733,
                 "median_seconds": 243.632,
                 "n": 1105,
                 "observed_from": "2026-11-26",
@@ -387,7 +387,7 @@
             "timezone": "UTC",
             "to": "2026-12-25",
             "undated": {
-              "missing_identity": 268
+              "missing_identity": 271
             },
             "unsupported": [
               "Legacy task and runner receipts without explicit boundaries",
@@ -508,7 +508,7 @@
                 "exclusions": {},
                 "incomplete": 0,
                 "invalid": 0,
-                "mean_seconds": 22652.006132780083,
+                "mean_seconds": 22712.7902406639,
                 "median_seconds": 163.934,
                 "n": 241,
                 "observed_from": "2026-12-19",
@@ -573,7 +573,7 @@
             "timezone": "UTC",
             "to": "2026-12-25",
             "undated": {
-              "missing_identity": 268
+              "missing_identity": 271
             },
             "unsupported": [
               "Legacy task and runner receipts without explicit boundaries",
@@ -695,7 +695,7 @@
                 "exclusions": {},
                 "incomplete": 0,
                 "invalid": 0,
-                "mean_seconds": 17064.52112670565,
+                "mean_seconds": 17074.039625730995,
                 "median_seconds": 175.385,
                 "n": 1539,
                 "observed_from": "2026-09-27",
@@ -760,7 +760,7 @@
             "timezone": "UTC",
             "to": "2026-12-25",
             "undated": {
-              "missing_identity": 268
+              "missing_identity": 271
             },
             "unsupported": [
               "Legacy task and runner receipts without explicit boundaries",
@@ -882,7 +882,7 @@
                 "exclusions": {},
                 "incomplete": 0,
                 "invalid": 0,
-                "mean_seconds": 5561.530367360644,
+                "mean_seconds": 5563.989898925453,
                 "median_seconds": 253.232,
                 "n": 5956,
                 "observed_from": "2026-02-28",
@@ -947,7 +947,7 @@
             "timezone": "UTC",
             "to": "2026-12-25",
             "undated": {
-              "missing_identity": 268
+              "missing_identity": 271
             },
             "unsupported": [
               "Legacy task and runner receipts without explicit boundaries",
@@ -958,12 +958,12 @@
           }
         }
       },
-      "rows": 11711,
+      "rows": 11714,
       "schema": "data/schema/execution_timing.schema.json",
       "semantics": "One deidentified sample per stable measurement subject and metric. Date is the UTC cohort date. Interval microseconds are relative to the first boundary; union them to reproduce duration. Identical rows can represent distinct subjects. Incomplete and invalid samples have no duration.",
-      "sha256": "979cbb9ab1fed34cf4695a9391203d9d50b904173d91fddca429123cef29fbd9"
+      "sha256": "13862158e64730b2aa2e3aa598e92d978247d9bad197036a861773a132411c79"
     }
   ],
-  "generated_at": "2026-12-25T18:45:28+00:00",
+  "generated_at": "2026-12-25T19:30:15+00:00",
   "schema_version": 1
 }
