@@ -3,26 +3,26 @@
     {
       "coverage": {
         "from": "2026-02-28T12:19:02+00:00",
-        "to": "2026-12-27T23:16:06+00:00"
+        "to": "2026-12-27T23:30:30+00:00"
       },
       "dataset": "projects",
       "path": "data/machine/projects.jsonl",
       "rows": 71,
       "schema": "data/schema/projects.schema.json",
       "semantics": "One public project identity or bulk bucket with lifetime totals and per-OS coverage.",
-      "sha256": "237ad53fea11a66525da33703aeadf0774f4a761d00fca91ac9300cc61fcd889"
+      "sha256": "d8bb3c1bf3ada16f9c5f6d515374153722169c15c3d6f7081e3176e29058dc9f"
     },
     {
       "coverage": {
         "from": "2026-02-28T12:19:02+00:00",
-        "to": "2026-12-27T23:16:06+00:00"
+        "to": "2026-12-27T23:30:30+00:00"
       },
       "dataset": "sessions",
       "path": "data/machine/sessions.jsonl",
-      "rows": 18133,
+      "rows": 18135,
       "schema": "data/schema/sessions.schema.json",
       "semantics": "One provider session after cross-source event deduplication; working directories are excluded.",
-      "sha256": "cc9dc7d024d9e687f70e6e61d0c206886b57fb33d6f80a8db4ffc5aa47c2ab90"
+      "sha256": "832025d4807b0bda69075e34c7e46a306975b65f517859029639f53355825027"
     },
     {
       "coverage": {
@@ -34,7 +34,7 @@
       "rows": 1133,
       "schema": "data/schema/days.schema.json",
       "semantics": "UTC daily usage by public project identity, vendor, and host operating system.",
-      "sha256": "8cecd1ca4f236fae41f68a3bc3597137560504f82139130bcc9b65af6f3a3636"
+      "sha256": "1c115cdb756c0d14641e2c92aaacf43c1882af011db815d66443761f8f6da042"
     },
     {
       "coverage": {
@@ -207,7 +207,7 @@
       "dataset": "execution_timing",
       "path": "data/machine/execution_timing.jsonl",
       "report": {
-        "as_of": "2026-12-27T23:15:11.000000Z",
+        "as_of": "2026-12-27T23:30:10.000000Z",
         "windows": {
           "30": {
             "contract": "telemetry-execution-timing-v1",
@@ -236,16 +236,16 @@
                 "observed_to": "2026-12-27"
               },
               "timing_codex_turn": {
-                "eligible": 1670,
+                "eligible": 1672,
                 "exclusions": {
                   "conflicting_boundary": 94,
-                  "missing_boundary": 5
+                  "missing_boundary": 4
                 },
-                "incomplete": 5,
+                "incomplete": 4,
                 "invalid": 94,
-                "mean_seconds": 690.6180776575429,
-                "median_seconds": 189.0,
-                "n": 1571,
+                "mean_seconds": 689.648665819568,
+                "median_seconds": 188.0,
+                "n": 1574,
                 "observed_from": "2026-11-28",
                 "observed_to": "2026-12-27"
               },
@@ -318,15 +318,15 @@
                 "observed_to": "2026-12-11"
               },
               "timing_session": {
-                "eligible": 1314,
+                "eligible": 1316,
                 "exclusions": {
-                  "missing_boundary": 2
+                  "missing_boundary": 1
                 },
-                "incomplete": 2,
+                "incomplete": 1,
                 "invalid": 0,
-                "mean_seconds": 15010.725122713415,
-                "median_seconds": 179.205,
-                "n": 1312,
+                "mean_seconds": 14986.30412623574,
+                "median_seconds": 179.332,
+                "n": 1315,
                 "observed_from": "2026-11-28",
                 "observed_to": "2026-12-27"
               },
@@ -355,13 +355,13 @@
             },
             "sources": {
               "claude_signals": {
-                "observations": 423,
+                "observations": 424,
                 "observed_from": "2026-11-28",
                 "observed_to": "2026-12-27",
                 "status": "observed"
               },
               "codex_signals": {
-                "observations": 2577,
+                "observations": 2580,
                 "observed_from": "2026-11-28",
                 "observed_to": "2026-12-27",
                 "status": "observed"
@@ -425,16 +425,15 @@
                 "observed_to": "2026-12-27"
               },
               "timing_codex_turn": {
-                "eligible": 610,
+                "eligible": 612,
                 "exclusions": {
-                  "conflicting_boundary": 50,
-                  "missing_boundary": 1
+                  "conflicting_boundary": 50
                 },
-                "incomplete": 1,
+                "incomplete": 0,
                 "invalid": 50,
-                "mean_seconds": 400.39892665474065,
+                "mean_seconds": 399.2330960854092,
                 "median_seconds": 128.0,
-                "n": 559,
+                "n": 562,
                 "observed_from": "2026-12-21",
                 "observed_to": "2026-12-27"
               },
@@ -505,15 +504,15 @@
                 "observed_to": null
               },
               "timing_session": {
-                "eligible": 421,
+                "eligible": 423,
                 "exclusions": {
-                  "missing_boundary": 2
+                  "missing_boundary": 1
                 },
-                "incomplete": 2,
+                "incomplete": 1,
                 "invalid": 0,
-                "mean_seconds": 14825.681923627686,
-                "median_seconds": 129.72,
-                "n": 419,
+                "mean_seconds": 14750.898793838864,
+                "median_seconds": 132.4005,
+                "n": 422,
                 "observed_from": "2026-12-21",
                 "observed_to": "2026-12-27"
               },
@@ -542,13 +541,13 @@
             },
             "sources": {
               "claude_signals": {
-                "observations": 126,
+                "observations": 127,
                 "observed_from": "2026-12-21",
                 "observed_to": "2026-12-27",
                 "status": "observed"
               },
               "codex_signals": {
-                "observations": 908,
+                "observations": 911,
                 "observed_from": "2026-12-21",
                 "observed_to": "2026-12-27",
                 "status": "observed"
@@ -612,16 +611,16 @@
                 "observed_to": "2026-12-27"
               },
               "timing_codex_turn": {
-                "eligible": 1891,
+                "eligible": 1893,
                 "exclusions": {
                   "conflicting_boundary": 94,
-                  "missing_boundary": 5
+                  "missing_boundary": 4
                 },
-                "incomplete": 5,
+                "incomplete": 4,
                 "invalid": 94,
-                "mean_seconds": 718.8247767857142,
-                "median_seconds": 201.5,
-                "n": 1792,
+                "mean_seconds": 717.9275766016714,
+                "median_seconds": 201.0,
+                "n": 1795,
                 "observed_from": "2026-09-30",
                 "observed_to": "2026-12-27"
               },
@@ -694,15 +693,15 @@
                 "observed_to": "2026-12-11"
               },
               "timing_session": {
-                "eligible": 1764,
+                "eligible": 1766,
                 "exclusions": {
-                  "missing_boundary": 2
+                  "missing_boundary": 1
                 },
-                "incomplete": 2,
+                "incomplete": 1,
                 "invalid": 0,
-                "mean_seconds": 15643.809286606129,
-                "median_seconds": 156.4845,
-                "n": 1762,
+                "mean_seconds": 15624.538542776203,
+                "median_seconds": 156.833,
+                "n": 1765,
                 "observed_from": "2026-09-30",
                 "observed_to": "2026-12-27"
               },
@@ -731,13 +730,13 @@
             },
             "sources": {
               "claude_signals": {
-                "observations": 751,
+                "observations": 752,
                 "observed_from": "2026-10-01",
                 "observed_to": "2026-12-27",
                 "status": "observed"
               },
               "codex_signals": {
-                "observations": 2927,
+                "observations": 2930,
                 "observed_from": "2026-09-30",
                 "observed_to": "2026-12-27",
                 "status": "observed"
@@ -801,16 +800,16 @@
                 "observed_to": "2026-12-27"
               },
               "timing_codex_turn": {
-                "eligible": 5572,
+                "eligible": 5574,
                 "exclusions": {
                   "conflicting_boundary": 94,
-                  "missing_boundary": 14
+                  "missing_boundary": 13
                 },
-                "incomplete": 14,
+                "incomplete": 13,
                 "invalid": 94,
-                "mean_seconds": 423.5990362371889,
+                "mean_seconds": 423.4664594841778,
                 "median_seconds": 266.0,
-                "n": 5464,
+                "n": 5467,
                 "observed_from": "2026-02-28",
                 "observed_to": "2026-12-27"
               },
@@ -883,15 +882,15 @@
                 "observed_to": "2026-12-11"
               },
               "timing_session": {
-                "eligible": 6185,
+                "eligible": 6187,
                 "exclusions": {
-                  "missing_boundary": 2
+                  "missing_boundary": 1
                 },
-                "incomplete": 2,
+                "incomplete": 1,
                 "invalid": 0,
-                "mean_seconds": 5625.512441048035,
-                "median_seconds": 248.395,
-                "n": 6183,
+                "mean_seconds": 5624.872613643712,
+                "median_seconds": 248.4325,
+                "n": 6186,
                 "observed_from": "2026-02-28",
                 "observed_to": "2026-12-27"
               },
@@ -920,13 +919,13 @@
             },
             "sources": {
               "claude_signals": {
-                "observations": 1548,
+                "observations": 1549,
                 "observed_from": "2026-06-29",
                 "observed_to": "2026-12-27",
                 "status": "observed"
               },
               "codex_signals": {
-                "observations": 10239,
+                "observations": 10242,
                 "observed_from": "2026-02-28",
                 "observed_to": "2026-12-27",
                 "status": "observed"
@@ -965,12 +964,12 @@
           }
         }
       },
-      "rows": 12195,
+      "rows": 12199,
       "schema": "data/schema/execution_timing.schema.json",
       "semantics": "One deidentified sample per stable measurement subject and metric. Date is the UTC cohort date. Interval microseconds are relative to the first boundary; union them to reproduce duration. Identical rows can represent distinct subjects. Incomplete and invalid samples have no duration.",
-      "sha256": "b6ca35c15a7864a803a5ccc5ca91efbcdaeed5bed7de41c8d4894b759e208277"
+      "sha256": "27781e13a38bd2702b8fee3f92b6b429f32ed9c1c736bb27920e83bfbfb2bf91"
     }
   ],
-  "generated_at": "2026-12-27T23:15:11+00:00",
+  "generated_at": "2026-12-27T23:30:10+00:00",
   "schema_version": 1
 }
