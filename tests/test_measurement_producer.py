@@ -91,14 +91,19 @@ class PricingCoverageTests(unittest.TestCase):
             with self.subTest(model=model):
                 self.assertEqual(tuple(rows[model][k] for k in ("input", "cache_write", "cache_write_1h", "cache_read", "output")), rates)
                 self.assertEqual((rows[model]["vendor"], rows[model]["retrieved_at"]), ("anthropic", "2026-11-29"))
+        # Retrieved 2026-12-28: Opus 5.6 and Sonnet 5.6 stand on the card with the rates of the model before them.
+        for model, rates in {"claude-opus-5-6": (4.0, 5.0, 8.0, 0.2, 20.0), "claude-sonnet-5-6": (2.0, 2.5, 4.0, 0.1, 10.0)}.items():
+            with self.subTest(model=model):
+                self.assertEqual(tuple(rows[model][k] for k in ("input", "cache_write", "cache_write_1h", "cache_read", "output")), rates)
+                self.assertEqual((rows[model]["vendor"], rows[model]["retrieved_at"]), ("anthropic", "2026-12-28"))
         official_openai = {  # short context input, cached input, output; long context input, cached, output
             "gpt-6-astra": (10.0, 1.0, 50.0, 20.0, 2.0, 75.0), "gpt-6.1-sol": (2.0, 0.1, 10.0, 4.0, 0.2, 15.0),
             "gpt-6-sol": (2.0, 0.2, 10.0, 4.0, 0.4, 15.0), "gpt-6-luna": (0.1, 0.01, 0.5, 0.2, 0.02, 0.75),
             "gpt-5.6-sol": (4.0, 0.4, 20.0, 8.0, 0.8, 30.0),
             "gpt-6.2-astra": (8.0, 0.4, 40.0, 16.0, 0.8, 60.0), "gpt-6.2-sol": (2.0, 0.1, 10.0, 4.0, 0.2, 15.0),
-            "gpt-6.1-terra": (1.0, 0.05, 5.0, 2.0, 0.1, 7.5),
+            "gpt-6.1-terra": (1.0, 0.05, 5.0, 2.0, 0.1, 7.5), "gpt-6.3-astra": (8.0, 0.4, 40.0, 16.0, 0.8, 60.0),
         }
-        retrieved = {"gpt-6.2-astra": "2026-11-29", "gpt-6.2-sol": "2026-11-29", "gpt-6.1-terra": "2026-11-29"}
+        retrieved = {"gpt-6.2-astra": "2026-11-29", "gpt-6.2-sol": "2026-11-29", "gpt-6.1-terra": "2026-11-29", "gpt-6.3-astra": "2026-12-28"}
         for model, (i, c, o, li, lc, lo) in official_openai.items():
             row = rows[model]
             with self.subTest(model=model):
@@ -110,7 +115,7 @@ class PricingCoverageTests(unittest.TestCase):
                 self.assertEqual(row["retrieved_at"], retrieved.get(model, "2026-10-20"))
                 self.assertTrue(row["source"].startswith("https://developers.openai.com/"))
                 self.assertIsNone(row["cache_write"])  # distinct 30m/12h write rates; records report no duration
-        self.assertEqual(PRICES["verified_at"], "2026-12-01")
+        self.assertEqual(PRICES["verified_at"], "2026-12-28")
 
     def test_unknown_neighbours_and_unratified_models_stay_unpriced(self) -> None:
         for vendor, model in (("openai", "codex-auto-review"), ("openai", "gpt-5.3-codex-spark"), ("openai", "unknown"),
