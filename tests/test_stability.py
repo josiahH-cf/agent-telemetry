@@ -735,6 +735,29 @@ raise SystemExit({'publish': 5, 'partial': 6}.get(os.environ.get('FAIL_STAGE'), 
             self.assertIn("mode=catchup trigger=reboot finish exit=0", log)
             self.assertIn("trigger=reboot state=lock_busy_noop", log)
 
+    def test_agent_guide_fits_and_loads_safety_rules_first(self) -> None:
+        guide = (PROJECT_ROOT / "AGENTS.md").read_bytes()
+        with self.subTest(requirement="byte count"):
+            self.assertLessEqual(len(guide), 32_000, "AGENTS.md exceeds the guide's byte budget")
+
+        codex_lines = guide[:32_768].splitlines()
+        for title in ("Repository guardrails and Git behavior", "Retention and recovery"):
+            with self.subTest(heading=title):
+                heading = f"### {title}".encode("utf-8")
+                self.assertTrue(
+                    heading in codex_lines,
+                    f"{title} must be within the first 32,768 bytes of AGENTS.md",
+                )
+                self.assertLess(
+                    codex_lines.index(heading),
+                    codex_lines.index(b"## Data consumers"),
+                    f"{title} must precede the data consumer guidance",
+                )
+
+        with self.subTest(requirement="Claude import"):
+            claude = (PROJECT_ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+            self.assertEqual(claude.splitlines().count("@AGENTS.md"), 1)
+
     def test_machine_contract_uses_available_read_only_sql_interface(self) -> None:
         contract = (PROJECT_ROOT / "AGENTS.md").read_text(encoding="utf-8")
         self.assertIn("python3 - <<'PY'", contract)
