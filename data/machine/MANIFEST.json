@@ -3,26 +3,26 @@
     {
       "coverage": {
         "from": "2026-02-28T12:19:02+00:00",
-        "to": "2026-12-29T07:45:17+00:00"
+        "to": "2026-12-29T08:00:51+00:00"
       },
       "dataset": "projects",
       "path": "data/machine/projects.jsonl",
       "rows": 96,
       "schema": "data/schema/projects.schema.json",
       "semantics": "One public project identity or bulk bucket with lifetime totals and per-OS coverage.",
-      "sha256": "4cbfa7063c950cb06bd0738b4c627783f47f6202b678d039c6668565ab546de8"
+      "sha256": "bad3fc2eb00953328c46913b4e66a89793592ad997dc2017de71a956395eae73"
     },
     {
       "coverage": {
         "from": "2026-02-28T12:19:02+00:00",
-        "to": "2026-12-29T07:45:17+00:00"
+        "to": "2026-12-29T08:00:51+00:00"
       },
       "dataset": "sessions",
       "path": "data/machine/sessions.jsonl",
       "rows": 18456,
       "schema": "data/schema/sessions.schema.json",
       "semantics": "One provider session after cross-source event deduplication; working directories are excluded.",
-      "sha256": "4914bf6dc607eab1c358e0f11f268de3912d2c239dbf1e6f1a7259ac910fc409"
+      "sha256": "f9696433b68e9d652398c7eee9269f5d1c68a6bce696ece0537158fbea826c2e"
     },
     {
       "coverage": {
@@ -31,10 +31,10 @@
       },
       "dataset": "days",
       "path": "data/machine/days.jsonl",
-      "rows": 1185,
+      "rows": 1186,
       "schema": "data/schema/days.schema.json",
       "semantics": "UTC daily usage by public project identity, vendor, and host operating system.",
-      "sha256": "e5d98013e2cd3f507f158ab5e942aea04124e49f93801f311dd29cb9b0a2852a"
+      "sha256": "490e45a0158a968e6ef1a11f0059527436e77a4a1afef0b77dd4ed274ed4d6a1"
     },
     {
       "coverage": {
@@ -207,7 +207,7 @@
       "dataset": "execution_timing",
       "path": "data/machine/execution_timing.jsonl",
       "report": {
-        "as_of": "2026-12-29T07:45:11.000000Z",
+        "as_of": "2026-12-29T08:00:18.000000Z",
         "windows": {
           "30": {
             "contract": "telemetry-execution-timing-v1",
@@ -324,7 +324,7 @@
                 },
                 "incomplete": 1,
                 "invalid": 0,
-                "mean_seconds": 12988.850342930262,
+                "mean_seconds": 12982.228539347409,
                 "median_seconds": 136.339,
                 "n": 1563,
                 "observed_from": "2026-11-30",
@@ -511,7 +511,7 @@
                 },
                 "incomplete": 1,
                 "invalid": 0,
-                "mean_seconds": 10375.159645066275,
+                "mean_seconds": 10359.916818851252,
                 "median_seconds": 80.769,
                 "n": 679,
                 "observed_from": "2026-12-23",
@@ -700,7 +700,7 @@
                 },
                 "incomplete": 1,
                 "invalid": 0,
-                "mean_seconds": 13867.594775737072,
+                "mean_seconds": 13862.592417593041,
                 "median_seconds": 117.752,
                 "n": 2069,
                 "observed_from": "2026-10-01",
@@ -889,7 +889,7 @@
                 },
                 "incomplete": 1,
                 "invalid": 0,
-                "mean_seconds": 5532.32247989524,
+                "mean_seconds": 5530.727983053458,
                 "median_seconds": 238.4,
                 "n": 6491,
                 "observed_from": "2026-02-28",
@@ -968,9 +968,9 @@
       "rows": 12767,
       "schema": "data/schema/execution_timing.schema.json",
       "semantics": "One deidentified sample per stable measurement subject and metric. Date is the UTC cohort date. Interval microseconds are relative to the first boundary; union them to reproduce duration. Identical rows can represent distinct subjects. Incomplete and invalid samples have no duration.",
-      "sha256": "c87e7a4846863318e6dffc107333fc1fcd65ecf6641916f4b65bbd6dc0c70ced"
+      "sha256": "63f0e84bcedbcba51c3747110671b867a1154ae8ccbf3a0f2542fa901fcf9b8f"
     }
   ],
-  "generated_at": "2026-12-29T07:45:11+00:00",
+  "generated_at": "2026-12-29T08:00:18+00:00",
   "schema_version": 1
 }
