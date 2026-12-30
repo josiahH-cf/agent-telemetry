@@ -3,26 +3,26 @@
     {
       "coverage": {
         "from": "2026-02-28T12:19:02+00:00",
-        "to": "2026-12-30T15:45:06+00:00"
+        "to": "2026-12-30T15:59:20+00:00"
       },
       "dataset": "projects",
       "path": "data/machine/projects.jsonl",
       "rows": 99,
       "schema": "data/schema/projects.schema.json",
       "semantics": "One public project identity or bulk bucket with lifetime totals and per-OS coverage.",
-      "sha256": "36396e7ee7d23aa3175181e433e7e720533cfc1d79f714c6a585c00f2ca51cfd"
+      "sha256": "dec23775e50eab2bfcb115ab246807efcbf8f6305484e640944ef55254f7ae33"
     },
     {
       "coverage": {
         "from": "2026-02-28T12:19:02+00:00",
-        "to": "2026-12-30T15:45:06+00:00"
+        "to": "2026-12-30T15:59:20+00:00"
       },
       "dataset": "sessions",
       "path": "data/machine/sessions.jsonl",
-      "rows": 18772,
+      "rows": 18771,
       "schema": "data/schema/sessions.schema.json",
       "semantics": "One provider session after cross-source event deduplication; working directories are excluded.",
-      "sha256": "fb290578b294b9c53cfe3c56dc0bcdca46d1007b1b4643b8d5fac6ed6f9e7434"
+      "sha256": "622fe84f74dd29d7e28936d108deb30d6570caea881e4bf53001c5764835e1c1"
     },
     {
       "coverage": {
@@ -34,7 +34,7 @@
       "rows": 1206,
       "schema": "data/schema/days.schema.json",
       "semantics": "UTC daily usage by public project identity, vendor, and host operating system.",
-      "sha256": "c38f784ff6bb3378c3ec4c412ffa83b7e2f6e201ecf6aa51cdb29ca3456197d9"
+      "sha256": "c98d8caaaf47985ba8fd0baf315a2ac738bb1b03effd233edba321a7b10c99d9"
     },
     {
       "coverage": {
@@ -207,7 +207,7 @@
       "dataset": "execution_timing",
       "path": "data/machine/execution_timing.jsonl",
       "report": {
-        "as_of": "2026-12-30T15:45:13.000000Z",
+        "as_of": "2026-12-30T16:00:13.000000Z",
         "windows": {
           "30": {
             "contract": "telemetry-execution-timing-v1",
@@ -322,7 +322,7 @@
                 "exclusions": {},
                 "incomplete": 0,
                 "invalid": 0,
-                "mean_seconds": 11471.594202228413,
+                "mean_seconds": 11472.69652033426,
                 "median_seconds": 94.588,
                 "n": 1795,
                 "observed_from": "2026-12-01",
@@ -509,7 +509,7 @@
                 "exclusions": {},
                 "incomplete": 0,
                 "invalid": 0,
-                "mean_seconds": 8612.581771490752,
+                "mean_seconds": 8614.734830250272,
                 "median_seconds": 59.882,
                 "n": 919,
                 "observed_from": "2026-12-24",
@@ -696,7 +696,7 @@
                 "exclusions": {},
                 "incomplete": 0,
                 "invalid": 0,
-                "mean_seconds": 12263.005975630611,
+                "mean_seconds": 12263.851918768705,
                 "median_seconds": 87.323,
                 "n": 2339,
                 "observed_from": "2026-10-02",
@@ -883,7 +883,7 @@
                 "exclusions": {},
                 "incomplete": 0,
                 "invalid": 0,
-                "mean_seconds": 5498.345827963347,
+                "mean_seconds": 5498.638269731007,
                 "median_seconds": 225.328,
                 "n": 6766,
                 "observed_from": "2026-02-28",
@@ -962,9 +962,9 @@
       "rows": 13131,
       "schema": "data/schema/execution_timing.schema.json",
       "semantics": "One deidentified sample per stable measurement subject and metric. Date is the UTC cohort date. Interval microseconds are relative to the first boundary; union them to reproduce duration. Identical rows can represent distinct subjects. Incomplete and invalid samples have no duration.",
-      "sha256": "70b1fbad2cf3e7554921e7b2618a0b072834930c354f92e54581a7feeb02635f"
+      "sha256": "c219e31dde749f8237d80c0568662f3ceb8b3302e287232a46533410d11ebdd4"
     }
   ],
-  "generated_at": "2026-12-30T15:45:13+00:00",
+  "generated_at": "2026-12-30T16:00:13+00:00",
   "schema_version": 1
 }
