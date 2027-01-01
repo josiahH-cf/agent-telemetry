@@ -37,10 +37,49 @@ and retains last-good data on an unavailable or invalid check. This is a static
 file read locally and a static Pages request when published; it never calls a
 provider, model, API, or third party.
 
-The existing collection and guarded publication path targets five-minute UTC
-slots. Host availability, source observations and Pages deployment can still
-delay freshness. [The mapped plan and operational limits](docs/CAPACITY_REFRESH.md)
+Collection and guarded publication run in 15-minute UTC slots; the next section
+has the sources and timing. [The mapped plan and operational limits](docs/CAPACITY_REFRESH.md)
 describe both the sidebar and refresh changes.
+
+## Where the numbers come from and how often they are collected
+
+Every number is computed from metadata that the tools already wrote on this
+computer. Nothing is typed in by hand, and nothing is requested from a provider.
+
+- **Usage and cost:** token counts, model ids and timestamps, read from Claude
+  Code transcripts and Codex rollouts in four configured read-only roots (Claude
+  and Codex, each in WSL and Windows). Prompts, messages, tool output and code
+  are never read. Dollars are API-list-price equivalents for exact model ids in
+  `prices.json`, not an invoice; a model with no exact price stays unpriced.
+  Chat-only products such as claude.ai write no local transcript and are not
+  counted.
+- **Usage left:** the allowance percentages and resets each provider reports:
+  Claude's built-in `/usage` (captured with zero turns, when enabled) and the
+  rate-limit readings Codex writes into its rollouts. These are point-in-time
+  readings, not history.
+- **Outcomes and code changes:** receipts written by Obsidian Agent, and
+  metadata-only Git change counts from configured repositories.
+- **Loop history:** the governed-loop datasets are frozen history; the loop was
+  retired on 2026-09-08.
+
+How often:
+
+- Collection and publication run in **15-minute UTC slots**, started by cron in
+  WSL. When enabled, the Claude `/usage` capture runs just before each collection.
+- Two Windows tasks back that up: a check every 30 minutes and one catch-up five
+  minutes after logon. Each skips a collection when the last one is under one
+  slot old. Nothing is collected while the computer is off.
+- New Windows Claude transcript folders are looked for every 30 minutes, so a
+  brand-new session there can take up to 30 minutes to appear. Known transcripts
+  are refreshed every slot.
+- An open page re-reads the published snapshot once a minute. That is a static
+  file read; it collects nothing.
+- Publication and Pages deployment can still delay what the site shows. The
+  snapshot carries its own `generated_at` time, and each allowance reading shows
+  its own age.
+
+Definitions for each metric are in [`data/machine/metrics.jsonl`](data/machine/metrics.jsonl),
+and [the source map](docs/SIGNALS.md) says what each client can and cannot report.
 
 ## Optional recorded attention
 
