@@ -1,12 +1,12 @@
 {
   "date": "2027-01-02",
   "first_observed_at": "2027-01-02T00:00:10+00:00",
-  "last_observed_at": "2027-01-02T04:15:08+00:00",
+  "last_observed_at": "2027-01-02T04:30:08+00:00",
   "latest": {
     "accepted_features": 59,
-    "observed_at": "2027-01-02T04:15:08+00:00",
+    "observed_at": "2027-01-02T04:30:08+00:00",
     "publish": {
-      "last_success_at": "2027-01-02T04:03:54+00:00",
+      "last_success_at": "2027-01-02T04:18:42+00:00",
       "reason": "pushed",
       "status": "success"
     },
@@ -15,25 +15,26 @@
       "clock_status": "ok",
       "disk_headline": "windows_drive_shorter_runway_12_5_years_upper_bound",
       "doctor_status": "warn",
-      "last_start_at": "2027-01-02T04:15:03+00:00",
+      "last_start_at": "2027-01-02T04:30:03+00:00",
       "missed_intervals": 12
     },
     "rounds": 803
   },
   "latest_gaps": [
     "collection_cadence_gap",
+    "quota_openai_stale",
     "source_agent_repo_historical",
     "source_anthropic_usage_partial",
     "source_openai_usage_partial",
     "source_spec_corpus_partial",
     "source_suite_state_historical"
   ],
-  "observations": 18,
+  "observations": 19,
   "publish_status_counts": {
-    "success": 18
+    "success": 19
   },
   "reliability_status_counts": {
-    "warn": 18
+    "warn": 19
   },
   "schema_version": 2,
   "sources": {
@@ -45,13 +46,13 @@
       },
       "latest_status": "historical",
       "skip_counts": {
-        "cached_last_good": 18,
-        "models_policy_absent": 18,
-        "roster_policy_absent": 18,
-        "source_shrunk": 18
+        "cached_last_good": 19,
+        "models_policy_absent": 19,
+        "roster_policy_absent": 19,
+        "source_shrunk": 19
       },
       "status_counts": {
-        "historical": 18
+        "historical": 19
       }
     },
     "anthropic_usage": {
@@ -62,11 +63,11 @@
       },
       "latest_status": "partial",
       "skip_counts": {
-        "cached_source_missing": 135594,
-        "partial_trailing_line": 216
+        "cached_source_missing": 143127,
+        "partial_trailing_line": 228
       },
       "status_counts": {
-        "partial": 18
+        "partial": 19
       }
     },
     "openai_usage": {
@@ -77,12 +78,12 @@
       },
       "latest_status": "partial",
       "skip_counts": {
-        "cached_source_missing": 36383,
-        "compaction_usage_unavailable": 1428,
+        "cached_source_missing": 38523,
+        "compaction_usage_unavailable": 1512,
         "source_timeout_cached_last_good": 1
       },
       "status_counts": {
-        "partial": 18
+        "partial": 19
       }
     },
     "provider_usage": {
@@ -93,10 +94,10 @@
       },
       "latest_status": "disabled",
       "skip_counts": {
-        "source_disabled": 18
+        "source_disabled": 19
       },
       "status_counts": {
-        "disabled": 18
+        "disabled": 19
       }
     },
     "spec_corpus": {
@@ -107,11 +108,11 @@
       },
       "latest_status": "partial",
       "skip_counts": {
-        "active_specs_absent": 18,
-        "frontmatter_missing_feature_id": 54
+        "active_specs_absent": 19,
+        "frontmatter_missing_feature_id": 57
       },
       "status_counts": {
-        "partial": 18
+        "partial": 19
       }
     },
     "suite_state": {
@@ -122,28 +123,28 @@
       },
       "latest_status": "historical",
       "skip_counts": {
-        "cached_last_good": 18,
-        "debt_register_absent": 18,
-        "round_in_flight": 1242,
-        "source_shrunk": 18,
-        "test_results_absent": 18,
-        "unknown_event_kind": 2052
+        "cached_last_good": 19,
+        "debt_register_absent": 19,
+        "round_in_flight": 1311,
+        "source_shrunk": 19,
+        "test_results_absent": 19,
+        "unknown_event_kind": 2166
       },
       "status_counts": {
-        "historical": 18
+        "historical": 19
       }
     }
   },
   "vendors": {
     "anthropic": {
       "capture_status_counts": {
-        "automatic_success": 18
+        "automatic_success": 19
       },
       "latest": {
         "capture_status": "automatic_success",
         "estimate_status": "available",
         "quota_age_hours": 0.0,
-        "quota_observed_at": "2027-01-02T04:15:04.821000+00:00",
+        "quota_observed_at": "2027-01-02T04:30:04.970000+00:00",
         "quota_source": "claude_slash_usage_local_snapshot",
         "quota_status": "available",
         "remaining_percent": 58.0,
@@ -154,26 +155,26 @@
         "usd": 44912.341
       },
       "quota_status_counts": {
-        "available": 18
+        "available": 19
       },
       "remaining_status_counts": {
-        "available": 18
+        "available": 19
       }
     },
     "openai": {
       "capture_status_counts": {
-        "observed": 17,
+        "observed": 18,
         "source_timeout_cached_last_good": 1
       },
       "latest": {
         "capture_status": "observed",
         "estimate_status": "available",
-        "quota_age_hours": 1.9,
+        "quota_age_hours": 2.1,
         "quota_observed_at": "2027-01-02T02:22:57+00:00",
         "quota_source": "rollout_token_count",
-        "quota_status": "available",
+        "quota_status": "stale",
         "remaining_percent": 96.0,
-        "remaining_status": "available",
+        "remaining_status": "stale",
         "sessions": 5649,
         "tokens": 77453009784,
         "unpriced_tokens": 10273275746,
@@ -181,11 +182,13 @@
       },
       "quota_status_counts": {
         "available": 17,
-        "retained_last_good": 1
+        "retained_last_good": 1,
+        "stale": 1
       },
       "remaining_status_counts": {
         "available": 17,
-        "retained_last_good": 1
+        "retained_last_good": 1,
+        "stale": 1
       }
     }
   }
