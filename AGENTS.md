@@ -49,9 +49,14 @@ Commit and integration rules:
 - Use the repository-local noreply identity for author and committer. Do not
   alter the global identity for this project.
 - Push only `main` from this installation and only by fast-forward. Fetch first;
-  let `publish.py` reconcile generated-only divergence and drain a backlog in
+  let `publish.py` reconcile a divergence and drain a backlog in
   chunks of `main`'s own commits. Never force-push,
   rewrite history, or reopen the completed historical identity gate.
+- A source commit pushed from another clone needs no step here. The next
+  collection fast-forwards to it first (`publish.py --update-source`), and
+  unpublished data commits are recreated on top of it. Only a source commit that
+  was made here and never pushed still stops the publication
+  (`divergence_non_generated`): rebase and push it from this folder.
 - Keep history linear. Do not merge an unreviewed divergent source tree merely
   to unblock the scheduler.
 

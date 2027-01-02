@@ -173,16 +173,60 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(result["reconciliation"], "recreated_generated_on_remote")
         self.assertEqual(remote_payload, '{"side":"local"}')
 
-    def test_non_generated_divergence_is_refused_with_named_state(self) -> None:
+    def test_a_push_from_another_clone_gets_the_unpublished_data_on_top(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+            fixture = PublishFixture(Path(temporary))
+            commit_file(fixture.local, "data/telemetry.json", "{\"side\":\"first\"}\n", "collect: first")
+            commit_file(fixture.local, "data/telemetry.json", "{\"side\":\"local\"}\n", "collect: local")
+            commit_file(fixture.peer, "README.md", "changed elsewhere\n", "docs: remote")
+            commit_file(fixture.peer, "tests/test_new.py", "NEW = True\n", "tests: remote")
+            commit_file(fixture.peer, "data/telemetry.json", "{\"side\":\"remote\"}\n", "collect: remote")
+            source = run(fixture.peer, "rev-parse", "HEAD")
+            run(fixture.peer, "push", "origin", "main")
+            result = publish.publish(fixture.local, retry_delays=(0,))
+            head = run(fixture.local, "rev-parse", "HEAD")
+            published = run(fixture.remote, "rev-parse", "refs/heads/main")
+            parents = run(fixture.local, "rev-list", "--parents", "-1", "HEAD").split()[1:]
+            files = {name: (fixture.local / name).read_text(encoding="utf-8") for name in ("README.md", "tests/test_new.py", "data/telemetry.json")}
+            loose = run(fixture.local, "status", "--porcelain")
+            subject = run(fixture.local, "show", "-s", "--format=%s", "HEAD")
+        self.assertEqual((result["status"], result["reconciliation"]), ("success", "recreated_generated_on_remote"))
+        self.assertEqual(published, head)
+        self.assertEqual(parents, [source])  # linear, and nothing of the other clone is lost
+        self.assertEqual(files, {"README.md": "changed elsewhere\n", "tests/test_new.py": "NEW = True\n", "data/telemetry.json": "{\"side\":\"local\"}\n"})
+        self.assertEqual(loose, "")
+        self.assertEqual(subject, "collect: local")
+
+    def test_a_file_that_the_other_clone_removed_is_gone_here_too(self) -> None:
         with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
             fixture = PublishFixture(Path(temporary))
             commit_file(fixture.local, "data/telemetry.json", "{\"side\":\"local\"}\n", "collect: local")
-            commit_file(fixture.peer, "README.md", "remote source change\n", "docs: remote")
+            run(fixture.peer, "mv", "README.md", "GUIDE.md")
+            run(fixture.peer, "commit", "-m", "docs: rename")
             run(fixture.peer, "push", "origin", "main")
-            with self.assertRaises(publish.PublishFailure) as raised:
-                publish.publish(fixture.local, retry_delays=(0,))
-        self.assertEqual(raised.exception.code, "divergence_non_generated")
-        self.assertTrue(raised.exception.blocked)
+            publish.publish(fixture.local, retry_delays=(0,))
+            names = run(fixture.local, "ls-files").splitlines()
+            on_disk = sorted(path.name for path in fixture.local.iterdir() if path.is_file())
+        self.assertEqual(names, ["GUIDE.md", "data/telemetry.json"])
+        self.assertEqual(on_disk, ["GUIDE.md"])
+
+    def test_unpublished_source_commits_still_stop_the_publication(self) -> None:
+        for local_path in ("README.md", "tests/local.py"):
+            with self.subTest(local_path=local_path), tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+                fixture = PublishFixture(Path(temporary))
+                commit_file(fixture.local, local_path, "local source change\n", "docs: local")
+                commit_file(fixture.local, "data/telemetry.json", "{\"side\":\"local\"}\n", "collect: local")
+                commit_file(fixture.peer, "README.md", "remote source change\n", "docs: remote")
+                run(fixture.peer, "push", "origin", "main")
+                before = (run(fixture.local, "rev-parse", "HEAD"), run(fixture.remote, "rev-parse", "refs/heads/main"))
+                with self.assertRaises(publish.PublishFailure) as raised:
+                    publish.publish(fixture.local, retry_delays=(0,))
+                after = (run(fixture.local, "rev-parse", "HEAD"), run(fixture.remote, "rev-parse", "refs/heads/main"))
+                loose = run(fixture.local, "status", "--porcelain")
+                self.assertEqual(raised.exception.code, "divergence_non_generated")
+                self.assertTrue(raised.exception.blocked)
+                self.assertEqual(after, before)
+                self.assertEqual(loose, "")
 
     def test_push_retries_are_bounded_and_succeed_after_transient_rejections(self) -> None:
         with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
@@ -221,6 +265,68 @@ class PublishTests(unittest.TestCase):
             result = publish.publish(fixture.local, retry_delays=(0,))
         self.assertEqual(result["status"], "success")
         self.assertEqual(result["reason"], "pushed")
+
+
+class SourceUpdateTests(unittest.TestCase):
+    """What others published arrives before the next collection, so their push never holds this folder."""
+
+    def update(self, fixture: PublishFixture, state: Path) -> tuple[int, str]:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            code = publish.main(["--repo", str(fixture.local), "--state-root", str(state), "--update-source"])
+        return code, output.getvalue()
+
+    def test_published_source_arrives_and_loose_data_stays(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+            fixture = PublishFixture(Path(temporary))
+            state = Path(temporary) / "state"
+            (fixture.local / "data" / "telemetry.json").write_text("{\"side\":\"not committed yet\"}\n", encoding="utf-8")
+            commit_file(fixture.peer, "README.md", "changed elsewhere\n", "docs: remote")
+            run(fixture.peer, "push", "origin", "main")
+            first, said = self.update(fixture, state)
+            second, _ = self.update(fixture, state)
+            head, published = run(fixture.local, "rev-parse", "HEAD"), run(fixture.remote, "rev-parse", "refs/heads/main")
+            readme = (fixture.local / "README.md").read_text(encoding="utf-8")
+            data = (fixture.local / "data" / "telemetry.json").read_text(encoding="utf-8")
+        self.assertEqual((first, second), (publish.UPDATED_EXIT, 0))
+        self.assertIn("[source] updated", said)
+        self.assertEqual(head, published)
+        self.assertEqual((readme, data), ("changed elsewhere\n", "{\"side\":\"not committed yet\"}\n"))
+        self.assertFalse((state / "publish-status.json").exists())  # an update is no publication
+
+    def test_nothing_moves_on_another_branch_with_unpublished_commits_or_over_a_loose_file(self) -> None:
+        def other_branch(fixture: PublishFixture) -> None:
+            run(fixture.local, "switch", "-c", "work")
+
+        def unpublished(fixture: PublishFixture) -> None:
+            commit_file(fixture.local, "data/telemetry.json", "{\"side\":\"local\"}\n", "collect: local")
+
+        def loose_file(fixture: PublishFixture) -> None:
+            (fixture.local / "NEW.md").write_text("mine\n", encoding="utf-8")
+
+        for prepare, expected in ((other_branch, 0), (unpublished, 0), (loose_file, 4)):
+            with self.subTest(case=prepare.__name__), tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+                fixture = PublishFixture(Path(temporary))
+                prepare(fixture)
+                commit_file(fixture.peer, "NEW.md", "theirs\n", "docs: remote")
+                run(fixture.peer, "push", "origin", "main")
+                before = (run(fixture.local, "rev-parse", "HEAD"), run(fixture.local, "status", "--porcelain"))
+                code, _ = self.update(fixture, Path(temporary) / "state")
+                after = (run(fixture.local, "rev-parse", "HEAD"), run(fixture.local, "status", "--porcelain"))
+                self.assertEqual((code, after), (expected, before))
+                if prepare is loose_file:
+                    self.assertEqual((fixture.local / "NEW.md").read_text(encoding="utf-8"), "mine\n")
+
+    def test_an_unreachable_origin_is_named_and_changes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+            fixture = PublishFixture(Path(temporary))
+            run(fixture.local, "remote", "set-url", "origin", str(Path(temporary) / "gone.git"))
+            before = run(fixture.local, "rev-parse", "HEAD")
+            code, said = self.update(fixture, Path(temporary) / "state")
+            after = run(fixture.local, "rev-parse", "HEAD")
+            written = (Path(temporary) / "state" / "publish-status.json").exists()
+        self.assertEqual((code, after, written), (5, before, False))
+        self.assertIn("fetch_failed", said)
 
 
 class BacklogDrainTests(unittest.TestCase):

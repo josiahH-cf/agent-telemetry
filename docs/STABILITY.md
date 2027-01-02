@@ -987,6 +987,31 @@ Explicit surface decisions:
   loop datasets stay byte-identical after its roots disappear and after a
   partial deletion.
 
+### ST-47 — A source push from another clone stopped the publication until someone rebased by hand
+
+- **Observation:** this installation commits data several times a day, and its
+  publisher accepted a diverged remote only when nobody had changed a source
+  file on either side. One documentation or source commit pushed from another
+  clone while a data commit was still unpublished therefore ended every later
+  publication with `divergence_non_generated`. Collections went on, and nothing
+  on the public page said why it stood still.
+- **Evidence:** the collection log has it on 2026-12-30 (two publications) and
+  again on 2027-01-01 (UTC), each time until the local data commits were rebased
+  by hand.
+- **Action:** **fixed** — each run first takes over what the remote has
+  (`publish.py --update-source`, a fast-forward that Git refuses over a changed
+  file) and goes on with the new version of its own script. When unpublished data
+  commits exist, the publisher recreates the generated tree on the remote head,
+  keeps every source file from there, moves index and worktree together with a
+  two-tree merge and stays linear. Source committed here and never pushed is
+  still refused, unchanged. Without an answer from the remote the collection goes
+  on and the log says `source_update=degraded`.
+- **Verifying check:** unit tests cover a foreign source push with added,
+  removed and renamed files below unpublished data, the refusal for local source
+  commits on both sides, a loose file in the way, another branch, an unreachable
+  remote, loose data across a fast-forward, and the run script going on exactly
+  once with the new version.
+
 ## V4 global rebaseline register
 
 This section is the phase-ordered findings register for the machine-wide,

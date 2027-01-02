@@ -576,6 +576,7 @@ with open(os.environ['TRACE'], 'a', encoding='utf-8') as handle:
             fallback_trace = trace.read_text(encoding="utf-8")
             self.assertIn("--fresh-within-minutes 15", fallback_trace)
             self.assertNotIn("--capture-claude-usage", fallback_trace)
+            self.assertNotIn("--update-source", fallback_trace)
 
             trace.unlink()
             due = subprocess.run(
@@ -659,10 +660,67 @@ raise SystemExit({'publish': 5, 'partial': 6}.get(os.environ.get('FAIL_STAGE'), 
                 self.assertIn(f"finish exit={expected_exit}", result.stdout)
                 records = [line for line in lines if "--record-publish" in line]
                 self.assertEqual(records, [f"collect {record}"] if record else [])
-                ran_publisher = any(line.startswith("publish ") for line in lines)
+                ran_publisher = any(line.startswith("publish --repo") for line in lines)
                 self.assertEqual(ran_publisher, stage in {"publish", "partial", "none"})
                 if stage in {"collect", "scrub"}:
                     self.assertNotIn("collect --commit-existing", lines)
+
+    def test_wrapper_takes_over_published_source_first_and_goes_on_with_the_new_version(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            trace = root / "trace"
+            wrapper = self._stage_wrapper(root)
+            publisher = (root / "publish.py").read_text(encoding="utf-8")
+            (root / "publish.py").write_text(
+                publisher.replace(
+                    "raise SystemExit(",
+                    """if '--update-source' in sys.argv:
+    from pathlib import Path
+    here = Path(__file__).with_name('run-telemetry.sh')
+    new = here.with_name('new.sh')
+    new.write_text(here.read_text().replace('COLLECT_STAGE=failed', 'echo the new version runs; COLLECT_STAGE=failed'))
+    new.chmod(0o755)
+    new.replace(here)
+    raise SystemExit(10)
+raise SystemExit(""",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [str(wrapper), "publish", "manual"],
+                check=False,
+                env={**os.environ, "AGENT_TELEMETRY_LOCKED": "1", "AGENT_TELEMETRY_STATE_DIR": str(root / "state"), "PYTHONDONTWRITEBYTECODE": "1", "TRACE": str(trace)},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            lines = trace.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sum("--update-source" in line for line in lines), 1)  # the new version doesn't ask again
+        self.assertEqual(result.stdout.count("the new version runs"), 1)
+        self.assertLess(next(i for i, line in enumerate(lines) if "--update-source" in line), lines.index("collect --capture-claude-usage"))
+        self.assertEqual(lines.count("collect "), 1)
+
+    def test_wrapper_collects_although_the_published_source_could_not_be_taken_over(self) -> None:
+        for code in (4, 5):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                trace = root / "trace"
+                wrapper = self._stage_wrapper(root)
+                publisher = (root / "publish.py").read_text(encoding="utf-8")
+                (root / "publish.py").write_text(publisher.replace("raise SystemExit(", f"if '--update-source' in sys.argv:\n    raise SystemExit({code})\nraise SystemExit(", 1), encoding="utf-8")
+                result = subprocess.run(
+                    [str(wrapper), "publish", "manual"],
+                    check=False,
+                    env={**os.environ, "AGENT_TELEMETRY_LOCKED": "1", "AGENT_TELEMETRY_STATE_DIR": str(root / "state"), "PYTHONDONTWRITEBYTECODE": "1", "TRACE": str(trace)},
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0)
+                self.assertIn("source_update=degraded", result.stdout)
+                self.assertIn("stages collect=ok scrub=ok commit=ok publish=ok", result.stdout)
 
     def test_wrapper_refresh_without_due_publication_reports_not_due_stages(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -711,7 +769,7 @@ raise SystemExit({'publish': 5, 'partial': 6}.get(os.environ.get('FAIL_STAGE'), 
         self.assertIn("trigger=windows-task-continuity state=lock_busy_noop", log)
         self.assertEqual(after.returncode, 0)
         self.assertEqual(lines.count("collect --commit-existing"), 1)
-        self.assertEqual(sum(line.startswith("publish ") for line in lines), 1)
+        self.assertEqual(sum(line.startswith("publish --repo") for line in lines), 1)
 
     def test_wrapper_normalizes_reboot_lock_contention(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

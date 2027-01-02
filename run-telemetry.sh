@@ -79,6 +79,23 @@ case "$TRIGGER" in
         ;;
 esac
 
+# Take over what others published first. A push from another clone then reaches
+# the next collection instead of holding its publication. After a move the new
+# version of this script runs, once. Without an answer the collection goes on.
+if [ "${AGENT_TELEMETRY_SOURCE_UPDATED:-0}" != "1" ]; then
+    python3 "$PROJECT_ROOT/publish.py" --update-source --repo "$PROJECT_ROOT" --state-root "$STATE_ROOT"
+    case $? in
+        0) ;;
+        10)
+            export AGENT_TELEMETRY_SOURCE_UPDATED=1
+            exec "$0" "$MODE" "$TRIGGER"
+            ;;
+        *)
+            printf '%s source_update=degraded\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            ;;
+    esac
+fi
+
 # Refresh Claude's normalized quota cache once inside the collection lock.  A
 # failed quota check is observable but never blocks the underlying collection.
 if ! python3 "$PROJECT_ROOT/collect.py" --capture-claude-usage; then

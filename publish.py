@@ -21,6 +21,8 @@ import stability
 # 60 s push timeout, while twenty already reach it.
 MAX_PUSH_COMMITS = 10
 PARTIAL_EXIT = 6
+# --update-source moved this installation to a newer published version.
+UPDATED_EXIT = 10
 
 
 class PublishFailure(RuntimeError):
@@ -107,6 +109,12 @@ def tree_entries(repo: Path, revision: str) -> dict[str, tuple[str, str]]:
     return entries
 
 
+def split_entries(entries: dict[str, tuple[str, str]]) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, str]]]:
+    """Separate this installation's generated data from the source files of a tree."""
+    generated = {path: value for path, value in entries.items() if stability.GENERATED_TRACKED_RE.fullmatch(path)}
+    return generated, {path: value for path, value in entries.items() if path not in generated}
+
+
 def _git_with_index(repo: Path, index: Path, args: list[str]) -> subprocess.CompletedProcess[bytes]:
     environment = dict(os.environ)
     environment["GIT_INDEX_FILE"] = str(index)
@@ -114,21 +122,22 @@ def _git_with_index(repo: Path, index: Path, args: list[str]) -> subprocess.Comp
 
 
 def recreate_generated_on_remote(repo: Path, remote_ref: str, local_head: str, branch: str) -> str:
-    """Create a commit on remote_ref with the local generated tree via a temporary index."""
-    local_entries = tree_entries(repo, local_head)
-    remote_entries = tree_entries(repo, remote_ref)
-    local_generated = {path: value for path, value in local_entries.items() if stability.GENERATED_TRACKED_RE.fullmatch(path)}
-    remote_generated = {path for path in remote_entries if stability.GENERATED_TRACKED_RE.fullmatch(path)}
+    """Create a commit on remote_ref with the local generated tree via a temporary index.
+
+    Source files come from remote_ref, so what another clone published stays and
+    arrives in this worktree. Only generated data is this installation's own.
+    """
+    local_generated, _ = split_entries(tree_entries(repo, local_head))
+    remote_generated, remote_source = split_entries(tree_entries(repo, remote_ref))
     with tempfile.TemporaryDirectory(prefix="agent-telemetry-publish-") as temporary:
         index = Path(temporary) / "index"
         _git_with_index(repo, index, ["read-tree", remote_ref])
-        for path in sorted(remote_generated - set(local_generated)):
+        for path in sorted(set(remote_generated) - set(local_generated)):
             _git_with_index(repo, index, ["update-index", "--force-remove", "--", path])
         for path, (mode, object_id) in sorted(local_generated.items()):
             _git_with_index(repo, index, ["update-index", "--add", "--cacheinfo", mode, object_id, path])
         tree = text(_git_with_index(repo, index, ["write-tree"]))
-    local_tree = rev_parse(repo, f"{local_head}^{{tree}}")
-    if tree != local_tree:
+    if split_entries(tree_entries(repo, tree)) != (local_generated, remote_source):
         raise PublishFailure("generated_reconciliation_tree_mismatch", blocked=True)
     subject = text(git(repo, ["show", "-s", "--format=%s", local_head], timeout=10))
     if not subject.startswith("collect:"):
@@ -140,7 +149,14 @@ def recreate_generated_on_remote(repo: Path, remote_ref: str, local_head: str, b
             timeout=20,
         )
     )
-    git(repo, ["update-ref", f"refs/heads/{branch}", commit, local_head], timeout=10)
+    # The two-tree merge moves index and worktree together and refuses to overwrite a loose file.
+    if git(repo, ["read-tree", "-m", "-u", local_head, commit], check=False, timeout=30).returncode:
+        raise PublishFailure("remote_source_blocked_by_local_file", blocked=True)
+    try:
+        git(repo, ["update-ref", f"refs/heads/{branch}", commit, local_head], timeout=10)
+    except PublishFailure:
+        git(repo, ["read-tree", "-m", "-u", commit, local_head], check=False, timeout=30)
+        raise
     return commit
 
 
@@ -150,7 +166,8 @@ def fetch(repo: Path, remote: str, branch: str) -> None:
         raise PublishFailure("fetch_failed")
 
 
-def reconcile(repo: Path, remote_ref: str, branch: str) -> str:
+def advance(repo: Path, remote_ref: str) -> str:
+    """Fast-forward to remote_ref when nothing unpublished is in the way, and say how the two stand."""
     local_head = rev_parse(repo, "HEAD")
     remote_head = rev_parse(repo, remote_ref)
     if local_head == remote_head:
@@ -164,10 +181,28 @@ def reconcile(repo: Path, remote_ref: str, branch: str) -> str:
         if result.returncode:
             raise PublishFailure("remote_fast_forward_failed", blocked=True)
         return "fast_forwarded_remote"
-    local_only = revision_list(repo, f"{remote_head}..{local_head}")
-    remote_only = revision_list(repo, f"{local_head}..{remote_head}")
-    divergent_paths = commit_paths(repo, [*local_only, *remote_only])
-    if non_generated(divergent_paths):
+    return "diverged"
+
+
+def update_source(repo: Path, *, remote: str = "origin", branch: str = "main") -> str:
+    """Take over what others published before the next collection, so their push never holds this folder.
+
+    Unpublished commits stay where they are: publish() puts generated data on top.
+    """
+    if text(git(repo, ["branch", "--show-current"], timeout=10)) != branch:
+        return "other_branch"
+    fetch(repo, remote, branch)
+    return advance(repo, f"refs/remotes/{remote}/{branch}")
+
+
+def reconcile(repo: Path, remote_ref: str, branch: str) -> str:
+    state = advance(repo, remote_ref)
+    if state != "diverged":
+        return state
+    local_head = rev_parse(repo, "HEAD")
+    local_only = revision_list(repo, f"{rev_parse(repo, remote_ref)}..{local_head}")
+    if non_generated(commit_paths(repo, local_only)):
+        # Source that was committed here and never published needs its author.
         raise PublishFailure("divergence_non_generated", blocked=True)
     recreate_generated_on_remote(repo, remote_ref, local_head, branch)
     if text(git(repo, ["status", "--porcelain"], timeout=10)):
@@ -227,6 +262,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--branch", default="main")
     parser.add_argument("--retry-delays", default="0,2,5")
     parser.add_argument("--max-push-commits", type=int, default=MAX_PUSH_COMMITS)
+    parser.add_argument("--update-source", action="store_true", help="only take over what others published, without publishing")
     return parser.parse_args(argv)
 
 
@@ -234,6 +270,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     repo = args.repo.resolve()
     state_root = args.state_root.expanduser().resolve()
+    if args.update_source:
+        # Nothing is published here, so the publish state stays as the last publication left it.
+        try:
+            state = update_source(repo, remote=args.remote, branch=args.branch)
+        except PublishFailure as exc:
+            print(f"[source] {'blocked' if exc.blocked else 'failure'}: {exc.code}", file=sys.stderr)
+            return 4 if exc.blocked else 5
+        if state != "fast_forwarded_remote":
+            return 0
+        print(f"[source] updated: commit={rev_parse(repo, 'HEAD')[:12]}")
+        return UPDATED_EXIT
     try:
         delays = tuple(max(0.0, float(item)) for item in args.retry_delays.split(",") if item.strip())
     except ValueError:
